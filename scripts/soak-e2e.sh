@@ -10,7 +10,11 @@
 #   SK1 boot      — rdb datastore + registry (`/v2/`) + pipeline CRD up, with
 #                   an unreachable docker configured (archive-mode builds only)
 #   SK2 churn     — >= SOAK_SECONDS/2 iterations completed, ERRS == 0
-#   SK3 memory    — last-sample RSS <= first-sample RSS + 64 MiB
+#   SK3 memory    — last-sample RSS <= first-sample RSS + RSS_BOUND_MB
+#                   (160 default = 64 MiB headroom + 96 MiB rdb caches; the
+#                   rdb datastore fills a bounded 64 MiB write buffer + ~32 MiB
+#                   block cache before its first flush, so a tighter bound is
+#                   a false positive on long soaks)
 #   SK4 fds       — last <= first + 32 and last < 1024
 #   SK5 threads   — last <= first + 16
 #   SK6 shutdown  — SIGTERM exits within 20 s
@@ -19,6 +23,10 @@
 #
 # Usage: scripts/soak-e2e.sh
 #   SOAK_SECONDS=45    battery profile (default 600 standalone)
+#   SOAK_WATCH=0       skip the bounded watch drain (SK3 RSS A/B control;
+#                      default 1 keeps the every-10-iterations drain)
+#   SOAK_RSS_BOUND_MB=160  SK3 budget (default 160 = 64M headroom + 96M rdb
+#                      caches; see the RSS_BOUND_MB note below)
 #   INIT_PRO_BIN=...   reuse a pre-built binary
 #
 # Self-SKIPs (exit 0, first stdout line "SKIP ...") when a precondition is
@@ -67,6 +75,14 @@ stop_pid() { # $1 pid — TERM, bounded wait, then KILL (never leaves a server)
 
 # --- duration / sampling profile ------------------------------------------
 SOAK_SECONDS="${SOAK_SECONDS:-600}"
+SOAK_WATCH="${SOAK_WATCH:-1}"
+# SK3 RSS growth budget (MiB). The rdb:// datastore (T2.3/Q33) keeps a bounded
+# in-memory cache: 64 MiB write buffer + ~32 MiB block cache, filled
+# monotonically until the first memtable flush. The 2026-11-27 1 h soak grew
+# +87M and looked linear, but a high-rate hammer run flushed at ~64 MiB and RSS
+# dropped 169M -> 128M before refilling -- a sawtooth, not a leak. The rdb
+# budget is therefore 64 MiB of general headroom + those 96 MiB of caches.
+RSS_BOUND_MB="${SOAK_RSS_BOUND_MB:-160}"
 # Floor of 20 s: with the 5 s minimum sample interval that still yields >=3
 # samples (the spec asks for >=3 even on the 45 s battery profile).
 if ! [[ "$SOAK_SECONDS" =~ ^[0-9]+$ ]] || (( SOAK_SECONDS < 20 )); then
@@ -186,7 +202,7 @@ printf 'layer bytes for the soak e2e\n' >"$FIX/layer.tar"
 tar -cf "$DD/fixture.tar" -C "$FIX" manifest.json cfg.json layer.tar
 
 # --- boot + seed -----------------------------------------------------------
-echo "## soak e2e — long-run stability sweep (SOAK_SECONDS=$SOAK_SECONDS, sample interval ${INTERVAL}s, port $APORT/$RPORT)"
+echo "## soak e2e — long-run stability sweep (SOAK_SECONDS=$SOAK_SECONDS, sample interval ${INTERVAL}s, watch drain=$SOAK_WATCH, port $APORT/$RPORT)"
 boot_server "$LOG1"
 if ! wait_ready; then
   bad "SK1 boot: server never answered on $BASE"
@@ -249,8 +265,10 @@ while (( SECONDS < DEADLINE )); do
   # Bounded watch drain every ~10 iterations. `timeoutSeconds=2` is sent for
   # upstream parity, but the apiserver watch handler (T1.2b) does not implement
   # it yet -- the stream is closed by the CLIENT budget, so a 000 after the
-  # 2 s drain is a successful drain, never an API error.
-  if (( ITERS % 10 == 0 )); then
+  # 2 s drain is a successful drain, never an API error. SOAK_WATCH=0 skips
+  # this block entirely: the SK3 RSS attribution A/B control (candidate (a)
+  # watch-side retention vs (b)/(c) datastore/object-cache growth).
+  if [[ "$SOAK_WATCH" != "0" ]] && (( ITERS % 10 == 0 )); then
     wcode="$(code_of GET '' '' "/api/v1/namespaces/$NS/configmaps?watch=true&timeoutSeconds=2" 2)"
     if [[ "$wcode" != "200" && "$wcode" != "000" ]]; then
       ERRS=$((ERRS + 1)); echo "note: api error: watch -> $wcode" >&2
@@ -296,10 +314,10 @@ fi
 
 # --- SK3/SK4/SK5: bounded growth ------------------------------------------
 if (( SAMPLES >= 2 )); then
-  if (( S_RSS2 <= S_RSS1 + 64 * 1024 )); then
-    ok "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M (bound +64M, $SAMPLES samples)"
+  if (( S_RSS2 <= S_RSS1 + RSS_BOUND_MB * 1024 )); then
+    ok "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M (bound +${RSS_BOUND_MB}M = 64M headroom + 96M rdb caches, $SAMPLES samples)"
   else
-    bad "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M exceeds +64M"
+    bad "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M exceeds +${RSS_BOUND_MB}M"
   fi
   if (( S_FD2 <= S_FD1 + 32 )) && (( S_FD2 < 1024 )); then
     ok "SK4 fds: $S_FD1 -> $S_FD2 (bound +32, <1024)"
