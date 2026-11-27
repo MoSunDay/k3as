@@ -249,26 +249,90 @@ watch」与「二次 1 h 看 cache 封顶」两组对照切分。cni0-free 节�
 SKIP, 不可删 cni0。评审结论改为 **not ready** (SK3 未过; 代码树不变)。
 
 **RSS 定性闭环 (2026-11-27 深夜; 只动 `scripts/soak-e2e.sh` + 本文件 —
-上一条的前置已解除)**: (a) 对照 A — 新增 `SOAK_WATCH=0` 开关关掉 watch
-drain, `SOAK_SECONDS=600` 独立跑: RSS 51→78M (+27M), 同刻 watch-on 档
-51→69M (+18M) → 关 watch 不降反升, **候选 (a) 排除** (watch drain 不是
-驱动项; 关 watch 后 churn 快 ~17%, 每轮增量同量级)。无侵入 `malloc_stats`
-(gdb 注入, 一次性): glibc system 21.9M vs in-use 8.2M (55 arena 保留);
-`MALLOC_ARENA_MAX=2` 独立 600 s 跑 50→63M (+13M, 同刻无 cap 档 +18M) →
-arena 保留是**基线项**, 不是增长项。perf `kmem:mm_page_alloc` 30 s 采样
-(184 页): 43% `rocksdb MemTableInserter::PutCFImpl`, 13% 瞬态
-`Bytes::from`, 9% 文件页 (WAL sync, 非 RSS), 4% tar — 新增匿名页的主体是
-RocksDB memtable arena (`write_buffer_size=64MiB`, `arena_block_size=1MiB`)。
-(b) 对照 B — 高速率 hammer (`SOAK_WATCH=0`, 去掉 churn sleep, 600 s,
-9531 轮 ≈ 1 h 档的 3.3×): RSS 78→169M 线性上升, t≈250 s RocksDB LOG 出现
-`Flushing memtable id 1` 后 **169M→128M (-41M)**, 回填至 240M; t≈520 s 第二
-次 flush **240M→195M (-45M)**, 再回填 200M — **有界锯齿, 不是泄漏**; 1 h 档的
-+87M 只是首个上升沿 (同刻 memtable 尚未写满)。结论: RSS 线性增长 =
-RocksDB 有界缓存预热 (64MiB write buffer + ~32MiB block cache), 非
-watch/泄漏; `SK3` 的 +64M 界低于 rdb 后端的缓存预算 (旧界按嵌入式后端
-标定), 改为 `RSS_BOUND_MB` 默认 160 (= 64M headroom + 96M rdb caches),
-脚本内注明依据。**未动** `index.md`/`plan`/`decisions` (RSS 是否登记为
-正式 TODO 仍待用户裁决, P2)。
+上一条的前置已解除; 评审后的精度修正已并入本条, 后续证据见下「评审收尾
+补遗」)**: (a) 对照 A — 新增 `SOAK_WATCH=0` 开关关掉 watch drain,
+`SOAK_SECONDS=600` 独立跑 (`/tmp/soak600-watchoff.log`): RSS 51→78M (+27M,
+499 轮)。**该跑 SK2 FAIL — ERRS=4** (iter 238 create/patch `000` + delete
+`404`, iter 394 delete `000`: 两次请求超时, 与 RSS 无关, 但不是干净对照)。
+同刻 watch-on 档的读数 (会话内 51→69M, +18M) **日志未留存, 未核验**; 可核验
+的 watch-on 600 s 档: `/tmp/soak600.log` 70→85M (+15M, 476 轮) 与 arena 档
+50→63M (+13M, 478 轮) → 关 watch 不降反升, **候选 (a) 排除** (watch drain
+不是驱动项; 关 watch 后 churn 仅快 ~4.5%, 此前所记「~17%」无日志支撑)。
+无侵入 `malloc_stats` (gdb 注入, 一次性): glibc system 21.9M vs in-use 8.2M
+(55 arena 保留); `MALLOC_ARENA_MAX=2` 独立 600 s 跑 (`/tmp/soak600-arena2.log`,
+ERRS=0) 50→63M (+13M) → arena 保留是**基线项**, 不是增长项。perf
+`kmem:mm_page_alloc` 30 s 采样 (184 页): 43% `rocksdb
+MemTableInserter::PutCFImpl`, 13% 瞬态 `Bytes::from`, 9% 文件页 (WAL sync,
+非 RSS), 4% tar — 新增匿名页的主体是 RocksDB memtable arena
+(`write_buffer_size=64MiB`, `arena_block_size=1MiB`)。
+(b) 对照 B — 高速率 hammer (`SOAK_WATCH=0`, churn sleep 1→0.02, 600 s,
+9531 轮 ≈ 20× 常速; `/tmp/soak-hammer.log`; 当时脚本为未入库的
+`/tmp/soak-hammer.sh`, 现 `SOAK_ITER_SLEEP=0.02` 可复现): RSS 78→169M
+线性上升, t≈250 s RocksDB LOG 出现 `Flushing memtable id 1` 后 **169M→128M
+(-41M)**, 回填至 240M; t≈520 s 第二次 flush **240M→195M (-45M)**, 再回填
+200M — **memtable 锯齿成立** (flush 阶跃实测); 1 h 档的 +87M 是首个上升沿
+(常速 ≈0.8 轮/s, 首次 flush 在 ≈4000 轮 ≈ 1.3 h, 1 h 内不触发)。**该跑 SK2
+FAIL — ERRS=18, 全部 `replicas -> 409`** (merge-patch 并发冲突, 见下
+「新发现」)。**「有界」仍是推断而非观测**: 两周期谷底 128→195M 抬升 +67M,
+与「缓存预热 + 分配器保留」和「锯齿 + 慢泄漏」都相容, 需 ≥2 次 flush 的
+常速干净跑 (见补遗)。结论 (截至本条): RSS 增长主体 = RocksDB 缓存预热
+(64MiB write buffer + ~32MiB block cache), 非 watch; `SK3` 的 +64M 界是
+P-F (2ee3eeb) 占位值 — 同一 rdb 后端, 仅经 600 s 跑 (+15M) 验证, **从未在
+任何后端标定** (此前所记「按嵌入式后端标定」不实), 改为 `RSS_BOUND_MB`
+默认 160 (= 64M headroom + 96M rdb caches), 脚本内注明依据。**未动**
+`index.md`/`decisions` 的 RSS TODO 登记 (待用户裁决, P2)。
+
+**新发现 (评审登记, 2026-11-27) — merge-patch 并发 409**: `crates/apiserver/
+src/item.rs` `do_patch` 读→合并→以刚读 revision CAS 写, 冲突直接 409 且
+不重试 (`if_revision = Some(current.mod_revision)`); 上游 apiserver 对无
+`metadata.resourceVersion` 前置条件的 PATCH 在乐观冲突时内部重读重放。
+常速独立三跑 (600 s ×2, 3600 s) 0 次; hammer 9531 轮 18 次 (`spec.replicas`
+merge-patch 与 Deployment status 写并发); 与 hammer 并行的 1 h 常速跑也出现
+2 次 (服务端写延迟上升即放大, 见补遗 (c)/(f))。客户端可见的可重试错误, 无数据
+损失, 但属 Q59 线行为差异 — 同步登记 `plan/01-api.md` T1.2 As-built, 待
+裁决是否补有界重试 (重读 + 重放, 上限 ~5, 耗尽仍 409)。
+
+**评审收尾补遗 (2026-11-27 深夜; RSS 重开 — 「有界锯齿, 非泄漏」撤回)**: 评审
+指出「有界」只有 2 个周期、谷底抬升、证据跑 ERRS 未披露。补跑三组 hammer
+(`SOAK_ITER_SLEEP=0.02`, 暂存副本, 均 SK2 FAIL — ERRS 全为 `replicas -> 409`
+加 1 次 `000`; 409 随运行时间**加速**, 同期吞吐从 15.7 衰减到 ~9 轮/s,
+即服务端写延迟随 revision 数上升、竞态窗口变宽):
+(c) 默认分配器 1200 s (`/tmp/soak-hammer3.log`, 16489 轮, 与 (f) 并行): 3 次
+flush (RocksDB LOG t≈274/569/886 s, 无 stall), 采样峰/谷 175→158, 239→197,
+308→275, 末 346M — **谷底每周期 +39/+78M, 不封顶**; ERRS=362。
+(d) `MALLOC_ARENA_MAX=2` 900 s (`/tmp/soak-hammer-arena.log`, 11681 轮): 2 次
+flush (t≈325/645): 129→**76 (-53M, 回到起点 71M)**, 148→143 (-5M), 之后
+143M 持平 t=660–870 (≈2400 轮零增长, 第三个 memtable 复用 arena 内保留块),
+末 148M; ERRS=180。该跑 EXIT=2: 我在运行中改写了暂存脚本副本, bash 增量
+读取在 post-loop 报语法错误 (样本有效, SK2–SK7 判定缺失)。
+(e) `MALLOC_MMAP_THRESHOLD_=524288` 900 s (`/tmp/soak-hammer-mmap.log`,
+12716 轮): 2 次 flush (t≈310/600): 167→117 (-50M), 199→160 (-39M), 末 254M;
+ERRS=150。
+(f) 1 h 常速确认跑 (`/tmp/soak3600-confirm.log`, 22:12:02 起于 db05a4f 之前
+44 s 的工作树): 119 样本 RSS 51→137M (+86M, 与上次 138M 同曲线), 2784 轮,
+errs=5 (与 (c) 并行期间 2×409 + 1×`000` 超时); **EXIT=2 — 脚本在运行中被
+改写, post-loop 第 317 行语法错误, SK2–SK7 无判定** (按样本 SK3 +86M < 160
+本应 PASS, 但不计为门禁结果)。教训入脚本头: 运行中的脚本不可编辑, 长跑从
+干净已提交树启动并打印 `script=<sha>[-dirty]`。
+定性: memtable 锯齿成立 (flush 相关回落实测); 但三种分配器配置下谷底都
+按周期抬升 (周期 2: +39/+67/+43M; 唯一的 3 周期跑周期 3 再 +78M), 分配器
+开关只改变首个 memtable 释放后归还 OS 的比例 (-17/-53/-50M), 不消除抬升
+→ **RSS 问题 OPEN, 不是缓存预热可完全解释**; 机制未定 (候选: block cache/
+SST index 填充、按 revision 增长的内存结构、arena 碎片), 需 heap profile +
+常速多周期跑。Build 子对象累积 (848 个, `log_tail` 4 KiB 封顶 ≈ 4 MB)
+数量级排除, 但 Build 无 GC 本身是长期增长项 (T8.3, 待登记)。候选修复
+(待裁决): ① 服务进程固定 glibc 参数 (`MALLOC_ARENA_MAX=2` + 固定
+`MALLOC_MMAP_THRESHOLD_`, main 起点设 env, 无 unsafe); ② jemalloc; ③ rdb
+`arena_block_size`/`max_write_buffer_number`/block cache 调优。
+脚本收尾 (评审 问四-5/6/7): SK3 改**峰值**判定 (`S_RSS_MAX` — 锯齿波不再
+由末样本落点决定命运; ok 文案不再硬编码预算拆分); `SOAK_ITER_SLEEP` (默认
+1; 0.02 = hammer 诊断档, 非门禁档 — 其峰值天然超默认预算) 取代未入库的
+`/tmp/soak-hammer.sh`; 头行打印 `script=<sha>[-dirty]` 溯源; `RSS_BOUND_MB=160`
+保留为常速档的**临时**预算。`SOAK_SECONDS=45` battery 7/7 PASS (暂存副本
+50→54M 峰 54M; 入库副本 50→54M 峰 54M, 头行 `script=db05a4f-dirty` 溯源生效)。
+下一步: 常速 `SOAK_SECONDS=10800` (≥2 次 flush, 无并行负载, 默认分配器) 已从
+本条目所在提交的干净树启动 (头行 `script=<sha>` 可核) — 日志 `/tmp/soak10800.log`, 结果待登记; 若谷底
+仍逐周期抬升, RSS 转正式缺陷 (候选 ① 对照跑 `MALLOC_ARENA_MAX=2`)。
 
 ## Sweep — 长稳确认 + Bug 清扫 (P-A / P-B / P-C, 非 sprint; 无 TODO 状态变化) (2026-11-26)
 

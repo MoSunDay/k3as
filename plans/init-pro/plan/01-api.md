@@ -86,6 +86,14 @@ complete Kubernetes API coverage.
   watch `timeoutSeconds` (上限 `MAX_WATCH_SECONDS` 3600) 由服务端到点结束
   流 (200), 不再只靠客户端断开。
 
+- **As-built (RSS 定性评审 2026-11-27, 新发现)** — merge-patch 并发 409:
+  `item.rs` `do_patch` 以刚读 revision 做 CAS, 冲突即 409 且不重试 (上游
+  apiserver 对无 `metadata.resourceVersion` 前置条件的 PATCH 内部重读重放)。
+  常速 soak 三跑 0 次; 20× hammer 18/9531 (`spec.replicas` patch 与
+  Deployment status 写并发)。客户端可重试、无数据损失, 属 Q59 线行为差异;
+  待裁决是否补有界重试 (重读 + 重放, 上限 ~5, 耗尽仍 409)。证据:
+  CHANGELOG 同日「新发现 (评审登记)」。
+
 - **依赖 / Depends on** — T1.1, T2.2
 
 ---

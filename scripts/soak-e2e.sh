@@ -10,11 +10,13 @@
 #   SK1 boot      — rdb datastore + registry (`/v2/`) + pipeline CRD up, with
 #                   an unreachable docker configured (archive-mode builds only)
 #   SK2 churn     — >= SOAK_SECONDS/2 iterations completed, ERRS == 0
-#   SK3 memory    — last-sample RSS <= first-sample RSS + RSS_BOUND_MB
-#                   (160 default = 64 MiB headroom + 96 MiB rdb caches; the
-#                   rdb datastore fills a bounded 64 MiB write buffer + ~32 MiB
-#                   block cache before its first flush, so a tighter bound is
-#                   a false positive on long soaks)
+#   SK3 memory    — PEAK RSS over all samples <= first-sample RSS +
+#                   RSS_BOUND_MB (160 default = 64 MiB headroom + 96 MiB rdb
+#                   caches; the rdb datastore fills a 64 MiB write buffer +
+#                   ~32 MiB block cache before its first flush, and with
+#                   max_write_buffer_number=4 a second memtable can be resident
+#                   during a flush). Peak-based so a sawtooth cannot pass or
+#                   fail by where the LAST sample lands on the curve
 #   SK4 fds       — last <= first + 32 and last < 1024
 #   SK5 threads   — last <= first + 16
 #   SK6 shutdown  — SIGTERM exits within 20 s
@@ -27,6 +29,11 @@
 #                      default 1 keeps the every-10-iterations drain)
 #   SOAK_RSS_BOUND_MB=160  SK3 budget (default 160 = 64M headroom + 96M rdb
 #                      caches; see the RSS_BOUND_MB note below)
+#   SOAK_ITER_SLEEP=1  seconds of pacing between churn iterations. 0.02 is the
+#                      high-rate diagnostic hammer for the RSS sawtooth repro;
+#                      NOT a gate profile: at ~20x rate two resident memtables
+#                      + allocator retention push the peak past the default
+#                      SK3 budget, so read the sample lines there, not SK3
 #   INIT_PRO_BIN=...   reuse a pre-built binary
 #
 # Self-SKIPs (exit 0, first stdout line "SKIP ...") when a precondition is
@@ -76,13 +83,30 @@ stop_pid() { # $1 pid — TERM, bounded wait, then KILL (never leaves a server)
 # --- duration / sampling profile ------------------------------------------
 SOAK_SECONDS="${SOAK_SECONDS:-600}"
 SOAK_WATCH="${SOAK_WATCH:-1}"
-# SK3 RSS growth budget (MiB). The rdb:// datastore (T2.3/Q33) keeps a bounded
-# in-memory cache: 64 MiB write buffer + ~32 MiB block cache, filled
-# monotonically until the first memtable flush. The 2026-11-27 1 h soak grew
-# +87M and looked linear, but a high-rate hammer run flushed at ~64 MiB and RSS
-# dropped 169M -> 128M before refilling -- a sawtooth, not a leak. The rdb
-# budget is therefore 64 MiB of general headroom + those 96 MiB of caches.
+SOAK_ITER_SLEEP="${SOAK_ITER_SLEEP:-1}"
+if ! [[ "$SOAK_ITER_SLEEP" =~ ^[0-9]+([.][0-9]+)?$ ]]; then SOAK_ITER_SLEEP=1; fi
+# SK3 RSS growth budget (MiB). The rdb:// datastore (T2.3/Q33) keeps in-memory
+# caches: a 64 MiB write buffer (x2 resident while a flush is in flight;
+# max_write_buffer_number=4) + ~32 MiB block cache, filled monotonically until
+# the first memtable flush. The 2026-11-27 1 h soak grew +87M and looked
+# linear; a high-rate hammer (SOAK_ITER_SLEEP=0.02) then flushed at ~64 MiB
+# and RSS dropped 169M -> 128M before refilling -- a memtable sawtooth whose
+# caches are capped by configuration. The old +64M bound was a P-F (2ee3eeb)
+# placeholder on this same rdb backend, validated by a 600 s run only
+# (+15M), never calibrated on any backend. Budget = 64 MiB of general headroom
+# + those 96 MiB. That budget is PROVISIONAL: a 1200 s hammer (3 flushes) did
+# not plateau -- troughs 158 -> 197 -> 275M with 409s accelerating and
+# throughput decaying -- so the RSS question is OPEN at hammer rate and the
+# normal-rate multi-hour run (SOAK_SECONDS=10800) is the decisive test. SK3 is
+# peak-based so that verdict does not depend on sample alignment.
+# Evidence provenance: the header prints the commit the script ran from and a
+# "-dirty" marker, so a log maps to a SHA (a confirm run started 44 s before
+# its commit could otherwise only be mapped by inference).
 RSS_BOUND_MB="${SOAK_RSS_BOUND_MB:-160}"
+PROV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo n/a)"
+if [[ -n "$(git -C "$ROOT" status --porcelain -- scripts/soak-e2e.sh 2>/dev/null)" ]]; then
+  PROV="$PROV-dirty"
+fi
 # Floor of 20 s: with the 5 s minimum sample interval that still yields >=3
 # samples (the spec asks for >=3 even on the 45 s battery profile).
 if ! [[ "$SOAK_SECONDS" =~ ^[0-9]+$ ]] || (( SOAK_SECONDS < 20 )); then
@@ -202,7 +226,7 @@ printf 'layer bytes for the soak e2e\n' >"$FIX/layer.tar"
 tar -cf "$DD/fixture.tar" -C "$FIX" manifest.json cfg.json layer.tar
 
 # --- boot + seed -----------------------------------------------------------
-echo "## soak e2e — long-run stability sweep (SOAK_SECONDS=$SOAK_SECONDS, sample interval ${INTERVAL}s, watch drain=$SOAK_WATCH, port $APORT/$RPORT)"
+echo "## soak e2e — long-run stability sweep (SOAK_SECONDS=$SOAK_SECONDS, sample interval ${INTERVAL}s, watch drain=$SOAK_WATCH, pacing ${SOAK_ITER_SLEEP}s, port $APORT/$RPORT, script=$PROV)"
 boot_server "$LOG1"
 if ! wait_ready; then
   bad "SK1 boot: server never answered on $BASE"
@@ -240,8 +264,9 @@ sample() { # RSS / fds / threads of the server pid + server log size
   th="$(awk '/^Threads:/{print $2}' "/proc/$SRV/status" 2>/dev/null || echo 0)"
   logk="$(( $(stat -c %s "$LOG1" 2>/dev/null || echo 0) / 1024 ))"
   SAMPLES=$((SAMPLES + 1))
-  if (( SAMPLES == 1 )); then S_RSS1=$rss; S_FD1=$fds; S_TH1=$th; fi
+  if (( SAMPLES == 1 )); then S_RSS1=$rss; S_RSS_MAX=$rss; S_FD1=$fds; S_TH1=$th; fi
   S_RSS2=$rss; S_FD2=$fds; S_TH2=$th
+  if (( rss > S_RSS_MAX )); then S_RSS_MAX=$rss; fi
   echo "note: sample $SAMPLES t=$((SECONDS - T0))s rss=$((rss / 1024))M fds=$fds threads=$th log=${logk}K iters=$ITERS errs=$ERRS"
 }
 
@@ -278,7 +303,7 @@ while (( SECONDS < DEADLINE )); do
     sample
     NEXT_SAMPLE=$(( NEXT_SAMPLE + INTERVAL ))
   fi
-  sleep 1
+  sleep "$SOAK_ITER_SLEEP"
 done
 
 # Drain: let the LAST bump reach Promoted before shutdown (SK7 asserts it).
@@ -314,10 +339,10 @@ fi
 
 # --- SK3/SK4/SK5: bounded growth ------------------------------------------
 if (( SAMPLES >= 2 )); then
-  if (( S_RSS2 <= S_RSS1 + RSS_BOUND_MB * 1024 )); then
-    ok "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M (bound +${RSS_BOUND_MB}M = 64M headroom + 96M rdb caches, $SAMPLES samples)"
+  if (( S_RSS_MAX <= S_RSS1 + RSS_BOUND_MB * 1024 )); then
+    ok "SK3 memory: rss $((S_RSS1 / 1024))M first, $((S_RSS_MAX / 1024))M peak, $((S_RSS2 / 1024))M last (peak bound +${RSS_BOUND_MB}M, $SAMPLES samples)"
   else
-    bad "SK3 memory: rss $((S_RSS1 / 1024))M -> $((S_RSS2 / 1024))M exceeds +${RSS_BOUND_MB}M"
+    bad "SK3 memory: rss $((S_RSS1 / 1024))M first, $((S_RSS_MAX / 1024))M peak, $((S_RSS2 / 1024))M last exceeds +${RSS_BOUND_MB}M"
   fi
   if (( S_FD2 <= S_FD1 + 32 )) && (( S_FD2 < 1024 )); then
     ok "SK4 fds: $S_FD1 -> $S_FD2 (bound +32, <1024)"
