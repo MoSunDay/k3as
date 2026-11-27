@@ -232,7 +232,7 @@ keep b1); 日志 `/tmp/soak600.log` (宿主本地)。(2) A8 agent 侧 401 路径
 **≥1 h soak FAIL — SOAK_SECONDS=3600, 3602 s, EXIT=1, 6/7**: SK1 boot ✓;
 SK2 churn 2867 轮 (≥1800) 0 错 (192 bumps → 193 Build children, 无 tag
 双子, 末 tag b2866); **SK3 memory ✗ — RSS 51→138M (+87M > 界 +64M)**, 119
-样本全程线性 (前/后半程 1.50 / 1.51M/min, ≈32 KB/轮, 无平台 — (1) 的
+样本全程线性 (前/后半程 1.50 / 1.51M/min, ≈31 KB/轮, 无平台 — (1) 的
 「增速放缓」是 600 s 短窗假象); SK4 fd 25→25 ✓; SK5 线程 55→55 ✓; SK6
 SIGTERM 0 s exit 0 ✓; SK7 重启存活 ✓ (keeper + newest-N 10 标签 + keep
 b1, observedTag=b2866); 日志 `/tmp/soak3600.log` (宿主本地; systemd 瞬态
@@ -247,6 +247,28 @@ watch」与「二次 1 h 看 cache 封顶」两组对照切分。cni0-free 节�
 (service-traffic / flannel / netpol) 仍待资源: 宿主 node04 为活集群节点
 (cni0 `10.244.0.1/24`, agent 在用), 三套件共存门按 `10.42` 前缀判定必
 SKIP, 不可删 cni0。评审结论改为 **not ready** (SK3 未过; 代码树不变)。
+
+**RSS 定性闭环 (2026-11-27 深夜; 只动 `scripts/soak-e2e.sh` + 本文件 —
+上一条的前置已解除)**: (a) 对照 A — 新增 `SOAK_WATCH=0` 开关关掉 watch
+drain, `SOAK_SECONDS=600` 独立跑: RSS 51→78M (+27M), 同刻 watch-on 档
+51→69M (+18M) → 关 watch 不降反升, **候选 (a) 排除** (watch drain 不是
+驱动项; 关 watch 后 churn 快 ~17%, 每轮增量同量级)。无侵入 `malloc_stats`
+(gdb 注入, 一次性): glibc system 21.9M vs in-use 8.2M (55 arena 保留);
+`MALLOC_ARENA_MAX=2` 独立 600 s 跑 50→63M (+13M, 同刻无 cap 档 +18M) →
+arena 保留是**基线项**, 不是增长项。perf `kmem:mm_page_alloc` 30 s 采样
+(184 页): 43% `rocksdb MemTableInserter::PutCFImpl`, 13% 瞬态
+`Bytes::from`, 9% 文件页 (WAL sync, 非 RSS), 4% tar — 新增匿名页的主体是
+RocksDB memtable arena (`write_buffer_size=64MiB`, `arena_block_size=1MiB`)。
+(b) 对照 B — 高速率 hammer (`SOAK_WATCH=0`, 去掉 churn sleep, 600 s,
+9531 轮 ≈ 1 h 档的 3.3×): RSS 78→169M 线性上升, t≈250 s RocksDB LOG 出现
+`Flushing memtable id 1` 后 **169M→128M (-41M)**, 回填至 240M; t≈520 s 第二
+次 flush **240M→195M (-45M)**, 再回填 200M — **有界锯齿, 不是泄漏**; 1 h 档的
++87M 只是首个上升沿 (同刻 memtable 尚未写满)。结论: RSS 线性增长 =
+RocksDB 有界缓存预热 (64MiB write buffer + ~32MiB block cache), 非
+watch/泄漏; `SK3` 的 +64M 界低于 rdb 后端的缓存预算 (旧界按嵌入式后端
+标定), 改为 `RSS_BOUND_MB` 默认 160 (= 64M headroom + 96M rdb caches),
+脚本内注明依据。**未动** `index.md`/`plan`/`decisions` (RSS 是否登记为
+正式 TODO 仍待用户裁决, P2)。
 
 ## Sweep — 长稳确认 + Bug 清扫 (P-A / P-B / P-C, 非 sprint; 无 TODO 状态变化) (2026-11-26)
 
