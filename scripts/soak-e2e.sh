@@ -96,9 +96,11 @@ if ! [[ "$SOAK_ITER_SLEEP" =~ ^[0-9]+([.][0-9]+)?$ ]]; then SOAK_ITER_SLEEP=1; f
 # (+15M), never calibrated on any backend. Budget = 64 MiB of general headroom
 # + those 96 MiB. That budget is PROVISIONAL: a 1200 s hammer (3 flushes) did
 # not plateau -- troughs 158 -> 197 -> 275M with 409s accelerating and
-# throughput decaying -- so the RSS question is OPEN at hammer rate and the
-# normal-rate multi-hour run (SOAK_SECONDS=10800) is the decisive test. SK3 is
-# peak-based so that verdict does not depend on sample alignment.
+# throughput decaying -- and the 10800 s normal-rate run (script=5ae69a5,
+# 2026-11-28) CONFIRMED a defect: troughs 113 -> 196M (+83M/cycle), peak 217M,
+# SK3 FAIL. RSS is a formal defect (a slow-growth structure not reclaimed by a
+# memtable flush); the 160 budget stays so the gate stays red until fixed. SK3
+# is peak-based so the verdict does not depend on sample alignment.
 # Evidence provenance: the header prints the commit the script ran from and a
 # "-dirty" marker, so a log maps to a SHA (a confirm run started 44 s before
 # its commit could otherwise only be mapped by inference).

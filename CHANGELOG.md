@@ -296,18 +296,22 @@ merge-patch 与 Deployment status 写并发); 与 hammer 并行的 1 h 常速跑
 指出「有界」只有 2 个周期、谷底抬升、证据跑 ERRS 未披露。补跑三组 hammer
 (`SOAK_ITER_SLEEP=0.02`, 暂存副本, 均 SK2 FAIL — ERRS 全为 `replicas -> 409`
 加 1 次 `000`; 409 随运行时间**加速**, 同期吞吐从 15.7 衰减到 ~9 轮/s,
-即服务端写延迟随 revision 数上升、竞态窗口变宽):
+即服务端写延迟随 revision 数上升、竞态窗口变宽; **三跑全部与 (f) 并行**
+((d) 另与 (c) 重叠 ≈30 s、与 (e) 重叠 ≈3 min), 故该加速/衰减结论带负载
+混淆, 不是无负载结论):
 (c) 默认分配器 1200 s (`/tmp/soak-hammer3.log`, 16489 轮, 与 (f) 并行): 3 次
 flush (RocksDB LOG t≈274/569/886 s, 无 stall), 采样峰/谷 175→158, 239→197,
 308→275, 末 346M — **谷底每周期 +39/+78M, 不封顶**; ERRS=362。
-(d) `MALLOC_ARENA_MAX=2` 900 s (`/tmp/soak-hammer-arena.log`, 11681 轮): 2 次
-flush (t≈325/645): 129→**76 (-53M, 回到起点 71M)**, 148→143 (-5M), 之后
-143M 持平 t=660–870 (≈2400 轮零增长, 第三个 memtable 复用 arena 内保留块),
-末 148M; ERRS=180。该跑 EXIT=2: 我在运行中改写了暂存脚本副本, bash 增量
-读取在 post-loop 报语法错误 (样本有效, SK2–SK7 判定缺失)。
+(d) `MALLOC_ARENA_MAX=2` 900 s (`/tmp/soak-hammer-arena.log`, 11681 轮,
+与 (f) 并行, 并与 (c) 重叠 ≈30 s / 与 (e) 重叠 ≈3 min): 2 次 flush
+(t≈325/645): 129→**76 (-53M, 回到起点 71M)**, 148→143 (-5M), 之后 143M
+持平 t=660–870 (≈2400 轮零增长; **推断**为第三个 memtable 复用 arena 内保留
+块, 无 heap/malloc 证据), 末 148M; ERRS=180。该跑 EXIT=2: 我在运行中
+改写了暂存脚本副本, bash 增量读取在 post-loop 报语法错误 (样本有效,
+SK2–SK7 判定缺失)。
 (e) `MALLOC_MMAP_THRESHOLD_=524288` 900 s (`/tmp/soak-hammer-mmap.log`,
-12716 轮): 2 次 flush (t≈310/600): 167→117 (-50M), 199→160 (-39M), 末 254M;
-ERRS=150。
+12716 轮, 与 (f) 并行, 并与 (d) 重叠 ≈3 min): 2 次 flush (t≈310/600):
+167→117 (-50M), 199→160 (-39M), 末 254M; ERRS=150。
 (f) 1 h 常速确认跑 (`/tmp/soak3600-confirm.log`, 22:12:02 起于 db05a4f 之前
 44 s 的工作树): 119 样本 RSS 51→137M (+86M, 与上次 138M 同曲线), 2784 轮,
 errs=5 (与 (c) 并行期间 2×409 + 1×`000` 超时); **EXIT=2 — 脚本在运行中被
@@ -331,8 +335,31 @@ SST index 填充、按 revision 增长的内存结构、arena 碎片), 需 heap 
 保留为常速档的**临时**预算。`SOAK_SECONDS=45` battery 7/7 PASS (暂存副本
 50→54M 峰 54M; 入库副本 50→54M 峰 54M, 头行 `script=db05a4f-dirty` 溯源生效)。
 下一步: 常速 `SOAK_SECONDS=10800` (≥2 次 flush, 无并行负载, 默认分配器) 已从
-本条目所在提交的干净树启动 (头行 `script=<sha>` 可核) — 日志 `/tmp/soak10800.log`, 结果待登记; 若谷底
+本条目所在提交的干净树启动 (头行 `script=5ae69a5` 可核) — 日志 `/tmp/soak10800.log`, 结果待登记; 若谷底
 仍逐周期抬升, RSS 转正式缺陷 (候选 ① 对照跑 `MALLOC_ARENA_MAX=2`)。
+**预告**: SK3 的 160M 是**临时**预算 — 若谷底抬升, 峰值可能超 53+160=213M
+而 FAIL; 这是预算的预期行为, 不等于代码回归 (结果见下「10800 s 决定性跑
+登记」)。
+
+**10800 s 决定性跑登记 (2026-11-28; RSS 转正式缺陷)**: 常速干净跑
+(`scripts/soak-e2e.sh`, SOAK_SECONDS=10800, 采样 30 s, 默认分配器, 无并行
+负载; 头行 `script=5ae69a5`, 非 dirty): **EXIT=1, 6/7, 10801 s** — SK1 ✓;
+SK2 churn **8595 轮 0 错** (573 bumps → 574 Build children, 无 tag 双子, 末 tag
+b8581) — **常速干净跑 0 次 409** (与并行负载下 1 h 跑出现 2 次对照, 支持 409
+由写延迟/并行负载放大); **SK3 ✗ — RSS 53M 首 / 217M 峰 (t≈10290 s) / 200M
+末, 超 53+160=213M**; SK4 fd 25→27 ✓; SK5 线程 56→56 ✓; SK6 SIGTERM 0 s exit
+0 ✓; SK7 重启存活 ✓ (keeper + newest-10 标签 + keep b1, observedTag=b8581)。
+谷底序列 (常速 10800 s 仅 2 次 flush; 首次 ≈5200 s): 169M → **113M** (t=5190
+s, -56M) → 回填 214M → **196M** (t=10350 s, -18M) — **谷底逐周期 +83M**, 无
+封顶。判定: **RSS 为正式缺陷** (存在不随 memtable flush 回收的慢增长结构),
+不是缓存预热可完全解释; 机制未定 (block cache/SST index/filter、按 revision
+增长的内存结构、arena 碎片), 下一步 heap profile。关联假设: 409 加速与 RSS
+抬升可能同根 — 按 revision 增长的内存结构同时推高写延迟与 RSS, heap profile
+应同时回答两者 (不再作为独立条目)。Build 累积 574 个 (`logTail` 4 KiB 封顶
+≈2.3 MB) 数量级排除为 RSS 驱动, 但 **Build 无 GC 本身是长期增长项** — 已
+登记 `plan/08-delivery.md` T8.3。`index.md` 的 RSS TODO 登记仍待用户裁决
+(P2, 未动)。流程: 本跑从已提交树启动 (无暂存副本、无运行中改写), 溯源头行
+可核。
 
 ## Sweep — 长稳确认 + Bug 清扫 (P-A / P-B / P-C, 非 sprint; 无 TODO 状态变化) (2026-11-26)
 
