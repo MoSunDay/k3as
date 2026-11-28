@@ -186,6 +186,10 @@ Decisions: **Q56** (ServicePipeline/Build), **Q57** (TrafficSplit), **Q58**
   lastBuild → SP 卡在 Building 永不 Failed, 现在要求 `phase == Failed`
   且同名。P-F `scripts/soak-e2e.sh` SK1–SK7 (rdb + registry + pipeline 持续
   churn, RSS/fd/线程采样, SIGTERM 20 s, 重启存活; battery 档 45 s)。
+- **As-built (长稳评审 2026-11-28)** — **Build 无 GC (T8.3 长期增长项)**:
+  每次 tag transition 生成一个 immutable `Build`, 当前无 TTL/上限回收;
+  10800 s soak 累积 574 个 (`logTail` 4 KiB 封顶 ≈2.3 MB) — 数量级排除为
+  RSS 驱动, 但对象数随 tag 数无界增长。是否补 GC/TTL 待裁决 (登记即本条)。
 
 - **依赖 / Depends on** — T8.1 (push client + `docker save` importer), T6.3
   (embedded registry), T1.2 (apiserver CAS), T3.1 (informer/workqueue
