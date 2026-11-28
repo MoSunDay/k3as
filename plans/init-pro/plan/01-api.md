@@ -100,8 +100,11 @@ complete Kubernetes API coverage.
   217M 峰 / 200M 末 (超临时预算 +160M); 仅 2 次 flush 的谷底 113M → 196M
   (+83M/周期), 无封顶 → **RSS 为正式缺陷** (不随 flush 回收的慢增长结构,
   非缓存预热); 机制待 heap profile (block cache/SST index/filter、按 revision
-  增长的内存结构、arena 碎片)。SK2 8595 轮 0 错 (常速无 409)。证据:
-  CHANGELOG 同日「10800 s 决定性跑登记」。
+  增长的内存结构、arena 碎片)。对照 (g) `MALLOC_ARENA_MAX=2` 1200 s hammer:
+  谷底 75→176→184M — 分配器只压低绝对水平 (峰 194M vs 默认 346M), 不消除
+  抬升; 候选 ① 单独不足以修复。SK2 8595 轮 0 错 (常速无 409); hammer 无
+  并行负载仍 411/15986 次 409 → 409 加速由写速率/revision 数驱动。证据:
+  CHANGELOG 同日「10800 s 决定性跑登记」+ (g)。
 
 - **依赖 / Depends on** — T1.1, T2.2
 
