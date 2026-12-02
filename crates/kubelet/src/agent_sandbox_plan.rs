@@ -8,6 +8,7 @@
 //! retry backoff curve (H2).
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,9 +16,16 @@ use serde_json::Value;
 
 use crate::agent_objects as objs;
 use crate::agent_sandbox::{sanitize_attempt_id, RUNNER_TARGET, WORKSPACE_TARGET};
-use api::agent_policy::{
-    AgentPolicySpec, AgentSandboxSpec, EffectivePolicy, SANDBOX_AUDIT_FILE, SANDBOX_POLICY_FILE,
-};
+use api::agent_policy::{AgentPolicySpec, AgentSandboxSpec, EffectivePolicy, SANDBOX_AUDIT_FILE};
+
+#[path = "agent_sandbox_elf.rs"] // D8: dynamic-loader closure staging (pure ELF64 parse)
+mod elf;
+#[path = "agent_sandbox_workspace.rs"] // Q63: node-owned `.init-pro` control plane
+pub(crate) mod workspace;
+
+/// Effective policy executed by the runner. This lives in the private
+/// rootfs, not on the shared workspace/NFS surface.
+pub(crate) const RUNNER_POLICY_TARGET: &str = "/runner/policy.json";
 
 /// Decode one optional spec field. `None` = absent (or null) => the
 /// legacy Q37 path; `Some(Err)` = malformed => deterministic `*SpecInvalid`.
@@ -75,7 +83,7 @@ pub(crate) fn container_plan(
         "--workdir".to_string(),
         WORKSPACE_TARGET.to_string(),
         "--policy".to_string(),
-        SANDBOX_POLICY_FILE.to_string(),
+        RUNNER_POLICY_TARGET.to_string(),
         "--audit".to_string(),
         SANDBOX_AUDIT_FILE.to_string(),
         "--attempt".to_string(),
@@ -109,31 +117,91 @@ pub(crate) fn container_plan(
     (argv, envs)
 }
 
-/// Stage the operator runner dir INTO the private rootfs at `/runner`
-/// (Q63): nsrun `:ro` binds are NOEXEC (`harden_mount`), so a read-only
-/// bind can never exec the runner — root-owned copies in the private
-/// rootfs keep the runner unmodifiable by the sandbox uid (by ownership)
-/// AND executable. Per-attempt private bytes.
+/// Stage ONLY the hardened runner file into the private rootfs at
+/// `/runner/<basename>` (Q63), plus its dynamic-loader/`DT_NEEDED`
+/// closure. The historical implementation copied the runner's whole parent
+/// dir — an `INIT_PRO_AGENT_HARDENED_RUNNER_BIN` override pointing into
+/// `/usr/local/bin` or `target/debug` dragged every unrelated file (and
+/// subdir) into the sandbox. Now:
+/// * `fs::copy` of the single runner file (a symlinked override resolves
+///   through the copy, which is what `is_exec_file` validated);
+/// * root-owned `0555`, so the sandbox uid can read+exec but never write
+///   (nsrun `:ro` binds are NOEXEC — `harden_mount` — which is why the
+///   bytes live INSIDE the rootfs in the first place);
+/// * the destination entry is removed by name first, so a planted symlink
+///   at the destination is never followed (`fs::copy` follows symlinks).
+///
+/// Statically linked ELF runners stage nothing extra; a dynamically linked
+/// runner gets its loader + transitive `DT_NEEDED` libs at the host paths
+/// via `elf::stage_elf_closure`.
 pub(crate) fn stage_runner_into_rootfs(rootfs: &Path, runner: &Path) -> std::io::Result<()> {
-    let src_dir = runner.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "runner has no parent dir")
+    use std::os::unix::fs::PermissionsExt;
+    let source = std::fs::read(runner)?;
+    if !elf::is_elf(&source) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hardened runner must be an ELF binary; script interpreters are not staged",
+        ));
+    }
+    let name = runner.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "runner has no file name")
     })?;
     let dst_dir = rootfs.join(RUNNER_TARGET.strip_prefix('/').unwrap_or(RUNNER_TARGET));
-    fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dst)?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                copy_tree(&from, &to)?;
-            } else {
-                std::fs::copy(&from, &to)?;
-            }
+    std::fs::create_dir_all(&dst_dir)?;
+    let dst = dst_dir.join(name);
+    match std::fs::symlink_metadata(&dst) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("runner destination is a directory: {}", dst.display()),
+            ));
         }
-        Ok(())
+        Ok(_) => std::fs::remove_file(&dst)?, // unlink a planted symlink itself
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    copy_tree(src_dir, &dst_dir)
+    std::fs::copy(runner, &dst)?;
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o555))?;
+    let staged = elf::stage_elf_closure(rootfs, runner)?;
+    if !staged.is_empty() {
+        tracing::debug!(target: "init-pro", files = staged.len(),
+            "staged the agent-runner dynamic-loader closure into the sandbox rootfs (D8)");
+    }
+    Ok(())
+}
+
+/// Stage the exact effective-policy bytes into the attempt-private rootfs.
+/// The workspace copy remains useful to operators, but a shared/NFS writer
+/// cannot replace the policy the runner actually executes.
+pub(crate) fn stage_policy_into_rootfs(
+    rootfs: &Path,
+    eff: &EffectivePolicy,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let body = serde_json::to_vec(eff)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let dir = rootfs.join("runner");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("policy.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "private policy destination is a directory",
+            ))
+        }
+        Ok(_) => std::fs::remove_file(&path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(&path)?;
+    file.write_all(&body)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+    file.sync_all()
 }
 
 /// Host-side path of one in-container `/workspace/...` path (T7.7 D7):
@@ -149,20 +217,16 @@ fn host_path_for(ws_host: &Path, in_container: &str) -> PathBuf {
 /// T7.7 D7 (Q63): write the attempt's [`EffectivePolicy`] (the camelCase
 /// wire form, Q10) to `<ws>/.init-pro/policy.json` — the file the
 /// hardened `agent-runner` reads fail-closed at
-/// `/workspace/.init-pro/policy.json`. `0644`: world-readable (the
-/// sandbox uid must read it), owner-writable (the node owns the bytes);
-/// policy content is never a secret.
+/// `/workspace/.init-pro/policy.json` as an operator-visible copy. The
+/// runner executes [`stage_policy_into_rootfs`] bytes instead. Delegates to the secure control
+/// plane ([`workspace::prepare`]): the write is remove + `create_new`
+/// (`O_EXCL`, so a planted symlink is never followed) and lands as a
+/// node-owned `0644` regular file (world-readable — the sandbox uid must
+/// read it; policy content is never a secret). Any violation is an `Err`.
 pub(crate) fn write_policy_file(ws_host: &Path, eff: &EffectivePolicy) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = host_path_for(ws_host, SANDBOX_POLICY_FILE);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let body = serde_json::to_vec(eff)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, body)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-    Ok(path)
+    workspace::prepare(ws_host, &body)
 }
 
 /// `<data>/agent-sandbox/`: the root of the per-attempt private trees.
@@ -240,12 +304,18 @@ pub(crate) fn pending_reason(body: &Value) -> Option<&str> {
 
 /// Advisory post-verdict denial count (T7.7 D7, Q63): lines of the
 /// in-workspace audit JSONL whose `type` is `ActionDenied` AND whose
-/// `attempt` matches this attempt. The file is agent-tamperable by
-/// design (it lives in the writable workspace) — the node-side verdict
-/// stays authoritative, so the count is advisory only. `None` = absent
-/// or unreadable (nothing to report).
+/// `attempt` matches this attempt. The file's CONTENT is sandbox-writable
+/// by design (a node-owned `0666` file the runner appends to, inside the
+/// node-owned `0755` control dir) — the node-side verdict stays
+/// authoritative, so the count is advisory only. Only the last 256 KiB of
+/// the append-only file are read. `None` = absent, unreadable, or a
+/// symlink/FIFO (the read is no-follow, Q63).
 pub(crate) fn audit_denial_count(ws_host: &Path, attempt: &str) -> Option<usize> {
-    let body = std::fs::read_to_string(host_path_for(ws_host, SANDBOX_AUDIT_FILE)).ok()?;
+    // Bound the read: the audit is sandbox-writable and must never be able
+    // to balloon the node's memory.
+    const MAX_AUDIT_BYTES: u64 = 256 * 1024;
+    let body =
+        workspace::read_control_file(&host_path_for(ws_host, SANDBOX_AUDIT_FILE), MAX_AUDIT_BYTES)?;
     let is_denial = |line: &str| -> bool {
         serde_json::from_str::<Value>(line)
             .map(|v| {

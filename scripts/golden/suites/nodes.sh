@@ -365,6 +365,18 @@ for p in items:
     [[ "$G26_LEFT" != "LEFT" ]] && break
     sleep 0.5
   done
+  # G25-style bounded CRI convergence (120 x 0.5s): the API pod-gone loop
+  # above only proves the apiserver GC deleted the Pod objects; the
+  # node-side kubelet/containerd teardown (StopPodSandbox) trails behind it.
+  # Waiting here keeps the agent drain + rm -rf below from racing a live
+  # sandbox. It is a WAIT, not a second gate: on timeout the existing agent
+  # drain and the final zero-residue `assert_no_run_shims` stay authoritative.
+  for _ in $(seq 1 120); do
+    G26_CRI="$(INIT_PRO_DATA_DIR="$G26TMP/ag" "$BIN" crictl pods -o json 2>/dev/null \
+      | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("items",[])))' 2>/dev/null || echo 99)"
+    [[ "$G26_CRI" == "0" ]] && break
+    sleep 0.5
+  done
   kill "$SRV2" 2>/dev/null || true; wait "$SRV2" 2>/dev/null || true; SRV2=""
   kill -TERM "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; AGENT_PID=""
   assert_no_run_shims "$G26TMP" || FAIL=$((FAIL+1))
@@ -487,7 +499,10 @@ for p in items:
     curl -s --max-time 5 -o /dev/null "http://$G30IP2:8080/followme" 2>/dev/null || true
     sleep 3   # >= several follow ticks to observe the appended line
     G30F_NOW="$(wc -l <"$G30TMP/follow.out")"
-    kill "$G30F_PID" 2>/dev/null || true; wait "$G30F_PID" 2>/dev/null || true
+    # SIGKILL + wait: the assertion data is already collected above, so no
+    # graceful client shutdown is needed; a follow client that inherited
+    # SIGTERM ignored would survive `kill` and hang this wait forever.
+    kill -KILL "$G30F_PID" 2>/dev/null || true; wait "$G30F_PID" 2>/dev/null || true; G30F_PID=""
     if [[ "${G30F_NOW:-0}" -gt "${G30F_BASE:-0}" ]]; then
       ok "G30  kubectl logs -f streams appended lines (client poll follow)  (T4.2 Scope C, Q31)"
       PASS=$((PASS+1))
@@ -523,6 +538,18 @@ except Exception: sys.exit(0)
 for p in items:
   if p.get("metadata",{}).get("labels",{}).get("app")=="g30": print("LEFT"); break' 2>/dev/null || true)"
     [[ "$G30_LEFT" != "LEFT" ]] && break
+    sleep 0.5
+  done
+  # G25-style bounded CRI convergence (120 x 0.5s): the API pod-gone loop
+  # above only proves the apiserver GC deleted the Pod objects; the
+  # node-side kubelet/containerd teardown (StopPodSandbox) trails behind it.
+  # Waiting here keeps the agent drain + rm -rf below from racing a live
+  # sandbox. It is a WAIT, not a second gate: on timeout the existing agent
+  # drain and the final zero-residue `assert_no_run_shims` stay authoritative.
+  for _ in $(seq 1 120); do
+    G30_CRI="$(INIT_PRO_DATA_DIR="$G30TMP/ag" "$BIN" crictl pods -o json 2>/dev/null \
+      | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("items",[])))' 2>/dev/null || echo 99)"
+    [[ "$G30_CRI" == "0" ]] && break
     sleep 0.5
   done
   kill "$SRV2" 2>/dev/null || true; wait "$SRV2" 2>/dev/null || true; SRV2=""

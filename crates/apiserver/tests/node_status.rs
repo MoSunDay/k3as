@@ -3,9 +3,12 @@
 //!
 //! In-process axum transport (pod_status.rs pattern) over a shared
 //! `EmbeddedStorage`: PUT writes `.status` (spec/metadata preserved),
-//! PATCH merges per Content-Type but persists only `.status`, 404 on a
-//! missing node, 422 on a body without `.status`, 409 on a stale-write
-//! race, and the response carries the projected `resourceVersion`.
+//! PATCH merges per Content-Type but persists only `.status` (smuggled
+//! metadata/spec/typeMeta edits are dropped, with a generic-route control),
+//! 404 on a missing node, 422 on a body without `.status`, 409 on a
+//! stale-write race, and the response carries the projected
+//! `resourceVersion`. Conflict/replay semantics (T1.2c) live in
+//! `node_status_patch_conflict.rs`.
 
 use std::sync::Arc;
 
@@ -258,4 +261,87 @@ async fn status_write_conflicts_surface_as_409() {
     .await;
     assert_eq!(code, StatusCode::OK, "body: {body}");
     assert_eq!(body["metadata"]["labels"]["raced"], "yes");
+}
+
+#[tokio::test]
+async fn status_patch_drops_metadata_spec_and_type_meta_edits() {
+    // Only `.status` is writable through the status route: smuggled
+    // `metadata` / `spec` edits are dropped and the stored typeMeta is kept.
+    // Route discrimination matters here: the generic item PATCH
+    // (`item::do_patch`, `PATCH /api/v1/nodes/<name>`) lands those edits, so
+    // a test that PATCHed the item path by mistake would assert the wrong
+    // contract -- the control at the end proves the two routes apart.
+    let store = Arc::new(EmbeddedStorage::new());
+    let name = "worker-immutable";
+    create_node(name, store.clone()).await;
+    let status_uri = format!("/api/v1/nodes/{name}/status");
+    let smuggled = json!({
+        "metadata": {"labels": {"smuggled": "yes"}, "annotations": {"x": "y"}},
+        "spec": {"providerID": "evil://smuggled"},
+        "status": {"phase": "Running"}
+    });
+
+    // merge-patch: status lands, metadata/spec edits are dropped.
+    let (code, body) = send(
+        "PATCH",
+        &status_uri,
+        Some("application/merge-patch+json"),
+        smuggled.clone(),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"]["phase"], "Running");
+    assert_eq!(body["metadata"]["labels"]["role"], "agent");
+    assert_eq!(body["metadata"]["labels"]["smuggled"], Value::Null);
+    assert_eq!(body["metadata"]["annotations"]["x"], Value::Null);
+    assert_eq!(body["spec"]["providerID"], "init-pro://worker-1");
+    assert_eq!(body["apiVersion"], "v1", "stored typeMeta preserved");
+    assert_eq!(body["kind"], "Node");
+
+    // json-patch: same contract (a whole-metadata replace is dropped too).
+    let (code, body) = send(
+        "PATCH",
+        &status_uri,
+        Some("application/json-patch+json"),
+        json!([
+            {"op": "replace", "path": "/spec/providerID", "value": "evil://json"},
+            {"op": "replace", "path": "/metadata",
+             "value": {"name": name, "labels": {"smuggled": "json"}}},
+            {"op": "replace", "path": "/status/phase", "value": "Ready"}
+        ]),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"]["phase"], "Ready");
+    assert_eq!(body["spec"]["providerID"], "init-pro://worker-1");
+    assert_eq!(body["metadata"]["name"], name);
+    assert_eq!(body["metadata"]["labels"]["role"], "agent");
+    assert_eq!(body["metadata"]["labels"]["smuggled"], Value::Null);
+
+    // The RAW storage blob proves the same: stored metadata/spec verbatim.
+    let key = storage::Key::new("", "nodes", "", name);
+    let raw = store.get(&key).await.unwrap().unwrap().value;
+    assert_eq!(raw["spec"]["providerID"], "init-pro://worker-1");
+    assert_eq!(raw["metadata"]["labels"]["role"], "agent");
+    assert!(raw.pointer("/metadata/labels/smuggled").is_none());
+    assert!(raw.pointer("/metadata/annotations/x").is_none());
+
+    // Control: the SAME merge-patch through the generic item route lands
+    // every smuggled edit (standard `PATCH /nodes/<name>` semantics).
+    let control = "worker-immutable-control";
+    create_node(control, store.clone()).await;
+    let (code, body) = send(
+        "PATCH",
+        &format!("/api/v1/nodes/{control}"),
+        Some("application/merge-patch+json"),
+        smuggled,
+        store,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "control body: {body}");
+    assert_eq!(body["metadata"]["labels"]["smuggled"], "yes");
+    assert_eq!(body["metadata"]["annotations"]["x"], "y");
+    assert_eq!(body["spec"]["providerID"], "evil://smuggled");
 }

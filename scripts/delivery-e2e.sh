@@ -34,6 +34,12 @@
 #   DL10 archive   — source.archive (docker-free, Q56) + restart with a
 #                    nonexistent docker bin -> Build Succeeded, Promoted v6,
 #                    registry content survived the restart (data dir, Q40).
+#   DL11 history   — 12 terminal + 1 active Build children created through
+#                    the real API -> the controller's reconcile keeps the
+#                    newest 10 terminal children plus the active one and
+#                    reclaims every older terminal child (the v6 Build +
+#                    web-hist-00/01), pipeline stays converged (T8.3
+#                    long-run GC, chronological, owner-scoped).
 #
 # SKIP contract: missing binary/curl/python3/tar or unwired flags => one
 # `SKIP ` line on stdout, exit 0. Each check prints `OK   DL<n> <text>`;
@@ -377,17 +383,71 @@ gate_dl10() {
   NOTE="docker bin nonexistent, no docker call; tags after restart: $(jget "$OUT/tags.json" "d.get('tags')")"
 }
 
+# --- DL11: terminal-Build history is bounded per owner (T8.3 long-run GC) ----
+# 12 synthetic terminal children + 1 non-terminal child are created through
+# the REAL API (ownerReferences -> the live ServicePipeline uid), on top of
+# the gates' own v1..v6 children. Newest-N is CHRONOLOGICAL (storage
+# revision: the apiserver stamps no creationTimestamp and a Build name is no
+# time order), so the controller's own reconcile must reclaim every OLDER
+# terminal child -- the gates' own Builds first, then web-hist-00/01 -- and
+# keep the newest 10 terminal + the active one. Nothing is deleted by hand.
+hist_bounded() { # 10 terminal + 1 active = 11 items
+  builds_get
+  jtest "$OUT/builds.json" "len(d['items']) == 11 and sum(1 for b in d['items'] if b.get('status',{}).get('phase') in ('Succeeded','Failed')) == 10"
+}
+gate_dl11() {
+  local uid c i name pre
+  sp_get
+  uid="$(jget "$OUT/sp.json" "d['metadata'].get('uid','')")"
+  [[ -n "$uid" ]] || { WHY="ServicePipeline web carries no metadata.uid"; return 1; }
+  # Terminal children present BEFORE the synthetic ones (the LIST is
+  # revision ordered): every one is older than what follows and goes.
+  builds_get
+  pre="$(jget "$OUT/builds.json" "' '.join(b['metadata']['name'] for b in d['items'] if b.get('status',{}).get('phase') in ('Succeeded','Failed'))")"
+  for i in 00 01 02 03 04 05 06 07 08 09 10 11; do
+    name="web-hist-$i"
+    printf '%s' "{\"apiVersion\":\"init-pro.io/v1\",\"kind\":\"Build\",\"metadata\":{\"name\":\"$name\",\"namespace\":\"$NS\",\"ownerReferences\":[{\"apiVersion\":\"init-pro.io/v1\",\"kind\":\"ServicePipeline\",\"name\":\"web\",\"uid\":\"$uid\",\"controller\":true}]},\"spec\":{\"pipeline\":\"web\",\"image\":{\"repository\":\"$REF\",\"tag\":\"hist\"},\"source\":{\"archive\":\"$FIXTURE\"}},\"status\":{\"phase\":\"Succeeded\",\"image\":\"$REF:hist\"}}" > "$TMP/hist-$i.json"
+    c="$(http POST "$TMP/hist-$i.json" "$NSP/builds")"
+    [[ "$c" == 201 ]] || { WHY="POST Build $name -> $c: $(head -c 200 "$TMP/last.out")"; return 1; }
+  done
+  # The active child uses an unknown phase: the Build worker leaves it alone,
+  # so "active Builds are never reclaimed" stays observable at assert time.
+  printf '%s' "{\"apiVersion\":\"init-pro.io/v1\",\"kind\":\"Build\",\"metadata\":{\"name\":\"web-hist-12\",\"namespace\":\"$NS\",\"ownerReferences\":[{\"apiVersion\":\"init-pro.io/v1\",\"kind\":\"ServicePipeline\",\"name\":\"web\",\"uid\":\"$uid\",\"controller\":true}]},\"spec\":{\"pipeline\":\"web\",\"image\":{\"repository\":\"$REF\",\"tag\":\"hist-active\"},\"source\":{\"archive\":\"$FIXTURE\"}},\"status\":{\"phase\":\"Holding\"}}" > "$TMP/hist-active.json"
+  c="$(http POST "$TMP/hist-active.json" "$NSP/builds")"
+  [[ "$c" == 201 ]] || { WHY="POST active Build -> $c: $(head -c 200 "$TMP/last.out")"; return 1; }
+  wait_until 90 hist_bounded || { WHY="Builds after 90 s: $(builds_summary) (expected 10 terminal + 1 active)"; return 1; }
+  # Every older terminal child went (the gates' own v1..v6 Builds, then the
+  # two oldest synthetic ones); the newest 10 terminal + the active one stay.
+  for name in $pre web-hist-00 web-hist-01; do
+    [[ "$(code "$BASE$NSP/builds/$name")" == 404 ]] || { WHY="$name survived the retention sweep"; return 1; }
+  done
+  for name in web-hist-02 web-hist-11 web-hist-12; do
+    [[ "$(code "$BASE$NSP/builds/$name")" == 200 ]] || { WHY="$name was reclaimed by the retention sweep"; return 1; }
+  done
+  jtest "$OUT/builds.json" "any(b['metadata']['name'] == 'web-hist-12' and b['status']['phase'] == 'Holding' for b in d['items'])" \
+    || { WHY="the non-terminal Build was not preserved verbatim: $(builds_summary)"; return 1; }
+  # Evicting an older child of the CURRENT tag is safe: v6 is observed, so
+  # the pipeline stays converged (no rebuild minted, no status churn).
+  sp_get
+  jtest "$OUT/sp.json" "d['status'].get('observedTag') == 'v6' and d['status'].get('phase') == 'Promoted'" \
+    || { WHY="pipeline left the converged v6 state after the sweep: $(head -c 300 "$OUT/sp.json")"; return 1; }
+  # Repeated reconciles are idempotent (the 2 s resync keeps running).
+  sleep 5
+  hist_bounded || { WHY="history drifted after the resync: $(builds_summary)"; return 1; }
+  NOTE="kept 10 terminal + 1 active, reclaimed $(echo $pre web-hist-00 web-hist-01 | wc -w) older terminal children"
+}
+
 # --- run the checks ---------------------------------------------------------
 run_gate DL1 "server booted with registry (/v2/ 200) + pipeline plane; init-pro.io/v1 discovery lists servicepipelines/builds/trafficsplits; fake docker shim on INIT_PRO_DOCKER" gate_dl1
 if (( FAIL > 0 )); then
-  for n in 2 3 4 5 6 7 8 9 10; do skip "DL$n  not attempted (DL1 boot failed)"; done
+  for n in 2 3 4 5 6 7 8 9 10 11; do skip "DL$n  not attempted (DL1 boot failed)"; done
   summary
 fi
 run_gate DL2 "Deployment web + ServicePipeline web -> one Build child Succeeded (logTail has 'fake docker build ok'), pipeline Promoted" gate_dl2
 run_gate DL3 "registry GET /v2/$REPO/tags/list contains v1" gate_dl3
 run_gate DL4 "Deployment web container app image == $REPO:v1 at the registry host; status.observedTag == v1" gate_dl4
 if (( FAIL > 0 )); then
-  for n in 5 6 7 8 9 10; do skip "DL$n  not attempted (DL2-DL4 did not pass)"; done
+  for n in 5 6 7 8 9 10 11; do skip "DL$n  not attempted (DL2-DL4 did not pass)"; done
   summary
 fi
 run_gate DL5 "tag v2 -> second Succeeded Build, observedTag v2, Deployment image :v2, tags v1+v2" gate_dl5
@@ -396,4 +456,5 @@ run_gate DL7 "release 20%/50% + tag v3 -> canary Deployment $CAN_DEP + Service $
 run_gate DL8 "tag v4 soaking at 30% + abort=true -> Aborted, canary children 404, observedTag v3, stable image :v3, weights 100/0" gate_dl8
 run_gate DL9 "release weight 150 + tag v5 -> phase Failed with Ready=False/ReleaseInvalid" gate_dl9
 run_gate DL10 "source.archive + restart with INIT_PRO_DOCKER=/nonexistent/docker-fake -> Build Succeeded docker-free, Promoted v6, registry tags survived the restart" gate_dl10
+run_gate DL11 "12 terminal + 1 active Build children -> reconcile keeps the newest 10 terminal (chronological) + the active one, older children reclaimed, pipeline stays converged (owner-scoped, idempotent)" gate_dl11
 summary

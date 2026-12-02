@@ -123,6 +123,34 @@ inference track.
   即永久压制；写回缓存无淘汰，DELETED 不清理。见 plan/04 遗留发现 F4。
 - **As-built (长稳清扫 2026-11-26, P-D K10)** — Agent watch 的 re-LIST
   退避与 pod watch 共用 `kubelet/watch_backoff.rs` (500 ms 倍增到 5 min)。
+- **As-built (follow-up 2026-11-28, 状态写回 `PatchOutcome`; F4「先记后发」
+  候选闭环)** — `patch_if_changed` 过去先写去重缓存再发 PATCH, 一次
+  409/5xx/传输失败就让同 body 永久不再发送 (早期失败路径的终态体首当其
+  冲)。现在 `crates/kubelet/src/agent_exec.rs` 返回
+  `PatchOutcome {Applied, Deduped, Failed}`: 去重缓存 (`Written`) 只在 PATCH
+  被 **2xx** 接受后才更新, 失败保持可重试 (下一轮同 body 真正重发),
+  `is_confirmed` = Applied|Deduped; `agents.rs` `report_missing_runner` 的
+  reported-set 同样只在确认后插入 (RunnerMissing 不再"说一次就哑")。判重键
+  保持 `name#uid`。同批 Q63 env hygiene: legacy (Q37) runner 命令抽成
+  `legacy_command` 并经 `strip_node_operator_env` 剥掉**全部** `INIT_PRO_*`
+  节点 operator/broker env (broker socket、policy 等), 用户 provider env
+  (`OPENAI_API_KEY` 等) 与 PATH/HOME 照常继承 (不做 `env_clear`, Q35 凭证
+  契约不变)。回归: `agents_patch_tests.rs` (fake apiserver 脚本, 4 项:
+  失败→重发直到成功才确认 / 传输失败不去重 / uid 维度去重 / RunnerMissing
+  仅确认后 reported) + `agent_exec_env_tests.rs` (3 项; hardened 封闭集 env
+  契约不变)。e2e `scripts/agent-exec-e2e.sh` 改**四 agent** 拓扑 (S2: agent2
+  happy 路径有界预算 120 s `AGENT_EXEC_E2E_HAPPY_TIMEOUT_SECS`; agent4 为
+  G4 专用 `INIT_PRO_AGENT_EXEC_TIMEOUT_SECS=3` + `sleep 60` stub, 严格 3 s
+  断言不再与 NFS 冷挂载共享预算), `KEEP_TMP` 缺省继承 `KEEP_LOGS`; v4 隔离
+  跑 **9/0** (S1-S2 + G1-G7, G7 informational)。F4 其余两项候选工单
+  (`killers` name 键删→建竞态、写回缓存无淘汰) **未动, 仍勿标已修**。
+- **As-built (post-review 2026-11-29; 无状态变化)** — `agent_objects.rs`
+  `session_id_from_stderr` (legacy `agent_exec.rs` 与 hardened
+  `agent_exec_sandbox.rs` 共用) 仅接受 `valid_session_id` =
+  `[A-Za-z0-9_.-]{1,64}`; 非法/缺失即 `None` → 无 session note, 不失败合法
+  attempt (控制字符/引号/括号/非 ASCII/超长进不了 condition message)。
+  `agents.rs` 的 `RunnerMissing` 门改为按 record 路由 (见 T7.7 post-review);
+  普通 legacy Agent 在无 runner 节点上仍 `Pending/RunnerMissing` (不变)。
 
 - **依赖 / Depends on** — T3.2, T1.2
 
@@ -361,6 +389,7 @@ inference track.
   future enhancements (executor semantics, `{{...}}` params,
   suspend/http/resource templates, argo CLI breadth, timezone /
   history limits) — see the list above, not open blockers.
+- **As-built (review-closeout 2026-12-01b; 仅指针 + 证据口径, 无状态变化)** — 实栈 CronWorkflow 验收 **G64–G66** (`scripts/golden/suites/cronworkflows.sh`: workloads.sh 的 400 行溢出 shard, 共用同一 server+agent/containerd 对): 「`* * * * *` tick 触发 child Workflow (label + ownerRef + lastScheduledTime) + child 在 agent/containerd 对上 Succeeded + 窗口内每个到期 tick 恰 1 个 child、无 stampede (anchored lastScheduledTime)」, 登记在 `e2e/cases.d` 的 `golden:cronworkflows` 套件 (G60–G63 在 `golden:workloads`; 登记册全体 46 suites / 319 cases, golden G id 84 shard + 5 harness = 89, 全文见 00 卡 T0.6 review-closeout 条), 随 workloads 对 SKIP (该 SKIP 行点名 G60–G66)。review-closeout all-gates r1 (本卡的 all-gates 证据引用见 T7.7 review-closeout 条) 实栈 `OK G64` / `OK G65` / `OK G66` (T7.3 Scope C, real stack); Scope C 的控制器集成测试 (`tests/cronworkflow.rs`) 与 G28 CRUD/SSA 口径不变, 上方「证据 / Evidence」的 Sprint 21-23 数字为当时口径。
 - **依赖 / Depends on** — T1.2, T3.1
 
 ---
@@ -694,4 +723,78 @@ inference track.
   64 KiB。`agent_broker.rs`: accept 致命错误分类 + 50 ms 重试, conn 读
   10 s / 写 5 s, 上游 connect 3 s。`engine/launch.rs`: engine 日志 1 MiB
   封顶, stdin 管道 + `--exit-on-stdin-eof` (kubelet 死则 engine 自退)。
+- **As-built (follow-up 2026-11-28, D8 provider 桥兑现; 不改 gate/策略语义)**
+  — S49 注记的「op-protocol ↔ OpenAI HTTP 真实桥接仍为 stub」遗留已落地,
+  hardened `agent-runner` 现在能跑**真实** LLM 会话, 且仍只经 per-attempt
+  broker: (1) **节点侧真上游** — `agent_broker.rs` 把 `{"op","payload"}` 帧
+  翻成对 loopback 上游 (`INIT_PRO_AGENT_BROKER_UPSTREAM`, OpenAI-compatible
+  基址) 的 HTTP POST, 凭证 (`INIT_PRO_AGENT_BROKER_CREDENTIAL`) 只注入上游
+  请求头; 上游 authority 由 `parse_authority` 白名单解析 (**仅 loopback IP
+  字面量 (含方括号 IPv6) 或精确 `localhost`**; 拒绝控制字符与 `@`/`?`/`#`,
+  主机名不得借 `127.` 前缀伪装), chunked 响应由 `agent_broker_http.rs`
+  纯函数解码; `narrow_to_policy` 让**执行网络调用的 broker 自身**只服务
+  operator allowlist ∩ Agent 有效 `providerOperations` (runner 自带的早判
+  之外的第二道强制); `broker_socket_path` 按 `sun_path` 107 字节预算缩短
+  attempt 名但**保留 uid 尾缀** (长 data dir 不再抹掉 uid 或在 stale-socket
+  unlink 后 bind 失败)。(2) **runner 侧唯一 provider 路径** — `crates/agent`
+  `broker_client.rs` (`BrokerChatClient`, 每个 provider 操作 = socket 上
+  一帧 `{"op","payload"}` → `{"ok",...}`; `chat/completions` 请求非流式回复,
+  `chat.completion` JSON 或 SSE 体均解码为与直连 `ChatClient` 相同的
+  `LlmEvent` 序列; `embeddings` 复用 opencoder_llm 解析) + `broker_decode.rs`;
+  `agent-runner.rs` 在**读 workspace config 之前** `broker_socket_from_env`
+  (缺 `INIT_PRO_AGENT_BROKER` → exit 7 fail-closed), hardened 模式**没有**
+  直连 `ChatClient` / `api_key` 回退 (Q37 legacy 直连是独立的 opencoder
+  CLI, 从不进 hardened runner)。(3) **staging 闭环** — `agent_sandbox_elf.rs`
+  纯 ELF64 解析把 runner 的 interpreter + 传递 `DT_NEEDED` 闭包按宿主路径
+  拷进私有 rootfs (root 0555; 空 rootfs 原本在 `main` 前就 ENOENT; 静态
+  二进制/脚本 stub 不 stage); `agent_sandbox_workspace.rs` 把工作区 `.init-pro`
+  当作两次 attempt 之间**攻击者可控**的面: 节点自有 0755 目录 (种下的
+  symlink 只删链接本身、外来属主拒绝), `policy.json` `create_new` +
+  fd `fchmod` 0644, `audit.jsonl`/`reply.md` 节点自有 0666, 读走
+  `O_NOFOLLOW|O_NONBLOCK` + 常规文件校验 (symlink/FIFO 既不能重定向也不能
+  挂住节点), NFS root-squash 下按 UID vouching 判属主;
+  `stage_policy_into_rootfs` 把**实际执行**的策略字节写进 attempt 私有
+  `<rootfs>/runner/policy.json` (0444) — 共享/NFS 写者换不掉 runner 真正
+  加载的策略。回归: `agent_broker_d8_tests.rs` / `agent_broker_boundary_tests.rs`
+  / `agent_broker_http.rs` 单测 / `agent_sandbox_workspace_tests.rs` +
+  `crates/agent` `broker_client_tests.rs` / `broker_fail_closed_tests.rs`
+  / `tests/`。证据: `scripts/sandbox-e2e.sh` 扩至 **SA9a–SA9h** (a5 = 真
+  hardened `agent-runner` normal mode + per-attempt broker; a6 = **无 broker**
+  的 sandbox 节点), v4 隔离跑 **37/0**: SA9a Succeeded/Completed、回复落
+  `.init-pro/reply.md`、无凭证即 401 的 loopback provider 恰好收到带 broker
+  凭证的 `POST /v1/chat/completions`; SA9b `providerOperations: ["embeddings"]`
+  扩权 → Failed/PolicyViolation; SA9c 收窄到 `[]` → 任何 socket I/O 之前
+  exit 7 (provider 日志不变); SA9d 活 socket 上的裸 `{"op":"evil"}` 帧
+  not-allowlisted 而真实帧仍带凭证上行; SA9e 工作区/engine 目录/agent 日志
+  无 canary, 宿主 env key 从不上行, `policy.json` 带 op; SA9f session id
+  进入 Completed 消息; SA9g 并发会话仍 Completed; SA9h 宿主与沙箱内**无
+  broker → exit 7 RunnerFailed**, 可达的直连 provider + 伪造 key 读不到、
+  provider 请求计数不变 (无回退 egress)。**边界声明不变**: SA9 的 provider
+  是 loopback fake, 上游 loopback-only 是本片姿态 (真实远端 provider 需
+  节点侧 egress 代理, 未做); 修复面是可用性, 不是新的遏制承诺。
+- **As-built (post-review 2026-11-29; 无状态变化, 不改 gate/策略语义)** — Q63
+  final review 的 readiness 路由落地: `agents.rs` run-loop 门改为
+  `runner_available(cfg)` (legacy `cfg.runner_bin` **或**
+  `agent_sandbox::hardened_stack_ready`; hardened 路径从不 spawn legacy CLI,
+  legacy runner 缺席不再把 hardened Agent 压成 `Pending/RunnerMissing`);
+  `RunnerMissing` 捷径改为**按 record** `hardened_branch_owns(cfg, raw)`
+  (`spec.sandbox` 非空——畸形也算——或节点 `require_hardened`): 这类 record
+  即使节点什么都没 stage 也进入 attempt, 听到可操作的
+  `SandboxUnavailable` / `SandboxSpecInvalid` (强制节点: `SandboxRequired`),
+  两路都 fail-closed, 绝不回退 legacy 子进程; 普通 legacy Agent 在无 runner
+  节点上仍 `Pending/RunnerMissing` (不变)。`agent_sandbox.rs`
+  `broker_from_env` 对部分配置 (3 个 `INIT_PRO_AGENT_BROKER_*` 只给一部分)
+  仍整体忽略 broker, 但每次 `from_env` 只 warn 一次并**只列出缺失 knob**
+  (`broker_missing_knobs` 纯函数可单测)。harness `scripts/sandbox-e2e.sh` 每个节点用 `env -u`
+  剥掉整族 `INIT_PRO_AGENT_{BROKER*,SANDBOX,REQUIRE_SANDBOX,HARDENED_RUNNER_BIN,RUNNER_BIN,
+  EXEC_TIMEOUT_SECS}` (宿主泄漏会把 plain 节点变成 broker/sandbox 节点, 空掉 SA4c/SA6/SA9h
+  前提; 保留 PATH/HOME/proxy, 不 `env_clear`); 新增 a7 (无 legacy/hardened runner、无 sandbox
+  config) 节点 + SA6 premise 守卫; SA5/SA9e canary 检查扩到 Agent status 对象 + server.log。
+  证据 (all-gates v6 内): sandbox-e2e **38/0**, 含 `SA6 premise: a7 booted ... hardened_stack_ready=false`;
+  R1/G61 轮终版 all-gates (`/tmp/all-gates-r1-g61-final-20261129.log`, 19:18:53 → 19:42:58 rc=0, RESULT PASS, 该轮代码面, 源码指纹 `6aa838f7…` 前后一致) 原样复跑仍 **38/0** (case id 不变; 宿主外部 cargo/rustc 存在, 仅正确性证据)。
+- **As-built (再评审 2026-11-30; attempt-token SlotGuard 无重叠租约; 不改 gate/策略语义; 全文见 decisions Q63 注记 / phase-4-closure §17)** —
+  旧 `killers` 槽按 key 存放且 DELETED/unbind 直接 remove, 旧 attempt 延迟的 `SlotGuard::drop` 会误删同键**新** attempt 的槽 → 重复进程; 同 uid unbind→rebind 与 delete+re-create 可重叠。
+  `agents_slot.rs`: 槽 = (uid, `AttemptToken`), 租约持有贯穿 `run_attempt` (含 teardown: kill/broker revoke/目录清理) 与终态写; cancel 只信号不摘槽, `acquire` 结构性拒绝占用键 → 替换 attempt 不重叠; pre-spawn cancel (`attempt_alive`) 零 Running 写/零 runner/broker/engine; sender-gone 停驻不空转 (`engine/agent_stream.rs`); broker `Semaphore(8)`+8 排队/`broker busy`/revoke 有界确认 (`agent_broker_server.rs`)。
+  终版 all-gates (`/tmp/all-gates-review-fixes-final-20261130.log`, 22:52:55 → 23:16:20 rc=0, RESULT PASS, 指纹 `57a3462e…` 前后一致; 宿主非清洁: 外部 sqlite 条目 + 1 个外部编译器窗口, 仅正确性证据): workspace 1984/0/0 (kubelet lib 461/0), sandbox-e2e 仍 **38/0** (case id 不变)。
+- **As-built (review-closeout 2026-12-01b; 工作区 I/O 隔离面 — 隔离线程 + 键隔离 + 租约 + 两个有界池; 不改 gate/策略语义, 不新增遏制承诺; 全文见 index.md 2026-12-01b 条目 / phase-4-closure §19)** — 缺陷: hardened 沙箱的工作区 mount/prepare/policy/chmod/audit 步骤与 per-attempt staging/teardown 原是 async attempt 内直接的 `std::fs`/`tokio::fs` 调用, 经 wedged NFS (hard mount, server 不在) 每次调用在内核 D 态停驻 —— inline 时冻结 tokio worker 线程 (所有 Agent 的 run loop 与每次 status 写), 共享 blocking pool 则每次重试再钉一条线程 (hardened 路径每 attempt 13 条) 直到池干涸; tokio 超时只能放弃 future, 不能取消内核 I/O。修复 `agent_sandbox_workspace_io.rs` (+ `_kind` / `_exec` / `_hook`): (1) `run_isolated` / `run_leased` 把**每一步**放到自己的 detached 线程 (绝不占 tokio blocking pool: hang 不耗共享容量), 有界等待; 超时**不杀** worker (D 态杀不了) 而是**按 mount root 隔离键 (quarantine)**, 日志明说; (2) 租约从 `acquire_within` 持到**全部** holder 返回 (`Lease` 与停驻 worker `Arc` 共享, async 侧超时不释放), 被隔离键拒绝一切派发 (`Refusal::Busy`) 且不触碰路径 —— 同一 wedged 工作区永不进第二个 worker, attempt 身份 (engine/broker socket 与 attempt 目录同源派生) 在 detached worker 存活期间**永不复用**; 最后一个 worker 返回 (NFS 回来) 才释放键、恢复派发; (3) 两个独立池: `IoKind::Workspace` (键 = `<data>/agent-ws/nfs-<addr>` mount root, 一个 NFS 根 wedged 时不与本地 staging 争池; `MAX_WORKSPACE_IN_FLIGHT = 8`) / `IoKind::Stage` (本地 per-attempt 树; `MAX_STAGE_IN_FLIGHT = 8`), 单键上限 `MAX_PER_KEY = 2` (健康根仍两 Agent 并行; 并发下 wedged 的根最多停这么多线程, 其余池容量留给其它根与本地工作区); **饱和即拒绝、不排队**; (4) 裁决: 瞬态/超时 → `Pending` (`WorkspaceIOTimeout` / `SandboxStageIOTimeout` / Busy reason, 可重试) vs 确定性错误 → `Failed`; (5) 整段工作区 stage (`agent_exec_workspace_stage.rs`: root mkdir、liveness probe、(re)mount、scaffold) 在**同一租约 + 同一预算**内, 每个 `std::fs` 步骤各占一个 detached worker, per-root (re)mount 串行; `.init-pro` 控制面加固 (`agent_sandbox_workspace.rs`: node-owned 真实 0755 目录, `O_NOFOLLOW`/`create_new`/fd `fchmod`, symlink/FIFO 既不能重定向也不能挂住节点); (6) 清理走**同一租约、排他** (`run_isolated_exclusive` 供 async teardown release, `try_acquire_exclusive` 供同步 `Attempt::drop`): 键上有任何 live worker (预算内停驻或已隔离) → `Busy`, cleaner 跳过、残留留给下次安全重试 (下一 attempt 幂等 staging) 或 boot sweep, **无免租约清理路径**。**缝外 (显式 OPEN)**: legacy (Q37) 非 hardened runner 的 spawn / `.current_dir` 与内联 `/proc/self/mounts` 读取不经隔离面。回归: `agent_sandbox_workspace_io_tests` 7 (`agent_sandbox_plan::workspace::isolated`) / `agent_exec_workspace_tests` 9 / `agent_exec_sandbox_io_tests` 3 / `agent_sandbox_workspace_tests` 10; sandbox-e2e 仍 **38/0** (case id 不变, SA1–SA9), **无新增真硬件证据**。证据 (本卡对本轮 all-gates 的唯一一次引用): review-closeout all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 +08, rc=0, `RESULT: PASS`, gates=11 rows=33 fails=0 skips=0): workspace **2198/0/0** (kubelet lib 510/0), clippy -D warnings PASS, golden **97/0**, battery 22/22 (sandbox 38/0, agent-exec 9/0; case-level SKIP g24 / R7 / F7-F8 仍在); 源码指纹前后 `c2087720…e7fa7` 一致 (仅描述测试窗口内被测代码); 宿主监控 49 窗口 `external_heavy_io=none` → **正确性 + 该窗口清洁证据, 非 10800 s 长稳证据** (11-30 的 1984 all-gates 与 2026-12-01 清洁 r4 soak PASS 均为本轮修改前代码面; 本代码面清洁 10800 s soak **PASS 7/7** — review-closeout r1 (`/tmp/soak-review-closeout-clean-10800-r1.log`, 2026-12-01 07:56:46 → 10:56:46 +08, rc=0; 与 all-gates r1 同一二进制 `ec9cd21…`; 本卡相关: SK2 8516 轮 ERRS=0 / 568 bumps → 10 Build, SK3 RSS 49/136/115M 界 209M, SK7 keeper/tags 保留, SIGTERM exit 0; 非 heap 根因 / 真硬件 / 多节点 / canary 动态结论; 全文见 00 卡 T0.6)); 代码未提交。
 - **依赖 / Depends on** — T7.1, T4.14

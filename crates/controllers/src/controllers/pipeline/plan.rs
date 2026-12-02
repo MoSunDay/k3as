@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::object::{controller_of, name, namespace};
+use crate::object::{controller_of, name, namespace, resource_version};
 
 use super::PIPELINE_KIND;
 
@@ -93,6 +93,83 @@ pub(super) fn active_phase(build: &Value) -> &'static str {
     }
 }
 
+/// `Ready=False` reason for a pipeline held on a child outside the Build
+/// phase machine (see `super::hold_invalid_child`).
+pub(super) const INVALID_CHILD_REASON: &str = "InvalidBuildPhase";
+
+/// `Ready=False` reason for a pipeline held on a terminal `Failed` build
+/// (see `super::hold_failure`).
+pub(super) const BUILD_FAILED_REASON: &str = "BuildFailed";
+
+/// The `Ready=False` condition carrying `reason`, if `status` has one.
+///
+/// Both failure holds share the terminal `Failed` pipeline phase, so the
+/// REASON is what tells them apart; `status == "False"` is required so a
+/// stray `Ready=True` entry with the same reason never reads as a hold.
+/// Pure.
+pub(super) fn failed_ready_condition<'a>(status: &'a Value, reason: &str) -> Option<&'a Value> {
+    status
+        .pointer("/conditions")
+        .and_then(Value::as_array)
+        .and_then(|conds| {
+            conds.iter().find(|c| {
+                c.get("type").and_then(Value::as_str) == Some("Ready")
+                    && c.get("status").and_then(Value::as_str) == Some("False")
+                    && c.get("reason").and_then(Value::as_str) == Some(reason)
+            })
+        })
+}
+
+/// True when `status` already carries the `BuildFailed` hold for
+/// `build_name`: phase `Failed`, `lastBuild.name` equal AND a
+/// `Ready=False` / `BuildFailed` condition ([`failed_ready_condition`]).
+///
+/// Phase + `lastBuild` alone is NOT a repeat (reporting idempotency fix):
+/// [`super::hold_invalid_child`] leaves exactly that pair behind for the
+/// same child, so when the operator fixes the child to a valid `Failed`
+/// the stale `InvalidBuildPhase` text must be replaced by `BuildFailed`
+/// instead of being taken for an already-reported failure. Pure.
+pub(super) fn failure_reported(status: &Value, build_name: &str) -> bool {
+    status.get("phase").and_then(Value::as_str) == Some(api::pipeline::PHASE_FAILED)
+        && status.pointer("/lastBuild/name").and_then(Value::as_str) == Some(build_name)
+        && failed_ready_condition(status, BUILD_FAILED_REASON).is_some()
+}
+
+/// True for every phase the Build phase machine drives: the empty phase of a
+/// freshly minted child, the in-flight `Pending`/`Building`/`Publishing`
+/// states and the two terminal states. Anything else is an invalid child.
+pub(super) fn is_known_phase(phase: &str) -> bool {
+    phase.is_empty()
+        || phase == api::build::PHASE_PENDING
+        || phase == api::build::PHASE_BUILDING
+        || phase == api::build::PHASE_PUBLISHING
+        || phase == api::build::PHASE_SUCCEEDED
+        || phase == api::build::PHASE_FAILED
+}
+
+/// The offending phase of a child outside the Build phase machine, or `None`
+/// when the phase is valid.
+///
+/// `build::reconcile` deliberately ignores such an object (it warns and
+/// returns), so it can never finish, never become terminal and never be
+/// reclaimed by retention (`is_terminal` stays false). A non-converged
+/// pipeline therefore fails closed on it instead of mirroring `Building`
+/// forever. Pure.
+pub(super) fn invalid_phase(build: &Value) -> Option<&str> {
+    let phase = phase_of(build);
+    (!is_known_phase(phase)).then_some(phase)
+}
+
+/// Newest owned child in an invalid phase (deterministic by [`history_key`]),
+/// or `None` when every child's phase is valid. Pure.
+pub(super) fn invalid_child<'a>(builds: &[&'a Value]) -> Option<&'a Value> {
+    builds
+        .iter()
+        .copied()
+        .filter(|b| invalid_phase(b).is_some())
+        .max_by(|a, b| history_key(a).cmp(&history_key(b)))
+}
+
 /// Controller-owned child of `(pipeline, uid)` (uid compared when both set).
 pub(super) fn owned_build(build: &Value, pipeline: &str, uid: &str) -> bool {
     let Some(owner) = controller_of(build) else {
@@ -108,19 +185,22 @@ pub(super) fn owned_build(build: &Value, pipeline: &str, uid: &str) -> bool {
     owner_uid.is_empty() || uid.is_empty() || owner_uid == uid
 }
 
-/// Newest owned build: max by `metadata.creationTimestamp`, then name.
+/// Newest owned build: max by [`history_key`] (`creationTimestamp`, then
+/// the numeric `resourceVersion`, then name).
 pub(super) fn latest_build<'a>(builds: &[&'a Value]) -> Option<&'a Value> {
     builds
         .iter()
         .copied()
-        .max_by(|a, b| sort_key(a).cmp(&sort_key(b)))
+        .max_by(|a, b| history_key(a).cmp(&history_key(b)))
 }
 
 /// Newest owned build whose `spec.image.tag` is `tag`. Filtering by tag
-/// FIRST is load-bearing: the apiserver stamps no creationTimestamp, so the
-/// name is the effective order key and `p-b9-x` sorts above `p-b10-x` -- a
-/// plain "newest child" would never match the desired tag after the 9->10
-/// rollover and storm one Build per resync (scripts/soak-e2e.sh, batch F).
+/// FIRST is load-bearing: after a tag flip back (`dev` -> `prod` -> `dev`)
+/// the newest child of ANY tag is the `prod` Build, so a plain "newest
+/// child" would resolve the wrong tag. The filter leaves only same-tag
+/// candidates and [`history_key`] then sequences them -- numeric revision
+/// first, so a random name suffix (`p-b9-x` vs `p-b10-x`) never decides
+/// which same-tag Build is newest (batch F soak finding).
 pub(super) fn latest_build_for_tag<'a>(builds: &[&'a Value], tag: &str) -> Option<&'a Value> {
     let same_tag: Vec<&Value> = builds
         .iter()
@@ -130,10 +210,32 @@ pub(super) fn latest_build_for_tag<'a>(builds: &[&'a Value], tag: &str) -> Optio
     latest_build(&same_tag)
 }
 
-pub(super) fn sort_key(build: &Value) -> (String, String) {
+/// Chronological, deterministic history order (oldest first), shared by
+/// `latest_build` / `latest_build_for_tag` and the terminal-Build retention
+/// planner (`super::retention::retention_plan`): ONE order for the promote
+/// path and the GC. The shared key alone does NOT make the GC keep the
+/// Build the reconcile selects -- the planner ranks per owner (every tag)
+/// and keeps the newest N, while `latest_build_for_tag` picks per tag, so
+/// after a flip back to an old tag the selected Build can sort outside the
+/// newest N. The non-converged reconcile therefore hands that Build to the
+/// planner as `protected` (review blocker R1; see
+/// `retention::retention_plan`).
+///
+/// `creationTimestamp` comes first for the day the apiserver stamps it
+/// (T1.2 defers RFC-3339 stamping; today it is absent for every Build).
+/// The effective key is then the numeric `metadata.resourceVersion`: the
+/// monotonic storage revision of the object's last write, which for a
+/// terminal Build is its finalization -- so newest-by-revision == newest
+/// build. A Build name (`<pipeline>-<tag>-<rand5>`, random suffix) is NOT a
+/// time order; it only breaks a revision tie (fake clients, synthetic
+/// objects), and the raw revision string is the last resort for a
+/// non-numeric revision. Pure.
+pub(super) fn history_key(build: &Value) -> (String, u64, String, String) {
     (
         str_at(build, "/metadata/creationTimestamp").to_string(),
+        resource_version(build).unwrap_or(0),
         name(build).unwrap_or("").to_string(),
+        str_at(build, "/metadata/resourceVersion").to_string(),
     )
 }
 
@@ -172,6 +274,23 @@ pub(super) fn slug(text: &str) -> String {
 pub(super) fn truncate_slug(text: &str, max: usize) -> String {
     let cut: String = text.chars().take(max).collect();
     cut.trim_end_matches('-').to_string()
+}
+
+/// Image of `container` (or the first container when empty) -- the read
+/// side of [`set_container_image`]. `None` when the pod template has no
+/// such container.
+pub(super) fn container_image<'a>(obj: &'a Value, container: &str) -> Option<&'a str> {
+    let containers = obj
+        .pointer("/spec/template/spec/containers")
+        .and_then(Value::as_array)?;
+    let picked = if container.is_empty() {
+        containers.first()
+    } else {
+        containers
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(container))
+    }?;
+    picked.get("image").and_then(Value::as_str)
 }
 
 /// Set the image of `container` (or the first container when empty).

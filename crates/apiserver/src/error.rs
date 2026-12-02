@@ -36,6 +36,16 @@ pub(crate) enum ApiError {
     Gone { requested: u64, watermark: u64 },
     /// The request body was missing required fields (e.g. `metadata.name`).
     Invalid { kind: String, message: String },
+    /// A caller-supplied `metadata.resourceVersion` that the wire type cannot
+    /// represent (non-string JSON value or a malformed numeric string).
+    /// Upstream `ObjectMeta.resourceVersion` is a string holding a
+    /// non-negative integer; the request is rejected with `400 Invalid`
+    /// before any read/write -- never classified as "no precondition".
+    InvalidValue {
+        kind: String,
+        name: String,
+        message: String,
+    },
     /// Malformed JSON or unsupported content type.
     BadRequest(String),
     /// Anything else.
@@ -116,6 +126,16 @@ impl ApiError {
                 "Invalid",
                 format!("{kind} \"{message}\""),
                 json!({ "kind": kind }),
+            ),
+            ApiError::InvalidValue {
+                kind,
+                name,
+                message,
+            } => (
+                StatusCode::BAD_REQUEST,
+                "Invalid",
+                format!("{kind} \"{name}\" is invalid: {message}"),
+                json!({ "kind": kind, "name": name }),
             ),
             ApiError::BadRequest(msg) => (
                 StatusCode::BAD_REQUEST,

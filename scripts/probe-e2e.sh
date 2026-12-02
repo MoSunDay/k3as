@@ -117,7 +117,8 @@ echo "probe e2e: building the offline images (pause + echo 8080/wfstep) ..."
 # programs the shared bridge (the vendored bridge plugin errors on a
 # mismatched pre-existing cni0); default 10.42.0.0/16 on a clean host.
 CLUSTER_CIDR="10.42.0.0/16"
-CNI0_ADDR="$(ip -4 -o addr show dev cni0 2>/dev/null | awk '{print $4; exit}')"
+# `ip` exits 1 when cni0 does not exist (clean host); pipefail would abort the script, so neutralize and let the regex guard below keep the 10.42 default.
+CNI0_ADDR="$(ip -4 -o addr show dev cni0 2>/dev/null | awk '{print $4; exit}' || true)"
 if [[ "$CNI0_ADDR" =~ ^([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/ ]]; then
   CLUSTER_CIDR="${BASH_REMATCH[1]}.0.0/16"
   echo "probe e2e: host cni0 is ${CNI0_ADDR}; reusing ${CLUSTER_CIDR}"

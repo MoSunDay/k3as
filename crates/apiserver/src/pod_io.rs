@@ -273,6 +273,11 @@ pub(crate) async fn pod_exec(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
+    // `?dryRun=` must never be silently ignored: exec is a real side effect
+    // and this route has no dry-run projection -> 400, zero relay.
+    if let Some(response) = crate::dry_run::reject_value(q.get("dryRun").map(String::as_str)) {
+        return response;
+    }
     // T4.2 Scope C: validate FIRST, else 400 before any storage access.
     if let Err(msg) = validate_exec_command(&body) {
         return status_failure(StatusCode::BAD_REQUEST, "BadRequest", msg);

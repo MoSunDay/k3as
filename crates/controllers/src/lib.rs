@@ -49,7 +49,7 @@ pub use controllers::node_cidr;
 pub use controllers::pipeline::PipelineConfig;
 pub use controllers::Caches;
 pub use error::ControllerError;
-pub use informer::{EventHandler, Informer, ObjectStore};
+pub use informer::{EventHandler, Informer, ObjectStore, PreApplyHook};
 pub use leaderelection::{LeaderElector, LeaseConfig};
 pub use runner::{ControllerManager, ManagerConfig};
 pub use stop::Stop;

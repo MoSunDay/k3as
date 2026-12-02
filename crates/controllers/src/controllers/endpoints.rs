@@ -414,7 +414,12 @@ mod tests {
         reconcile(&client, &svc, None).await.unwrap();
         assert!(client.get(&ep_key()).await.unwrap().is_some());
 
+        // A2: a fresh cache set is NON-authoritative by construction (a
+        // mounted store starts unsynced, so an empty cache can never read
+        // as "every Service is gone"); model the Service reflector's
+        // completed LIST, then fill it the way the informer would.
         let caches = Arc::new(Caches::new());
+        caches.services.mark_synced();
         caches
             .services
             .replace_all(vec![("default/web".to_string(), Arc::new(svc.clone()))]);
@@ -424,8 +429,18 @@ mod tests {
             "a live Service keeps its Endpoints"
         );
 
-        // The Service goes away (informer cache + storage): the sweep reaps.
+        // Fail-closed control: an UNSYNCED Service view (re-LIST in flight)
+        // must reap nothing, even with the owner gone from the cache.
         caches.services.replace_all(vec![]);
+        caches.services.mark_unsynced();
+        gc::sweep(&client, &caches).await.unwrap();
+        assert!(
+            client.get(&ep_key()).await.unwrap().is_some(),
+            "no authority => no reap (A2)"
+        );
+
+        // The Service goes away (informer cache + storage): the sweep reaps.
+        caches.services.mark_synced();
         client.delete(&svc_key).await.unwrap();
         gc::sweep(&client, &caches).await.unwrap();
         assert!(

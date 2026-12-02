@@ -113,6 +113,10 @@ PYSTUB
     FAIL=$((FAIL+1))
   fi
   kill "$SRV2" 2>/dev/null || true; wait "$SRV2" 2>/dev/null || true; SRV2=""
-  kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""
+  # SIGKILL + wait: the stub is a plain HTTPServer with no shutdown
+  # semantics to honor, and a child that inherited SIGTERM ignored (exec'd
+  # from a shell running with SIG_IGN) would silently survive `kill` and
+  # hang this wait forever. KILL is uncatchable, so the wait is bounded.
+  kill -KILL "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""
   rm -f "$TMP_G23STUB" "$TMP_G23CFG"; rm -rf "$DD2" "$LOG2"
 fi

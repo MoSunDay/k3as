@@ -28,26 +28,31 @@ pub const MOUNT_TARGET: &str = "/workspace";
 /// cannot drift -- kubelet cannot depend on controllers.
 pub const WORKSPACE_ANNOTATION: &str = "init-pro.io/workspace";
 
-/// Path-safety guard shared by [`agent_workspace_path`] and
-/// [`workflow_workspace_path`] (T-anyhome, Q36).
+/// Path-safety guard shared by [`agent_workspace_path`],
+/// [`workflow_workspace_path`] and [`pod_workspace_path`] (T-anyhome, Q36;
+/// workspace I/O hardening).
 ///
-/// `/` is the only rejected character: it is the sole path-significant
-/// separator on POSIX, so it is the only way an id could escape the
-/// `/agent/` or `/workflow/` prefix (or introduce a `../` climb, which needs
-/// a separator to work). `..` alone is deliberately ALLOWED to pass: ids are
-/// Kubernetes `metadata.name`, an RFC1123 subdomain (lowercase alnum, `-`,
-/// `.`), so `.` is a legal in-name character and the apiserver already
-/// rejects names that are not valid subdomains; a bare `..` inside
-/// `/agent/..` is a normalized-away segment, not an escape, and refusing it
-/// here would duplicate upstream validation rather than guard a real path
-/// boundary.
+/// Rejected: empty, `/` (the sole path-significant separator on POSIX, and
+/// the only way to introduce a `../` climb), the WHOLE ids `.` and `..`
+/// (path-significant even without a separator: `/agent/..` walks out of
+/// `/agent` onto the export root, and a node-side join of `..` walks onto
+/// the parent dir), and control bytes (a NUL truncates the C string the
+/// mount helper and the NFS client see). Dots INSIDE an id stay legal --
+/// ids are Kubernetes `metadata.name`, an RFC1123 subdomain (lowercase
+/// alnum, `-`, `.`), which can never be `.` or `..` anyway; the apiserver
+/// owns name-shape validation, this guard owns the path boundary for
+/// objects that reach a consumer without it (direct/legacy stores).
 fn valid_workspace_id(id: &str) -> bool {
-    !id.is_empty() && !id.contains('/')
+    !id.is_empty()
+        && !id.contains('/')
+        && id != "."
+        && id != ".."
+        && !id.chars().any(char::is_control)
 }
 
 /// The anyhome export path holding one Agent's memory (T-anyhome, Q36):
-/// `/agent/{agent_id}`. `None` when `agent_id` is empty or contains `/`
-/// (see [`valid_workspace_id`]).
+/// `/agent/{agent_id}`. `None` when `agent_id` is empty, contains `/`, is
+/// `.`/`..` or carries a control byte (see [`valid_workspace_id`]).
 pub fn agent_workspace_path(agent_id: &str) -> Option<String> {
     if valid_workspace_id(agent_id) {
         Some(format!("/agent/{agent_id}"))
@@ -58,7 +63,8 @@ pub fn agent_workspace_path(agent_id: &str) -> Option<String> {
 
 /// The anyhome export path holding one Workflow's shared workspace
 /// (T-anyhome, Q36): `/workflow/{workflow_id}`. `None` when `workflow_id`
-/// is empty or contains `/` (see [`valid_workspace_id`]).
+/// is empty, contains `/`, is `.`/`..` or carries a control byte (see
+/// [`valid_workspace_id`]).
 pub fn workflow_workspace_path(workflow_id: &str) -> Option<String> {
     if valid_workspace_id(workflow_id) {
         Some(format!("/workflow/{workflow_id}"))
@@ -98,8 +104,9 @@ pub const ANYHOME_VOLUME: &str = "anyhome";
 pub const POD_WORKSPACE_ROOT: &str = "/pod";
 
 /// The anyhome export path holding one Pod's own workspace (T7.5, Q43):
-/// `/pod/{namespace}/{name}`. `None` when either part is empty or contains
-/// `/` (see [`valid_workspace_id`]); both parts are k8s metadata names.
+/// `/pod/{namespace}/{name}`. `None` when either part is empty, contains
+/// `/`, is `.`/`..` or carries a control byte (see [`valid_workspace_id`]);
+/// both parts are k8s metadata names.
 pub fn pod_workspace_path(namespace: &str, name: &str) -> Option<String> {
     (valid_workspace_id(namespace) && valid_workspace_id(name))
         .then(|| format!("{POD_WORKSPACE_ROOT}/{namespace}/{name}"))
@@ -204,18 +211,63 @@ pub fn parse_anyhome_mounts(value: &str) -> Result<Vec<AnyhomeMount>, String> {
     Ok(mounts)
 }
 
-/// Absolute-path guard for `anyhome-mounts` halves (T7.5, Q43): must start
-/// with `/` and carry no `.`, `..` or empty path segments -- stricter than
-/// [`valid_workspace_id`] because these are FREE-FORM user paths, not k8s
-/// metadata names, so `.` cannot be waved through here.
-fn valid_export_path(path: &str) -> bool {
+/// Absolute-path guard for every anyhome EXPORT path (T7.5, Q43; workspace
+/// I/O hardening): must start with `/` and carry no `.`, `..`, empty or
+/// control-byte segment -- the one traversal guard shared by the
+/// `anyhome-mounts` parser, [`parse_workspace_nfs_url`] and the kubelet's
+/// workspace plan. Stricter than [`valid_workspace_id`] because these are
+/// FREE-FORM user paths, not k8s metadata names, so `.` cannot be waved
+/// through here. Nothing in the stack percent-decodes a path, so an
+/// encoded `%2e%2e` stays a literal (contained) leaf.
+pub fn valid_export_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
     !rest.is_empty()
+        && !rest.chars().any(char::is_control)
         && rest
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// The anyhome address half of a workspace URL: non-empty, no whitespace or
+/// control byte, and never option-looking (`-...`): it becomes the `host`
+/// of the single `mount.nfs` argv element `addr:/path`, so a leading `-`
+/// would be argument injection into the helper.
+///
+/// Public since the workspace I/O hardening follow-up: the kubelet's
+/// workspace plan re-validates EVERY address with this one guard
+/// (`agent_exec_workspace::validate_plan`) -- the annotation is checked
+/// here through [`parse_workspace_nfs_url`], but the node's fallback
+/// (`--anyhome-addr`) reaches the plan without passing a URL parser.
+pub fn valid_nfs_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && !addr.starts_with('-')
+        && addr.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// Parse the workspace contract URL `nfs://<addr><path>` (T-anyhome, Q36;
+/// Q37) -- the ONE parser of the annotation on the consumer side (the
+/// kubelet's `agent_objects::workspace_nfs_source`), so the producer
+/// ([`workspace_nfs_url`]) and the consumer cannot drift apart. Fail-closed
+/// (`None` for anything else):
+/// * `addr` passes [`valid_nfs_addr`];
+/// * `path` is a normalized absolute export ([`valid_export_path`]) with at
+///   least TWO segments: the kubelet mounts the PARENT of the path, and a
+///   one-segment path (`/agent`) would mount the server's export ROOT --
+///   every workspace at once. A LEAF `..` (`nfs://a/agent/..`) would
+///   otherwise join the node-side mount root onto a sibling workspace and
+///   bind/chmod it; an interior `..` (`/agent/x/../y`) would mount an
+///   unintended export. Trailing slashes are tolerated (the producer never
+///   emits them).
+pub fn parse_workspace_nfs_url(raw: &str) -> Option<(String, String)> {
+    let rest = raw.strip_prefix("nfs://")?;
+    let (addr, path) = rest.split_once('/')?;
+    if !valid_nfs_addr(addr) {
+        return None;
+    }
+    let path = format!("/{}", path.trim_end_matches('/'));
+    (path.split('/').count() >= 3 && valid_export_path(&path)).then(|| (addr.to_string(), path))
 }
 
 /// Deterministic injected volume name for one extra mount (T7.5, Q43):
@@ -316,17 +368,121 @@ mod tests {
     }
 
     #[test]
-    fn dot_dot_id_is_allowed_by_design() {
-        // Documented guard scope (Q36): ids are k8s metadata.name (RFC1123
-        // subdomain: lowercase alnum, '-', '.'), so '.' is a legal in-name
-        // character and '/' -- not '.' -- is the only path-significant char.
-        // A separator-free id cannot climb out of /agent or /workflow; the
-        // apiserver owns name-shape validation.
-        assert_eq!(agent_workspace_path(".."), Some("/agent/..".to_string()));
+    fn dot_and_dot_dot_ids_are_rejected() {
+        // Workspace I/O hardening: a bare `..` is path-significant even
+        // without a separator -- `/agent/..` normalizes to the export ROOT,
+        // and a node-side `<root>/..` join lands on the parent dir (the
+        // sibling-workspace bind/chmod escape). `.` would collapse onto the
+        // workspace dir itself. Dots INSIDE an id stay legal (RFC1123
+        // subdomain names such as `v1.2.3`), and the apiserver owns
+        // name-shape validation; this guard owns the path boundary.
+        assert_eq!(agent_workspace_path(".."), None);
+        assert_eq!(agent_workspace_path("."), None);
+        assert_eq!(workflow_workspace_path(".."), None);
+        assert_eq!(workflow_workspace_path("."), None);
+        assert_eq!(pod_workspace_path("default", ".."), None);
+        assert_eq!(pod_workspace_path("..", "p-1"), None);
+        // A NUL truncates the C string the mount helper / NFS client sees.
+        assert_eq!(agent_workspace_path("a\0b"), None);
         assert_eq!(
             workflow_workspace_path("v1.2.3"),
             Some("/workflow/v1.2.3".to_string())
         );
+    }
+
+    #[test]
+    fn workspace_nfs_url_parses_and_rejects_traversal() {
+        use parse_workspace_nfs_url as parse;
+        assert_eq!(
+            parse("nfs://127.0.0.1:2049/agent/ag-1"),
+            Some(("127.0.0.1:2049".into(), "/agent/ag-1".into()))
+        );
+        // Trailing slashes are tolerated (never emitted by the producer).
+        assert_eq!(
+            parse("nfs://h:1/agent/ag-1/"),
+            Some(("h:1".into(), "/agent/ag-1".into()))
+        );
+        // LEAF `..`: the sibling-workspace escape (host path `<root>/..`).
+        for bad in [
+            "nfs://h/agent/..",
+            "nfs://h/agent/../",
+            "nfs://h/agent/.",
+            "nfs://h/agent/ag-1/..",
+            "nfs://h/agent/ag-1/.",
+        ] {
+            assert_eq!(parse(bad), None, "leaf traversal: {bad}");
+        }
+        // INTERIOR `..` / `.` / empty segment: an unintended export mount.
+        for bad in [
+            "nfs://h/agent/../other",
+            "nfs://h/agent/./ag-1",
+            "nfs://h/agent//ag-1",
+            "nfs://h//agent/ag-1",
+        ] {
+            assert_eq!(parse(bad), None, "interior traversal: {bad}");
+        }
+        // A one-segment path would mount the export ROOT (every workspace).
+        for bad in ["nfs://h/agent", "nfs://h/agent/", "nfs://h/", "nfs://h"] {
+            assert_eq!(parse(bad), None, "export root: {bad}");
+        }
+        // Address shapes: empty, option-looking (argument injection into
+        // mount.nfs), whitespace/control, or a bare non-nfs scheme.
+        for bad in [
+            "nfs:///agent/ag-1",
+            "nfs://-o/agent/ag-1",
+            "nfs://h x/agent/ag-1",
+            "nfs://h\0x/agent/ag-1",
+            "http://h/agent/ag-1",
+            "NFS://h/agent/ag-1",
+        ] {
+            assert_eq!(parse(bad), None, "address: {bad:?}");
+        }
+        // A NUL in the path truncates the C string the helper receives.
+        assert_eq!(parse("nfs://h/agent/ag\0x"), None);
+        // ENCODED dots are NOT decoded anywhere in the stack: `%2e%2e` is a
+        // literal (contained) leaf, so it parses -- and the plan keeps it
+        // under the mount root (see `agent_exec_workspace` containment).
+        assert_eq!(
+            parse("nfs://h/agent/%2e%2e"),
+            Some(("h".into(), "/agent/%2e%2e".into()))
+        );
+    }
+
+    /// The address guard on its own (the kubelet's `validate_plan` calls
+    /// it for the node's fallback address too, where no URL parser runs):
+    /// the four refusals are the same ones the URL parser applies.
+    #[test]
+    fn nfs_addr_guard_is_public_and_refuses_the_same_four_shapes() {
+        assert!(valid_nfs_addr("10.0.0.1:2049"));
+        assert!(valid_nfs_addr("anyhome"));
+        assert!(
+            valid_nfs_addr("[::1]:2049"),
+            "brackets are not option-looking"
+        );
+        assert!(!valid_nfs_addr(""), "empty");
+        assert!(!valid_nfs_addr("-o"), "option-looking: argument injection");
+        assert!(!valid_nfs_addr("h x"), "whitespace splits the argv element");
+        assert!(!valid_nfs_addr("h\nx"), "control byte");
+        assert!(!valid_nfs_addr("h\0x"), "NUL truncates the C string");
+    }
+
+    #[test]
+    fn export_path_guard_rejects_relative_and_dotted_segments() {
+        assert!(valid_export_path("/agent/ag-1"));
+        assert!(valid_export_path("/pod/default/p-1"));
+        for bad in [
+            "agent/ag-1",
+            "/agent//ag-1",
+            "/agent/../ag-1",
+            "/agent/./ag-1",
+            "/agent/ag-1/..",
+            "/agent/ag-1/.",
+            "/",
+            "",
+            "/agent/ag\0x",
+        ] {
+            assert!(!valid_export_path(bad), "accepted {bad:?}");
+        }
     }
 
     #[test]

@@ -1,84 +1,137 @@
 //! One Agent execution attempt (TODO **T7.1** Phase B / B1, Q37): the
-//! workspace work (NFS subpath mount, local scaffold), the subprocess wait
+//! workspace stage ([`workspace`]: the per-address NFS root mount + the
+//! scaffold, ONE bounded isolation keyed by the mount root -- second-round
+//! review H1/M1), the subprocess wait
 //! (timeout + delete-kill), and the merge-patch plumbing. Split from
 //! [`crate::agents`] so the loops file and this file each stay under the
 //! 400-line cap. Pure helpers for the argv/env mapping live in
-//! [`crate::agent_objects`].
+//! [`crate::agent_objects`]. The status write-back (write-if-changed
+//! dedupe + the UID/resourceVersion-fenced strategic PATCH, Q37 review)
+//! lives in the nested [`status`] module and is re-exported here.
+//!
+//! Q63 env hygiene on the legacy (non-sandbox) path: the runner is an
+//! UNSANDBOXED opencoder/tool process, so the node-operator/broker env
+//! (`INIT_PRO_*`: per-attempt broker credential/upstream/header/ops,
+//! sandbox mandate switches, runner overrides, node join token, ...) is
+//! filtered out by `legacy_command`. Q35/Q37 user provider env
+//! (`OPENAI_API_KEY`, ...) and the normal PATH/HOME stay inherited -- never
+//! a full `env_clear`.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 
 use crate::agent_objects as objs;
 use crate::agents::AgentRunnerConfig;
 use crate::http::HttpJson;
-use crate::nfs_mount;
 
-/// Root under the node data dir holding per-Agent workspace mounts.
-const WS_ROOT: &str = "agent-ws";
+/// Status write-back (write-if-changed dedupe, [`PatchOutcome`], the UID +
+/// resourceVersion-fenced strategic PATCH). Split into its own module for
+/// the file-size cap; re-exported so every caller keeps the historical
+/// `crate::agent_exec::{...}` paths (the hardened branch included).
+#[path = "agent_status.rs"]
+pub mod status;
 
-/// Last merge-patch body per key (write-if-changed dedup, shared by the
-/// run loop and the execution attempts).
-pub type Written = Arc<Mutex<BTreeMap<String, Value>>>;
+pub use status::{fail_cond, patch_if_changed, PatchOutcome, Written};
+// Crate-visible only (they were `pub(crate)` before the split): a `pub use`
+// could not re-export them past the crate boundary.
+pub(crate) use status::{dedupe_id, RUNNER_MISSING_MSG};
 
-/// Object-identity helper shared by the write-if-changed cache and the
-/// `RunnerMissing` reported-set: `namespace/name` PLUS the object uid,
-/// so a recreated same-name Agent (new uid, e.g. the F4 repro) is never
-/// deduped against its predecessor's last body (or reported condition)
-/// and silently left Pending without status.
-pub(crate) fn dedupe_id(view: &objs::AgentView) -> String {
-    format!("{}#{}", view.key, view.uid)
+/// Why a legacy attempt that could not publish `Running` stays Pending:
+/// without an owned, observable Running status nothing would drive (or
+/// clean up) the execution, so it must not start (Q37 review).
+pub(crate) const RUNNING_WRITE_REJECTED_MSG: &str =
+    "Running status write was rejected or unreachable; no execution started (retrying)";
+
+/// Reserved platform env namespace (Q63 hygiene): every `INIT_PRO_*`
+/// variable is a node-operator/broker knob -- the per-attempt broker
+/// credential / upstream / header / ops (`INIT_PRO_AGENT_BROKER_*`), the
+/// in-container broker socket, the sandbox mandate switches, the
+/// runner-binary overrides, the node join token, ... The legacy Q37 runner
+/// is an UNSANDBOXED opencoder/tool process, so it must inherit NONE of
+/// them: Q35 keeps credentials out of the spec precisely because the runner
+/// reads provider keys from its own inherited env, which is exactly the
+/// channel an operator credential must never ride. Q35/Q37 user provider
+/// env (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, ...) and normal PATH/HOME
+/// live outside this namespace and stay inherited (never a full
+/// `env_clear`).
+const NODE_OPERATOR_ENV_PREFIX: &str = "INIT_PRO_";
+
+/// Is `name` a node-operator/broker-internal env var the legacy runner must
+/// never inherit? Pure (T7.1/Q37 + Q63 hygiene).
+pub(crate) fn is_node_operator_env(name: &str) -> bool {
+    name.starts_with(NODE_OPERATOR_ENV_PREFIX)
 }
 
-/// merge-patch the Agent status, write-if-changed. 404 (object deleted)
-/// and other rejections are logged at debug and NOT retried here (the
-/// watch re-list drives state); returns the response when applied.
-pub async fn patch_if_changed(
-    client: &HttpJson,
-    written: &Written,
-    view: &objs::AgentView,
-    body: &Value,
-) -> Option<Value> {
-    {
-        let id = dedupe_id(view);
-        let mut w = written.lock().await;
-        if w.get(&id) == Some(body) {
-            return None;
-        }
-        w.insert(id, body.clone());
-    }
-    let path = format!(
-        "/apis/init-pro.io/v1/namespaces/{ns}/agents/{name}",
-        ns = view.namespace,
-        name = view.name
-    );
-    match client.patch_json(&path, body).await {
-        Ok((code, v)) if (200..300).contains(&code) => Some(v),
-        Ok((code, _)) => {
-            tracing::warn!(target: "init-pro", agent = %view.key, code, "agent status patch rejected");
-            None
-        }
-        Err(e) => {
-            tracing::warn!(target: "init-pro", agent = %view.key, error = %e, "agent status patch failed");
-            None
-        }
+/// The subset of `inherited` that must be removed from the legacy runner
+/// env. Pure, order-preserving (deterministic for tests and logs).
+pub(crate) fn node_operator_env_names(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<std::ffi::OsString> {
+    inherited
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| is_node_operator_env(&name.to_string_lossy()))
+        .collect()
+}
+
+/// Remove every node-operator/broker-internal variable found in
+/// `inherited` from `cmd` (Q63 hygiene). Nothing else is touched: the child
+/// keeps the Q35/Q37 provider env and the normal PATH/HOME etc.
+pub(crate) fn strip_node_operator_env(
+    cmd: &mut tokio::process::Command,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    for name in node_operator_env_names(inherited) {
+        cmd.env_remove(name);
     }
 }
 
-/// A `Ready=False` condition (every runner-owned failure shape).
-pub fn fail_cond(reason: &str, message: &str) -> Value {
-    objs::condition(objs::COND_READY, "False", reason, message)
+/// Build the legacy (non-sandbox) Q37 runner command: own process group
+/// (C6), piped stdio, the spawn-plan env, and the Q63 env hygiene above.
+/// Split out so the env contract is unit-testable without a workspace, a
+/// runner binary, or a live node env.
+pub(crate) fn legacy_command(
+    runner: &Path,
+    plan: &objs::SpawnPlan,
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(runner);
+    cmd.args(&plan.args)
+        .current_dir(&plan.workdir)
+        // C6: the runner leads its own process group so the tools/subagents
+        // it spawns can be killed as a unit on timeout/cancel (kill_on_drop
+        // only ever reaches the direct child).
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    strip_node_operator_env(&mut cmd, inherited);
+    for (k, v) in &plan.envs {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// T7.7 no-overlap review: whether the attempt may still proceed -- the
+/// pre-spawn gate of [`run_attempt`] (and of the hardened branch). A plain
+/// `borrow()`, NEVER `borrow_and_update()`: a gate must not mark a
+/// cancellation as SEEN, or the verdict loops (which poll `changed()`)
+/// would miss a cancel landing between a gate and the spawn and the
+/// process would run to completion uncancellable. Pure.
+pub(crate) fn attempt_alive(keep_going: &watch::Receiver<bool>) -> bool {
+    *keep_going.borrow()
 }
 
 /// One full attempt: workspace -> spawn -> wait -> terminal condition.
 /// Returns the terminal `(phase, condition)`, or `None` when the object
-/// was deleted mid-flight (nothing left to patch).
+/// was deleted mid-flight (nothing left to patch) -- or when the attempt
+/// was cancelled BEFORE it spawned (T7.7 no-overlap review: a pre-spawn
+/// cancel leaves no Running write and no process behind).
 pub(crate) async fn run_attempt(
     client: &HttpJson,
     cfg: &AgentRunnerConfig,
@@ -87,6 +140,15 @@ pub(crate) async fn run_attempt(
     keep_going: &mut watch::Receiver<bool>,
 ) -> Option<(&'static str, Value)> {
     let view = &record.view;
+    // T7.7 no-overlap review: a PRE-cancelled attempt (the DELETED /
+    // unbind / re-create was signalled before this task got to run)
+    // writes nothing and starts nothing -- not even a Failed verdict for
+    // an empty prompt, which would land on the replacement instance.
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "attempt cancelled before it started; nothing written, nothing spawned");
+        return None;
+    }
     if let Err(reason) = objs::validate_prompt(view) {
         return Some((
             objs::PHASE_FAILED,
@@ -100,64 +162,113 @@ pub(crate) async fn run_attempt(
     {
         return Some(outcome);
     }
-    let runner = cfg.runner_bin.as_ref()?;
+    // T7.7 no-overlap review: the hardened branch also yields `None` for a
+    // cancelled attempt -- that must never fall through to a RunnerMissing
+    // verdict or a workspace mount for an object that is gone.
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "attempt cancelled before the legacy branch; nothing written, nothing spawned");
+        return None;
+    }
+    // Q63 review: reachable when the hardened containment stack is ready
+    // but THIS Agent is legacy (no spec.sandbox) and the node does not
+    // mandate hardening. The hardened path never needs the legacy binary,
+    // so the run-loop gate no longer holds such Agents back; say why and
+    // stay Pending (retryable) instead of silently doing nothing.
+    let Some(runner) = cfg.runner_bin.as_ref() else {
+        return Some((
+            objs::PHASE_PENDING,
+            fail_cond("RunnerMissing", RUNNER_MISSING_MSG),
+        ));
+    };
+    // Second-round review (H1/M1): the workspace stage -- root mkdir,
+    // probe, (re)mount, scaffold -- runs as ONE bounded isolation keyed by
+    // the MOUNT ROOT (`agent_exec::workspace`), shared with the hardened
+    // branch. A step that did not return, a refused dispatch or a transient
+    // verdict is a RETRYABLE Pending (the loop's backoff spaces the
+    // retries); only a deterministic failure is terminal under the
+    // historical `Workspace*Failed` shapes.
     let source = objs::workspace_source(&record.raw, cfg.anyhome_addr.as_deref());
-    let (ws, _mounted) = match &source {
-        Some((addr, path)) => match mount_workspace(&cfg.data_dir, addr, path, &view.name).await {
-            Ok(ws) => (ws, true),
-            Err(e) => {
-                tracing::warn!(target: "init-pro", agent = %view.key, error = %e, "workspace mount failed");
-                return Some((objs::PHASE_FAILED, fail_cond("WorkspaceMountFailed", &e)));
-            }
-        },
-        // Degraded: node-local memory, no NFS (Q37; keeper bytes stay shared).
-        None => {
-            tracing::warn!(target: "init-pro", agent = %view.key,
-                "no workspace source (no annotation, no --anyhome-addr); using node-local dir");
-            (workspace_dir(&cfg.data_dir, &view.name), false)
-        }
+    let ws_plan = match workspace::plan_workspace(
+        &cfg.data_dir,
+        source.as_ref().map(|(addr, _)| addr.as_str()),
+        source.as_ref().map_or("", |(_, path)| path.as_str()),
+        &view.name,
+    ) {
+        Ok(plan) => plan,
+        // Workspace I/O hardening: a traversal/invalid export is terminal
+        // and never reaches a bind/chmod/scaffold (the data dir is only the
+        // log key of an unparseable source).
+        Err(e) => return e.pending(&cfg.data_dir),
     };
-    if let Err(e) = prepare_workspace(&ws).await {
-        return Some((objs::PHASE_FAILED, fail_cond("WorkspacePrepareFailed", &e)));
-    }
-    // Running: from here the attempt is observable.
-    patch_if_changed(
-        client,
-        written,
-        view,
-        &objs::status_patch(
-            objs::PHASE_RUNNING,
-            &[objs::condition(
-                objs::COND_READY,
-                "True",
-                "Executing",
-                "runner started",
-            )],
-        ),
+    let staged = match workspace::stage_workspace(
+        &ws_plan,
+        &workspace::default_mount_bin(),
+        cfg.sandbox_io_wait,
     )
-    .await;
-    let prompt_file = {
-        let p = ws.join("prompt.md");
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
-        }
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return e.pending(&ws_plan.key),
     };
-    let plan = objs::build_spawn_plan(view, &ws, prompt_file, None);
-    let mut cmd = tokio::process::Command::new(runner);
-    cmd.args(&plan.args)
-        .current_dir(&plan.workdir)
-        // C6: the runner leads its own process group so the tools/subagents
-        // it spawns can be killed as a unit on timeout/cancel (kill_on_drop
-        // only ever reaches the direct child).
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in &plan.envs {
-        cmd.env(k, v);
+    let ws = &staged.host;
+    if source.is_none() {
+        tracing::warn!(target: "init-pro", agent = %view.key,
+            "no workspace source (no annotation, no --anyhome-addr); using node-local dir");
     }
+    // T7.7 no-overlap review: re-check after the workspace stage (the NFS
+    // mount and the scaffold can take seconds) -- a cancel that landed
+    // meanwhile must not be answered with a Running write.
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "attempt cancelled during the workspace stage; no Running write, nothing spawned");
+        return None;
+    }
+    // Running: from here the attempt is observable. The write is UID + RV
+    // fenced (`patch_if_changed`) and gates the spawn (Q37 review): an
+    // unconfirmed Running status -- rejected, unreachable, deleted (404)
+    // or re-created under another uid -- must never start an execution,
+    // since nothing would own its status or its cleanup afterwards.
+    let running = objs::status_patch(
+        objs::PHASE_RUNNING,
+        &[objs::condition(
+            objs::COND_READY,
+            "True",
+            "Executing",
+            "runner started",
+        )],
+    );
+    let outcome = patch_if_changed(client, written, view, &running).await;
+    if !outcome.is_confirmed() {
+        tracing::warn!(target: "init-pro", agent = %view.key, outcome = ?outcome,
+            "Running status write not confirmed; no execution started");
+        return match outcome {
+            // Deleted / re-created mid-flight: nothing left to patch.
+            PatchOutcome::Gone => None,
+            // Retryable: stay Pending (the loop backs off, Q37 at-least-once).
+            _ => Some((
+                objs::PHASE_PENDING,
+                fail_cond("StatusWriteRejected", RUNNING_WRITE_REJECTED_MSG),
+            )),
+        };
+    }
+    // T7.7 no-overlap review: immediately before the spawn -- the Running
+    // round-trip (re-read + PATCH) is a cancellation window too. A cancel
+    // that landed there abandons the attempt like a mid-flight one
+    // (`None`): no process is started for an object that is gone, unbound
+    // or being replaced. (`borrow()` leaves the observation in place for
+    // the verdict loop, so a cancel landing after THIS line is still seen.)
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "attempt cancelled after the Running write; no process spawned");
+        return None;
+    }
+    // `prompt.md` presence was observed by the stage's scaffold worker --
+    // never by an inline stat through the (possibly wedged) mount.
+    let plan = objs::build_spawn_plan(view, ws, staged.prompt_file, None);
+    // Q63 hygiene: the legacy runner is NOT sandboxed, so the node-side
+    // broker/operator env must not leak into it (see `legacy_command`).
+    let mut cmd = legacy_command(runner, &plan, std::env::vars_os());
     // C6: spawn up front so the group id survives the wait future being
     // dropped on timeout/cancel (the dropped future owns the Child).
     let child = match cmd.spawn() {
@@ -350,264 +461,11 @@ fn push_tail(kept: &mut Vec<u8>, chunk: &[u8], cap: usize) {
     }
 }
 
-/// Node-side mount target for one Agent workspace: `<data>/agent-ws/<name>`
-/// (names are RFC1123 subdomains; `/` is rejected as defense in depth).
-pub(crate) fn workspace_dir(data_dir: &Path, name: &str) -> PathBuf {
-    if name.contains('/') {
-        // Unreachable via the apiserver; refuse rather than escape.
-        return data_dir.join(WS_ROOT).join("invalid");
-    }
-    data_dir.join(WS_ROOT).join(name)
-}
-
-/// How long one attempt waits for the mount to succeed before declaring
-/// `WorkspaceMountFailed` (bounded; the target is the boot-time export
-/// root, so the first try normally wins).
-const MOUNT_WAIT: Duration = Duration::from_secs(20);
-
-/// How long the liveness probe on an already-mounted root waits before
-/// declaring it stale. A live NFS reply is sub-second; a stale NFSv3
-/// `hard` mount never errors on its own (the RPC retries forever), so
-/// the timeout is what converts "hung" into "recover".
-const PROBE_WAIT: Duration = Duration::from_secs(3);
-
-/// Node-side mount target for one anyhome ADDRESS: `<data>/agent-ws/nfs-<addr>`
-/// (the addr's `:` becomes `_`; distinct addrs get distinct roots).
-fn mount_root_dir(data_dir: &Path, addr: &str) -> PathBuf {
-    let safe = addr.replace([':', '/'], "_");
-    data_dir.join(WS_ROOT).join(format!("nfs-{safe}"))
-}
-
-/// What to do with the per-address root mount point.
-#[derive(Debug, PartialEq, Eq)]
-enum RootPlan {
-    /// No mount there yet: mount (retrying) and pin.
-    Mount,
-    /// Mounted and live: reuse the pinned mount (deliberate, Q37).
-    Reuse,
-    /// Mounted but stale (the anyhome server restarted under it):
-    /// lazy-unmount, then mount fresh.
-    Recover,
-}
-
-/// Pure decision for the root mount point: unmounted -> [`RootPlan::Mount`];
-/// mounted and the bounded liveness probe answered -> [`RootPlan::Reuse`];
-/// mounted but the probe errored or timed out -> [`RootPlan::Recover`]
-/// (a stale NFSv3 hard mount never errors on its own, so recovery must
-/// be explicit; without it the pinned mount bricks every later Agent).
-fn plan_root(mounts_text: &str, root: &Path, probe_live: bool) -> RootPlan {
-    if !nfs_mount::is_mountpoint(mounts_text, root) {
-        RootPlan::Mount
-    } else if probe_live {
-        RootPlan::Reuse
-    } else {
-        RootPlan::Recover
-    }
-}
-
-/// Retry `mount.nfs` until `MOUNT_WAIT` (anyhome's port is up at boot;
-/// transient EIO on the very first mount is the known F6 race).
-async fn mount_with_retry(addr: &str, parent: &str, root: &Path) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + MOUNT_WAIT;
-    loop {
-        match nfs_mount::mount_nfs(Path::new("mount.nfs"), addr, parent, root).await {
-            Ok(()) => return Ok(()),
-            Err(e) if std::time::Instant::now() < deadline => {
-                tracing::debug!(target: "init-pro", dir = %root.display(), error = %e,
-                    "workspace root mount retrying");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// `umount -l <root>` under a bounded wait with kill-on-drop (C6): a hung
-/// umount is abandoned after [`PROBE_WAIT`]; the caller's remount then
-/// reports the resulting failure instead of the attempt stalling forever.
-async fn lazy_umount(root: &Path) -> std::io::Result<std::process::Output> {
-    tokio::time::timeout(
-        PROBE_WAIT,
-        tokio::process::Command::new("umount")
-            .arg("-l")
-            .arg(root)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "umount -l timed out",
-        ))
-    })
-}
-
-/// Mount the agent's anyhome workspace and return its per-Agent directory.
-///
-/// Upstream shape (Q37 coordination note): any-home's mountd resolves
-/// export paths against the tree AS OF SERVER BOOT, and out-of-band
-/// server-side writes are invisible to the plane — only bytes written
-/// THROUGH a mount (or present at boot) exist in the NFS view. So the
-/// per-Agent subpath `nfs://addr/agent/<name>` can NOT be mounted directly
-/// (the keeper creates `<name>` after boot) and would not see keeper bytes
-/// anyway. Instead we mount the PARENT export — `/agent`, pre-created at
-/// boot by the server (Q36) — once per address, idempotent per
-/// /proc/mounts, and return `<root>/<leaf>` as the workspace. The leaf is
-/// created THROUGH the mount by [`prepare_workspace`], so it (and all
-/// agent-written bytes) live in the plane and are visible to every node
-/// mounting the same export. The root mount is deliberately left pinned
-/// (it is per-address and reusable across Agents; the per-attempt
-/// umount of the old per-Agent design would unmount siblings).
-pub(crate) async fn mount_workspace(
-    data_dir: &Path,
-    addr: &str,
-    path: &str,
-    name: &str,
-) -> Result<PathBuf, String> {
-    // `nfs://addr/agent/<name>` -> mount `/agent`, work in `<name>`.
-    let export = path.trim_end_matches('/');
-    let (parent, leaf) = match export.rsplit_once('/') {
-        Some((p, l)) if !l.is_empty() => {
-            let parent = if p.is_empty() {
-                "/".to_string()
-            } else {
-                p.to_string()
-            };
-            (parent, l.to_string())
-        }
-        _ => (export.to_string(), name.to_string()),
-    };
-    let root = mount_root_dir(data_dir, addr);
-    // The pinned per-address root outlives agent restarts, and after an
-    // anyhome server restart the NFSv3 hard mount is STALE: stat() on it
-    // never completes, so create_dir_all surfaces the raw mkdir EEXIST
-    // instead of recognizing the directory (F10). An existing root is
-    // therefore not fatal here; liveness is decided by plan_root below.
-    if let Err(e) = tokio::fs::create_dir_all(&root).await {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("create {}: {e}", root.display()));
-        }
-    }
-    let mounts = std::fs::read_to_string("/proc/self/mounts")
-        .map_err(|e| format!("read /proc/self/mounts: {e}"))?;
-    // Bounded liveness probe: a read through a live mount answers fast;
-    // through a stale one it errors (ESTALE once the server is back) or
-    // hangs until the timeout converts it into a Recover decision.
-    let probe_live = matches!(
-        tokio::time::timeout(PROBE_WAIT, tokio::fs::read_dir(&root)).await,
-        Ok(Ok(_))
-    );
-    match plan_root(&mounts, &root, probe_live) {
-        RootPlan::Reuse => {
-            tracing::debug!(target: "init-pro", dir = %root.display(),
-                "reusing pinned workspace root");
-        }
-        RootPlan::Recover => {
-            // Lazy unmount detaches the dead filehandles without a server
-            // round-trip (a plain umount could block on the stale RPC);
-            // mount_with_retry then rebuilds a live mount in its place.
-            tracing::warn!(target: "init-pro", dir = %root.display(),
-                "workspace root stale (anyhome restarted?); lazy-unmounting and remounting");
-            // C6: bounded + kill-on-drop, so a hung umount cannot stall the
-            // attempt (the remount below reports the resulting failure).
-            if let Err(e) = lazy_umount(&root).await {
-                tracing::debug!(target: "init-pro", dir = %root.display(), error = %e,
-                    "lazy umount did not complete (C6)");
-            }
-            mount_with_retry(addr, &parent, &root).await?;
-        }
-        RootPlan::Mount => {
-            mount_with_retry(addr, &parent, &root).await?;
-        }
-    }
-    Ok(root.join(leaf))
-}
-
-/// Bounded mkdir retry for writes THROUGH a just-established NFS mount:
-/// the first RPC round after `mount.nfs` returns can transiently fail
-/// with EIO while anyhome's freshly restarted plane settles (F6 family);
-/// three attempts half a second apart close it. `AlreadyExists`-like
-/// outcomes are already Ok by create_dir_all semantics. Every attempt is
-/// bounded (C6): through a stale NFSv3 hard mount mkdir never errors on its
-/// own, so the timeout is what turns "hung" into a retry. The blocking-pool
-/// thread stays parked until the server answers; only the attempt moves on.
-async fn create_dir_retry(dir: &Path) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 0..3u32 {
-        if let Err(e) = create_dir_bounded(dir).await {
-            last = format!("create {}: {e}", dir.display());
-            tracing::debug!(target: "init-pro", attempt, dir = %dir.display(), error = %e,
-                "workspace prepare retrying (F6 first-write race)");
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            continue;
-        }
-        return Ok(());
-    }
-    Err(last)
-}
-
-/// `create_dir_all` under the bounded wait (C6).
-async fn create_dir_bounded(dir: &Path) -> std::io::Result<()> {
-    tokio::time::timeout(PROBE_WAIT, tokio::fs::create_dir_all(dir))
-        .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "create_dir_all timed out",
-            ))
-        })
-}
-
-/// Idempotent local scaffold mirroring the server-side keeper layout
-/// (Q37): `skills/`, `tools/`, `mem/` and the `.opencoder/skills -> ../skills`
-/// bridge that redirects opencoder's HOME-based skill lookup into the
-/// shared export (A2).
-pub(crate) async fn prepare_workspace(dir: &Path) -> Result<(), String> {
-    for sub in ["skills", "tools", "mem", ".opencoder"] {
-        create_dir_retry(&dir.join(sub)).await?;
-    }
-    let bridge = dir.join(".opencoder/skills");
-    if let Err(e) = tokio::fs::symlink("../skills", &bridge).await {
-        if e.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("symlink skills bridge: {e}"));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-
-    #[test]
-    fn workspace_dir_is_per_agent_and_rejects_separators() {
-        let data = Path::new("/d");
-        assert_eq!(
-            workspace_dir(data, "ag-1"),
-            PathBuf::from("/d/agent-ws/ag-1")
-        );
-        assert_eq!(
-            workspace_dir(data, "a/b"),
-            PathBuf::from("/d/agent-ws/invalid")
-        );
-    }
-
-    #[test]
-    fn plan_root_mounts_when_absent_and_reuses_live() {
-        let root = Path::new("/d/agent-ws/nfs-a_1");
-        let text = "tmpfs / tmpfs rw 0 0\n";
-        assert_eq!(plan_root(text, root, false), RootPlan::Mount);
-        let text = "a:/agent /d/agent-ws/nfs-a_1 nfs rw,vers=3 0 0\n";
-        assert_eq!(plan_root(text, root, true), RootPlan::Reuse);
-    }
-
-    #[test]
-    fn plan_root_recovers_stale_pinned_mount() {
-        let root = Path::new("/d/agent-ws/nfs-a_1");
-        let text = "a:/agent /d/agent-ws/nfs-a_1 nfs rw,vers=3 0 0\n";
-        assert_eq!(plan_root(text, root, false), RootPlan::Recover);
-    }
 
     fn view_with(key: &str, uid: &str) -> objs::AgentView {
         objs::AgentView {
@@ -652,6 +510,16 @@ mod tests {
     }
 }
 
+/// The Agent WORKSPACE STAGE of both exec paths (T7.4/Q36, C6, Q63
+/// long-run review, second-round review H1/M1), split off for the
+/// file-size budget; the surface is re-exported above.
+#[path = "agent_exec_workspace.rs"]
+pub(crate) mod workspace;
+
 #[cfg(test)] // C6 legacy-exec bounded capture / process-group kill cases
 #[path = "agent_exec_c6_tests.rs"]
 mod c6_tests;
+
+#[cfg(test)] // Q63 legacy-env hygiene: node operator/broker env never inherited
+#[path = "agent_exec_env_tests.rs"]
+mod env_tests;

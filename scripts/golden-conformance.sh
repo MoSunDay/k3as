@@ -3,19 +3,24 @@
 # behaviors that every later TODO must keep green. Boots a real init-pro
 # server and diffs its responses against committed golden fixtures in golden/.
 #
-# Today = the EMPTY-CLUSTER baseline: discovery (T1.2a) + CRUD/watch over the
-# embedded store (T1.2b), extended by the T3.1a controller acceptance (G17:
+# Started as the EMPTY-CLUSTER baseline: discovery (T1.2a) + CRUD/watch over
+# the embedded store (T1.2b), extended by the T3.1a controller acceptance (G17:
 # Deployment scale converge + Endpoints membership) and the T3.1b suite
 # (G18-G21: rolling update + kubectl rollout status, StatefulSet ordinal
 # identity + PVCs, DaemonSet per-Node scheduling, GC cascade + namespace
-# drain). The discovery contract is
-# byte-stable; CRUD cases
-# collection endpoints exist yet. As CRUD/watch/storage/scheduling layers land
-# (T1.2, T2.x, T3.x), their golden cases are appended below — each TODO tags
-# which cases it must keep green (plan/00-foundation.md T0.6, Q2 merge gate).
+# drain). The discovery contract is byte-stable. As layers landed (T1.2,
+# T2.x, T3.x, T4.x, T5.x, T7.x, T1.3) their golden cases were appended
+# below; each TODO tags which cases it must keep green (plan/00-foundation.md
+# T0.6, the Q59 supported-subset gate -- Q2's full-conformance goal is
+# historical). Inventory: 89 golden ids = G01-G05 asserted HERE + 84 case ids
+# in the 15 shards under scripts/golden/suites/ (all 15 are sourced below, in
+# order); a full run prints 97 OK lines (multi-leg cases emit one line per
+# leg). The authoritative id list is e2e/cases.d/*.toml (runner = "golden" +
+# the golden-conformance gate suite), machine-checked by scripts/e2e-coverage.sh;
+# golden/README.md documents the inventory and the evidence runs.
 #
-# Later suites appended below: storage semantics G02-G11 (T2.1/T2.2),
-# control plane G12-G23 (T3.1/T3.2), the node layer G24-G26
+# Later suites appended below: storage semantics G06-G15 (T1.2/T2.2),
+# control plane G16-G23 (T3.1/T3.2), the node layer G24-G26
 # (T4.1 containerd supervision; T4.2 kubelet drives Deployment pods to
 # Running+Ready over real containerd with the Q27 airgap pause image —
 # G25 scope A lifecycle; G26 scope B: S1 probe gating/restart, S2
@@ -31,13 +36,18 @@
 #
 # Sprint 29 suites: resources.sh G32-G46 (full-kind CRUD/watch/SSA sweep;
 # G46 = post-review ControllerRevision direct CRUD + watch row),
-# negative.sh G50-G55 (locked/edge semantics), workloads.sh G60-G66 (real
-# STS/DS/CronWorkflow on the agent/containerd stack), realtraffic.sh G70-G72
+# negative.sh G50-G55 (locked/edge semantics), workloads.sh G60-G63 (real
+# STS/DS on the ONE agent/containerd pair it boots and leaves up) +
+# cronworkflows.sh G64-G66 (the CronWorkflow real tick: child fired +
+# Succeeded + no stampede; the 400-line overflow shard split out of
+# workloads.sh, sourced right after it on the SAME pair -- it SKIPs with
+# workloads.sh and that SKIP line names G60-G66), realtraffic.sh G70-G72
 # (served router plane + Ingress-listener gap pin), nscascade.sh G80-G82
 # (live namespace terminal-delete cascade), phase3.sh G90-G98 (HD1 host-direct
 # admission + template annotation propagation), sandbox.sh G99-G106 (T7.7/Q63
 # sandbox admission shapes: hardened round-trip, mode/limits/identity/
-# tool-class/bind rejects, the preserved legacy path, SSA).
+# tool-class/bind rejects, the preserved legacy path, SSA), auth.sh G107-G113
+# (T1.3: authn 401 / RBAC 403 / kubelet chain / armed discovery).
 #
 # Volatility: the only non-deterministic field is APIVersions.serverAddress
 # (the bind host:port); it is normalized to the token @@PORT@@ before diffing.
@@ -105,13 +115,23 @@ LEFTOVER=0
 cleanup() {
   kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true
   [[ -n "$SRV2" ]] && { kill "$SRV2" 2>/dev/null || true; wait "$SRV2" 2>/dev/null || true; }
-  [[ -n "$STUB_PID" ]] && kill "$STUB_PID" 2>/dev/null || true
+  # SIGKILL + reap: the G23 stub may inherit SIGTERM ignored from the
+  # harness, so a plain TERM could leave it alive past this cleanup.
+  if [[ -n "$STUB_PID" ]]; then kill -KILL "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; fi
   [[ -n "${AGENT_PID:-}" ]] && { kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; }
   # Grace window (<=5s) mirrors the agent's SANDBOX_GONE_TIMEOUT; after the
   # Sprint-28 drain ordering this returns immediately.
   for _ in $(seq 1 20); do pgrep -f containerd-shim >/dev/null 2>&1 || break; sleep 0.25; done
   assert_no_run_shims "$DD" || LEFTOVER=1
   rm -rf "$DD" "$LOG" 2>/dev/null || true
+  # Workloads pair (workloads.sh boots it; cronworkflows.sh `wl_pair_tail`
+  # owns the normal teardown): an early exit between the boot and the tail
+  # would otherwise leak its WLTMP shims/mounts under /tmp. A tail that already
+  # ran leaves WLTMP pointing at a removed dir — the sweep is then a no-op.
+  if [[ -n "${WLTMP:-}" ]]; then
+    assert_no_run_shims "$WLTMP" || LEFTOVER=1
+    rm -rf "$WLTMP" ${WLSRV:+"$WLSRV"} ${WLAG:+"$WLAG"} 2>/dev/null || true
+  fi
   # CNI hygiene (S40c followup): remove devices THIS run created; a
   # pre-existing cni0/flannel.1 (host/live-cluster) is left untouched.
   if [[ "$CNI0_PREEXISTS" != "1" ]]; then ip link del cni0 2>/dev/null || true; fi

@@ -15,6 +15,65 @@ pub mod daemonset;
 pub mod deployment;
 pub mod endpoints;
 pub mod gc;
+/// T8.3/Q56 defect regression suite for the GC's per-owner-kind authority
+/// (`gc::sweep` over a disabled / not-yet-LISTed pipeline plane).
+#[cfg(test)]
+mod gc_authority_tests;
+/// Leaked-claim regressions (second-round review, P2): an Orphan apply whose
+/// finisher was aborted must not protect its `DependentKey` forever -- term
+/// reset and prune-scoped claim retirement, driven through a parked-update
+/// `Client` double.
+#[cfg(test)]
+mod gc_claim_leak_tests;
+/// Destructive-claim coordination for the GC (T3.1b, Q20): the pass token,
+/// the per-dependent claim table and the ONE atomic delete decision
+/// (`authorize_deletion`).
+pub(crate) mod gc_claims;
+/// Coordination primitives of the GC (atomic delete decision, claim table,
+/// generation-scoped prunes): pure in-memory regressions for the
+/// static-review issues 1-3 and 5.
+#[cfg(test)]
+mod gc_claims_tests;
+/// Sweep <-> orphan-pass coordination regressions driven through `Client`
+/// doubles with synchronous hooks (issues 1 and 4).
+#[cfg(test)]
+mod gc_coordination_tests;
+/// Orphan-intent registry with epoch-scoped pruning (T3.1b, Q20); the
+/// shared coordination state both halves (`gc_claims`, `gc_orphan`) use.
+pub(crate) mod gc_intents;
+/// Retrying orphan pass + the leadership-owned GC task supervisor (T3.1b,
+/// Q20): closes the orphan-vs-backstop race and keeps the sweep fail-closed
+/// while a patch pass is pending; re-exports the registry, the task types
+/// and the owner identity under the `gc_orphan::` path.
+pub(crate) mod gc_orphan;
+/// uid-strict owner identity for the orphan intents (`OwnerIdentity`,
+/// `owner_ref_matches`, `identity_of`); `OwnerIdentity`/`identity_of` are
+/// re-exported from `gc_orphan`.
+pub(crate) mod gc_orphan_identity;
+/// uid-strict matching / stale-intent pruning / registry state-machine
+/// regressions for the GC orphan intents.
+#[cfg(test)]
+mod gc_orphan_intent_tests;
+/// Shared fixtures (storage builders, owned ReplicaSets, one-shot conflict
+/// client) for the GC orphan-intent regression modules.
+#[cfg(test)]
+mod gc_orphan_test_support;
+/// Orphan-vs-backstop ordering / partial-conflict retry regressions for
+/// the GC.
+#[cfg(test)]
+mod gc_orphan_tests;
+/// Stale-LIST / compare-and-delete regressions for `gc::sweep`: the delete
+/// is CAS-guarded by the listed revision (Conflict/NotFound benign, no RV
+/// => fail closed, never a blind delete).
+#[cfg(test)]
+mod gc_sweep_tests;
+/// Leadership-owned GC task registry (issue 5): the channel the sync event
+/// handlers hand `GcTask`s to; `run_task_supervisor` owns the receiving end.
+pub(crate) mod gc_tasks;
+/// Leadership ownership of GC tasks (issue 5): the supervisor's `JoinSet`
+/// is aborted with the controller set; a closed registry drops tasks.
+#[cfg(test)]
+mod gc_tasks_tests;
 /// Pure StatefulSet ordinal/naming/revision math (T3.1b).
 pub mod namespace;
 /// Node podCIDR allocator (T4.3 Scope A, Q34): first-free /24 per Node,
@@ -46,6 +105,8 @@ use serde_json::Value;
 
 use crate::informer::ObjectStore;
 use crate::object::controller_of;
+
+use self::gc_orphan::OrphanIntents;
 
 /// Informer caches shared by the runner's event fan-out and dispatch.
 #[derive(Clone)]
@@ -79,10 +140,25 @@ pub struct Caches {
     /// `init-pro.io/servicepipelines` (T8.3, Q56): the CI/CD pipeline
     /// controller reads its own kind + owned Build children through these
     /// caches; Build events fan out to the owning pipeline.
+    ///
+    /// Starts **detached** (no reflector, unsynced): the plane is opt-in
+    /// (`ManagerConfig::pipeline = Some`), so a default manager has no
+    /// pipeline informer and this cache stays empty AND non-authoritative.
+    /// `runner_wiring::spawn_set` mounts it when the plane is on. That is
+    /// the fix for the T8.3 GC hole: an empty-but-synced cache used to read
+    /// as "every ServicePipeline is gone" and the GC deleted the Builds and
+    /// canary Deployment/Service children of live pipelines.
     pub servicepipelines: Arc<ObjectStore>,
     /// `init-pro.io/builds` (T8.3, Q56): the build worker drives one
-    /// `docker build` + registry push per child.
+    /// `docker build` + registry push per child. Detached with the plane for
+    /// the same reason as `servicepipelines` -- no reflector, no authority.
     pub builds: Arc<ObjectStore>,
+    /// Pending Orphan-propagation deletes (T3.1b, Q20): registered
+    /// synchronously by the informer's DELETE handler, consulted by
+    /// `gc::sweep`. Explicit shared state on the cache set -- never a
+    /// process-global singleton. Process-local by design (crash boundary is
+    /// documented in `gc_orphan`).
+    pub(crate) orphan_intents: Arc<OrphanIntents>,
 }
 
 impl Default for Caches {
@@ -92,10 +168,19 @@ impl Default for Caches {
 }
 
 impl Caches {
-    /// A2: true once every owner cache the GC consults has completed its
-    /// first LIST. Until then `gc::sweep` refuses to run: on a cold start
-    /// (or a leader election that just moved) an empty cache would look
-    /// exactly like "every owner is gone" and mass-delete live dependents.
+    /// A2 readiness gate: true once every owner cache the GC consults **and
+    /// that has a reflector behind it** has completed its first LIST. The
+    /// GC backstop waits on this before starting its 2s cadence, so a cold
+    /// start (or a leader election that just moved) does not hammer storage
+    /// with passes that could only skip.
+    ///
+    /// Correctness does NOT rest on this gate: [`is_authoritative`](Self::is_authoritative)
+    /// denies authority per owner kind inside `gc::sweep`, so a not-yet-LISTed
+    /// plane only holds back its own dependents.
+    ///
+    /// Detached stores (a plane that is off, T8.3/Q56) are skipped here:
+    /// they never LIST, so counting them would block the readiness gate --
+    /// and with it every other owner kind's GC -- forever.
     pub fn is_synced(&self) -> bool {
         [
             &self.deployments,
@@ -108,7 +193,37 @@ impl Caches {
             &self.servicepipelines,
         ]
         .iter()
+        .filter(|store| store.is_mounted())
         .all(|store| store.has_synced())
+    }
+
+    /// Per-owner-kind authority: true only when a reflector for `kind` has
+    /// completed its first LIST, i.e. when this cache's view of that owner
+    /// universe can be trusted to answer "does this owner still exist?".
+    ///
+    /// False for every unmanaged kind (no cache to consult) and for a
+    /// disabled plane (detached store, never synced). The GC reaps a
+    /// dependent only on `true` -- an unsynced view means "unknown", never
+    /// "absent" (A2, extended per kind by the T8.3/Q56 fix).
+    pub fn is_authoritative(&self, kind: &str) -> bool {
+        self.owner_store(kind)
+            .is_some_and(|store| store.has_synced())
+    }
+
+    /// The cache serving one managed owner kind (GC cache lookups and the
+    /// authority test share this single kind -> store mapping).
+    pub(crate) fn owner_store(&self, kind: &str) -> Option<&Arc<ObjectStore>> {
+        match kind {
+            "Deployment" => Some(&self.deployments),
+            "ReplicaSet" => Some(&self.replicasets),
+            "Service" => Some(&self.services),
+            "StatefulSet" => Some(&self.statefulsets),
+            "DaemonSet" => Some(&self.daemonsets),
+            "Workflow" => Some(&self.workflows),
+            "CronWorkflow" => Some(&self.cronworkflows),
+            "ServicePipeline" => Some(&self.servicepipelines),
+            _ => None,
+        }
     }
 
     pub fn new() -> Self {
@@ -124,8 +239,28 @@ impl Caches {
             workflows: Arc::new(ObjectStore::new()),
             cronworkflows: Arc::new(ObjectStore::new()),
             agents: Arc::new(ObjectStore::new()),
-            servicepipelines: Arc::new(ObjectStore::new()),
-            builds: Arc::new(ObjectStore::new()),
+            servicepipelines: Arc::new(ObjectStore::detached()),
+            builds: Arc::new(ObjectStore::detached()),
+            orphan_intents: Arc::new(OrphanIntents::default()),
+        }
+    }
+
+    /// Test/hand-built helper: mark every reflector-backed owner cache as
+    /// LISTed. Detached planes (`servicepipelines`, `builds` with the
+    /// pipeline off) are skipped on purpose -- they must stay
+    /// non-authoritative.
+    #[cfg(test)]
+    pub(crate) fn mark_all_synced(&self) {
+        for store in [
+            &self.deployments,
+            &self.replicasets,
+            &self.services,
+            &self.statefulsets,
+            &self.daemonsets,
+            &self.workflows,
+            &self.cronworkflows,
+        ] {
+            store.mark_synced();
         }
     }
 }
@@ -154,6 +289,93 @@ pub(crate) fn is_terminating(obj: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// T8.3/Q56 defect regression (the authority model): a fresh cache set
+    /// has no pipeline reflector, so the `ServicePipeline` owner view is
+    /// NON-authoritative -- while the rest of the set still reports
+    /// readiness, i.e. a disabled plane cannot block anyone else's GC.
+    #[test]
+    fn disabled_pipeline_plane_denies_only_its_own_authority() {
+        let caches = Caches::new();
+        caches.mark_all_synced();
+        assert!(
+            caches.is_synced(),
+            "a detached (disabled) plane must not hold the readiness gate shut"
+        );
+        assert!(
+            !caches.is_authoritative("ServicePipeline"),
+            "no reflector => no authority over ServicePipeline owners"
+        );
+        for kind in ["Deployment", "ReplicaSet", "Service", "Workflow"] {
+            assert!(caches.is_authoritative(kind), "{kind} is unaffected");
+        }
+        assert!(!caches.is_authoritative("Node"), "unmanaged owner kind");
+    }
+
+    /// Turning the plane on mounts the cache: readiness then honestly waits
+    /// for its first LIST, and authority arrives only with that LIST.
+    #[test]
+    fn mounting_the_pipeline_plane_restores_the_gate_then_authority() {
+        let caches = Caches::new();
+        caches.mark_all_synced();
+        caches.servicepipelines.mount();
+        assert!(
+            !caches.is_synced(),
+            "a mounted plane must LIST before the set is sweepable"
+        );
+        assert!(!caches.is_authoritative("ServicePipeline"));
+        caches.servicepipelines.mark_synced();
+        assert!(caches.is_synced());
+        assert!(caches.is_authoritative("ServicePipeline"));
+    }
+
+    /// Fail-closed by construction: a fresh cache set has NO authority at
+    /// all. Every mounted store starts unsynced (`ObjectStore::new`), so a
+    /// cache nobody LISTed into can never authorize a delete; authority is
+    /// earned only by a reflector's first LIST.
+    #[test]
+    fn fresh_cache_set_has_no_authority() {
+        let caches = Caches::new();
+        assert!(
+            !caches.is_synced(),
+            "readiness must wait for the LISTs, not assume them"
+        );
+        for kind in [
+            "Deployment",
+            "ReplicaSet",
+            "Service",
+            "StatefulSet",
+            "DaemonSet",
+            "Workflow",
+            "CronWorkflow",
+        ] {
+            assert!(
+                !caches.is_authoritative(kind),
+                "{kind} must be non-authoritative before its first LIST"
+            );
+        }
+    }
+
+    /// The kind -> store mapping is the single source for both the GC cache
+    /// lookup and the authority test.
+    #[test]
+    fn owner_store_covers_every_managed_owner_kind() {
+        let caches = Caches::new();
+        for kind in [
+            "Deployment",
+            "ReplicaSet",
+            "Service",
+            "StatefulSet",
+            "DaemonSet",
+            "Workflow",
+            "CronWorkflow",
+            "ServicePipeline",
+        ] {
+            assert!(caches.owner_store(kind).is_some(), "{kind} needs a cache");
+        }
+        assert!(caches.owner_store("Build").is_none());
+        assert!(caches.owner_store("").is_none());
+    }
 
     fn with_owner(kind: &str, name: &str, uid: &str) -> Value {
         json!({"metadata": {"ownerReferences": [

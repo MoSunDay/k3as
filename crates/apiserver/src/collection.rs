@@ -25,9 +25,23 @@ use crate::pod_workspace;
 use crate::service;
 use crate::service_ip;
 use crate::state::{
-    cluster_key, collection_prefix, namespaced_key, resolve, set_namespace, set_resource_version,
-    set_type_meta, AppState, Loc, Resolved,
+    check_type_meta, cluster_key, collection_prefix, namespaced_key, normalize_metadata_shape,
+    reconcile_namespace, require_final_identity, resolve, set_namespace, set_resource_version,
+    set_type_meta, strip_resource_version, AppState, Loc, Resolved,
 };
+
+/// Query parameters of the POST create routes (`?fieldManager=&dryRun=`).
+/// `dryRun` must be captured so it can never be silently ignored: a
+/// `?dryRun=All` create answers `400 Unsupported` with ZERO writes (Q59
+/// supported subset -- no dry-run projection on this route, see
+/// `crate::dry_run`). Reuses the apply query type every other write route
+/// already parses.
+type WriteQuery = crate::apply::ApplyQuery;
+
+/// Reject `?dryRun=` on a route without dry-run projection (zero writes).
+fn reject_dry_run(q: &WriteQuery) -> Option<axum::response::Response> {
+    crate::dry_run::reject(q.dry_run.values())
+}
 
 /// `GET /<collection>?watch=1&resourceVersion=&limit=&continue=`.
 #[derive(Debug, Default, Deserialize)]
@@ -79,8 +93,37 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     if res.scope.is_namespaced() != loc.namespace.is_some() {
         return ApiError::NotFoundResource.into_response();
     }
-    let name = match super::state::object_name(&body) {
-        Some(n) => n.to_string(),
+    // A POST body must be a JSON object (a scalar/array body used to fall
+    // through stamping / admission as a no-op -- the PUT-side check).
+    if !body.is_object() {
+        return ApiError::BadRequest("the request body must be a JSON object".into())
+            .into_response();
+    }
+    // Same request-identity / metadata guards as PUT / PATCH / apply
+    // (review P2): a foreign `kind` / `apiVersion` is a `400` (never
+    // silently retyped by `set_type_meta` below), a non-object `metadata`
+    // is a `400` (`null` is the zero value, removed) and a non-string
+    // `metadata.name` is a `400` -- all before any read or write.
+    if let Err(message) = check_type_meta(&body, &res.api_version, &res.kind) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    if let Err(message) = normalize_metadata_shape(&mut body) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    if let Some(name) = body.pointer("/metadata/name") {
+        if !name.is_null() && !name.is_string() {
+            return ApiError::BadRequest(format!(
+                "metadata.name: Invalid value: {name}: must be a string"
+            ))
+            .into_response();
+        }
+    }
+    // An absent / `null` / EMPTY name is "no name" (a generateName suffix,
+    // or the 422 "a name is required"): an empty name used to reach the
+    // storage key validation and leak a `400 invalid storage key`.
+    let body_name = super::state::object_name(&body).filter(|n| !n.is_empty());
+    let name = match body_name.clone() {
+        Some(n) => n,
         None => {
             // Upstream apiserver parity: POST with only metadata.generateName
             // gets a random 5-char suffix (k8s utilrand alphabet) and the
@@ -97,8 +140,16 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
             }
         }
     };
-    if super::state::object_name(&body).is_none() {
+    if body_name.is_none() {
         super::state::set_object_name(&mut body, &name);
+    }
+    // A namespaced path owns the namespace (upstream resets it from the
+    // request): an absent / empty body namespace is defaulted from the URI
+    // and a different one is a `400` -- the PUT / patch convention.
+    if let Some(ns) = &loc.namespace {
+        if let Err(message) = reconcile_namespace(&mut body, ns) {
+            return ApiError::BadRequest(message).into_response();
+        }
     }
     let namespace = loc
         .namespace
@@ -116,6 +167,31 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     }
     // T4.2 Scope C: upstream assigns metadata.uid on every create.
     super::state::ensure_object_uid(&mut body);
+    // Second-round review (P1): a create may not carry a deletion stamp --
+    // the field is server-owned (`deletionTimestamp: null` is the JSON zero
+    // value and is dropped) -- nor a malformed `metadata.finalizers` value
+    // (which `has_finalizers` would otherwise read as "no finalizers").
+    if !matches!(
+        crate::deletion::stamp_of(&body),
+        crate::deletion::Stamp::Unstamped
+    ) {
+        return ApiError::BadRequest(
+            "metadata.deletionTimestamp: Invalid value: the field is server-managed and may \
+             not be set on create"
+                .into(),
+        )
+        .into_response();
+    }
+    crate::deletion::normalize_null_timestamp(&mut body);
+    if let Err(violation) = crate::deletion::guard_finalizers(None, &body) {
+        return crate::deletion::finalizer_violation(violation, &res.kind, &name).into_response();
+    }
+    // The Orphan propagation marker is server-owned (Q20): a create may not
+    // pre-seed it (a later soft delete + finalizer completion would emit an
+    // Orphan-marked DELETE event the caller never requested).
+    if let Err(message) = crate::item_orphan::guard_orphan_marker(None, &mut body) {
+        return ApiError::BadRequest(message).into_response();
+    }
     // Phase 3 admission (T4.15/T7.2, Q60/Q61): Pod specs and apps/v1 Pod
     // templates are validated by the pure seam in `api::validate` — an
     // invalid EXPLICIT imagePullPolicy, a fractional/negative whole-GPU
@@ -172,6 +248,19 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
             .into_response();
         }
     }
+    // Final pre-write identity fence (the apply / PUT fence, third-round
+    // review): the object about to be persisted MUST carry the resolved
+    // name and the server-assigned uid. `422`, zero writes.
+    if let Err(message) = require_final_identity(&body, &name) {
+        return ApiError::Invalid {
+            kind: res.kind.clone(),
+            message,
+        }
+        .into_response();
+    }
+    // The RV is wire-only (Q10): a create body must not persist a client
+    // `metadata.resourceVersion` into the raw blob.
+    strip_resource_version(&mut body);
     match st.store.create(&key, body).await {
         Ok(entry) => {
             let entry = if res.kind == "Service" {
@@ -406,16 +495,24 @@ fn watch_event_line(ev: &WatchEvent, api_version: &str, kind: &str) -> Option<St
 pub(crate) async fn core_create(
     State(st): State<AppState>,
     Path(resource): Path<String>,
+    Query(q): Query<WriteQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     do_create(&st, &Loc::new("", "v1", resource, None), body).await
 }
 
 pub(crate) async fn core_create_ns(
     State(st): State<AppState>,
     Path((ns, resource)): Path<(String, String)>,
+    Query(q): Query<WriteQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     do_create(&st, &Loc::new("", "v1", resource, Some(ns)), body).await
 }
 
@@ -440,16 +537,24 @@ pub(crate) async fn core_list_ns(
 pub(crate) async fn grp_create(
     State(st): State<AppState>,
     Path((group, version, resource)): Path<(String, String, String)>,
+    Query(q): Query<WriteQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     do_create(&st, &Loc::new(&group, &version, resource, None), body).await
 }
 
 pub(crate) async fn grp_create_ns(
     State(st): State<AppState>,
     Path((group, version, ns, resource)): Path<(String, String, String, String)>,
+    Query(q): Query<WriteQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     do_create(&st, &Loc::new(&group, &version, resource, Some(ns)), body).await
 }
 

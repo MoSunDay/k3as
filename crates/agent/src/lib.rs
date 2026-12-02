@@ -20,6 +20,15 @@
 pub mod runner_gate;
 #[cfg(test)] // T7.7 D7 (Q63) gating-core evidence (file-size split)
 mod runner_gate_tests;
+// T7.7 D8 (Q63): the sandbox-side provider broker client (credential-free
+// `{"op","payload"}` frames over the per-attempt Unix socket) + the
+// chat.completion/SSE/plain-text decoder; used by the hardened runner bin.
+pub mod broker_client;
+#[cfg(test)] // D8 frame/gate/decode/round-trip evidence (file-size split)
+mod broker_client_tests;
+pub mod broker_decode;
+#[cfg(test)] // D8 fail-closed provider selection: no broker env -> NoBroker (Q63)
+mod broker_fail_closed_tests;
 
 use api::AgentSpec;
 

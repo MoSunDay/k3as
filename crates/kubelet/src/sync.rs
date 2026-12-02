@@ -226,7 +226,15 @@ pub fn plan_with_gpu(
                 .filter(|c| c.name == spec.name)
                 .collect();
             let running = observed.iter().any(|c| c.state == "CONTAINER_RUNNING");
-            let liveness_failed = probes.liveness_failed(key, &spec.name);
+            // Review P2 (incarnation fence): the Failure must describe an
+            // incarnation STILL observed here under THIS uid (the fold fence
+            // `tracks_incarnation`): a not-yet-RUNNING replacement (or a pod
+            // the pass skips) leaves the old Failure behind, and it must
+            // never recreate an OnFailure replacement that already exited 0.
+            let liveness_failed = probes.liveness_failed(key, &spec.name)
+                && observed.iter().any(|c| {
+                    probes.tracks_incarnation(key, &view.uid, &spec.name, &c.id, c.attempt)
+                });
             let recreate = match view.restart_policy.as_str() {
                 "Never" => observed.is_empty(),
                 "OnFailure" => {

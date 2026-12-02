@@ -10,6 +10,18 @@
 //!
 //! Field ownership is an apiserver-layer concern — `managedFields` lives
 //! inside `value.metadata.managedFields[]` (no storage-layer changes).
+//!
+//! **Subresource identity**: an entry is keyed by the upstream
+//! `(manager, operation, subresource)` triple. A subresource apply (the
+//! `status` routes pass [`ApplyOptions::subresource`]) owns, conflicts and
+//! prunes ONLY against the entries of that subresource, so the same field
+//! manager keeps independent main-resource and status ownership
+//! (`subresource` is an optional wire field, absent = main resource).
+//!
+//! Recorded narrowing (Q59): a MAIN-resource apply whose body itself
+//! carries `.status` still claims `f:status` on its main entry (upstream
+//! strips status from a main apply on a status-subresource resource); the
+//! subresource routes never claim main-resource fields.
 
 mod field_set;
 
@@ -26,6 +38,13 @@ use field_set::{build_tree_from_paths, flatten_field_tree, format_path, remove_p
 // ---------------------------------------------------------------------------
 
 /// One entry in `metadata.managedFields[]`.
+///
+/// An entry is identified by the upstream `(manager, operation, subresource)`
+/// triple: the SAME field manager owns disjoint field sets on the main
+/// resource and on each subresource (e.g. `status`), so a `nodes/status`
+/// apply records a second entry for the manager instead of replacing -- or
+/// later pruning -- its main-resource ownership (the data-loss sequence
+/// main -> status -> main is the regression this closes).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ManagedFieldEntry {
     pub manager: String,
@@ -38,6 +57,10 @@ pub struct ManagedFieldEntry {
     pub fields_type: String,
     #[serde(rename = "fieldsV1")]
     pub fields_v1: Value,
+    /// Subresource whose fields this entry owns (upstream wire field);
+    /// `None` -- omitted on the wire -- is the main resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subresource: Option<String>,
 }
 
 /// The operation that set the fields.
@@ -62,6 +85,12 @@ pub struct ApplyOptions {
     pub force: bool,
     pub api_version: String,
     pub time: Option<String>,
+    /// The subresource being applied to (`Some("status")` on a
+    /// `nodes/status` / `pods/status` apply); `None` = the main resource.
+    /// Together with the manager and `Operation::Apply` it selects the
+    /// managed-fields entry that owns, conflicts and prunes -- entries of
+    /// another subresource are never consulted nor rewritten.
+    pub subresource: Option<String>,
 }
 
 impl Default for ApplyOptions {
@@ -71,6 +100,7 @@ impl Default for ApplyOptions {
             force: false,
             api_version: "v1".to_string(),
             time: None,
+            subresource: None,
         }
     }
 }
@@ -145,10 +175,37 @@ pub use field_set::extract_field_tree;
 // Ownership + conflict logic
 // ---------------------------------------------------------------------------
 
-fn build_apply_ownership(entries: &[ManagedFieldEntry]) -> HashMap<FieldPath, String> {
+/// The subresource an apply targets, with the upstream "empty = main
+/// resource" rule applied to [`ApplyOptions::subresource`].
+fn target_subresource(opts: &ApplyOptions) -> Option<&str> {
+    opts.subresource.as_deref().filter(|s| !s.is_empty())
+}
+
+/// The subresource a stored entry owns fields on (`None` = main resource);
+/// an empty wire `subresource` is normalized to the main resource, exactly
+/// like upstream's zero value.
+fn entry_subresource(entry: &ManagedFieldEntry) -> Option<&str> {
+    entry.subresource.as_deref().filter(|s| !s.is_empty())
+}
+
+/// `true` when `entry` is the `Apply` entry of `(manager, subresource)` --
+/// the identity upstream keys managed fields by.
+fn is_apply_identity(entry: &ManagedFieldEntry, manager: &str, subresource: Option<&str>) -> bool {
+    entry.operation == Operation::Apply
+        && entry.manager == manager
+        && entry_subresource(entry) == subresource
+}
+
+/// Apply ownership of the applied subresource only: a `status` apply
+/// conflicts with (and is confined to) the `status` entries, never with the
+/// main-resource ones -- the field sets are disjoint by construction.
+fn build_apply_ownership(
+    entries: &[ManagedFieldEntry],
+    subresource: Option<&str>,
+) -> HashMap<FieldPath, String> {
     let mut map = HashMap::new();
     for e in entries {
-        if e.operation != Operation::Apply {
+        if e.operation != Operation::Apply || entry_subresource(e) != subresource {
             continue;
         }
         for p in flatten_field_tree(&e.fields_v1) {
@@ -176,10 +233,16 @@ fn detect_conflicts(
         .collect()
 }
 
-fn manager_apply_paths(entries: &[ManagedFieldEntry], mgr: &str) -> Vec<FieldPath> {
+/// Paths the manager owns through its `Apply` entry on `subresource` --
+/// the only paths a re-apply by that manager may prune.
+fn manager_apply_paths(
+    entries: &[ManagedFieldEntry],
+    mgr: &str,
+    subresource: Option<&str>,
+) -> Vec<FieldPath> {
     entries
         .iter()
-        .filter(|e| e.manager == mgr && e.operation == Operation::Apply)
+        .filter(|e| is_apply_identity(e, mgr, subresource))
         .flat_map(|e| flatten_field_tree(&e.fields_v1))
         .collect()
 }
@@ -190,10 +253,16 @@ fn update_fields(
     desired_tree: &Value,
     opts: &ApplyOptions,
 ) -> Vec<ManagedFieldEntry> {
+    let subresource = target_subresource(opts);
     if opts.force {
         let ds: HashSet<&FieldPath> = desired_paths.iter().collect();
         for e in entries.iter_mut() {
-            if e.operation != Operation::Apply || e.manager == opts.field_manager {
+            // Force transfers ownership only inside the applied
+            // subresource; the main-resource entries are not this apply's.
+            if e.operation != Operation::Apply
+                || e.manager == opts.field_manager
+                || entry_subresource(e) != subresource
+            {
                 continue;
             }
             let kept: Vec<_> = flatten_field_tree(&e.fields_v1)
@@ -210,10 +279,13 @@ fn update_fields(
         time: opts.time.clone(),
         fields_type: "FieldsV1".to_string(),
         fields_v1: desired_tree.clone(),
+        subresource: subresource.map(str::to_string),
     };
+    // Replace exactly the `(manager, Apply, subresource)` entry; the same
+    // manager's entry on another subresource is a different owner.
     if let Some(i) = entries
         .iter()
-        .position(|e| e.manager == opts.field_manager && e.operation == Operation::Apply)
+        .position(|e| is_apply_identity(e, &opts.field_manager, subresource))
     {
         entries[i] = new_entry;
     } else {
@@ -236,7 +308,8 @@ fn update_fields(
 ///
 /// Returns the merged value, updated managed fields, and any conflicts.
 /// When `opts.force` is `true`, conflicts are resolved by transferring
-/// ownership instead of returning them.
+/// ownership instead of returning them. Ownership, conflicts and pruning
+/// are scoped to [`ApplyOptions::subresource`] (the identity triple).
 pub fn apply_object(
     live: Option<&Value>,
     desired: &Value,
@@ -257,6 +330,7 @@ pub fn apply_object(
             time: opts.time.clone(),
             fields_type: "FieldsV1".to_string(),
             fields_v1: desired_tree,
+            subresource: target_subresource(opts).map(str::to_string),
         };
         return ApplyResult {
             value,
@@ -268,9 +342,10 @@ pub fn apply_object(
 
     let live_val = live.unwrap();
     let existing = get_managed_fields(live_val);
+    let subresource = target_subresource(opts);
 
-    // ---- Conflict detection ----
-    let apply_ownership = build_apply_ownership(&existing);
+    // ---- Conflict detection (same subresource only) ----
+    let apply_ownership = build_apply_ownership(&existing, subresource);
     let conflicts = detect_conflicts(&desired_paths, &apply_ownership, &opts.field_manager);
 
     if !conflicts.is_empty() && !opts.force {
@@ -282,11 +357,11 @@ pub fn apply_object(
         };
     }
 
-    // ---- Merge + prune ----
+    // ---- Merge + prune (the manager's own paths on this subresource) ----
     let mut merged = live_val.clone();
     strip_managed_fields(&mut merged);
 
-    let old_paths = manager_apply_paths(&existing, &opts.field_manager);
+    let old_paths = manager_apply_paths(&existing, &opts.field_manager, subresource);
     let ds: HashSet<&FieldPath> = desired_paths.iter().collect();
     for old in &old_paths {
         if !ds.contains(old) {

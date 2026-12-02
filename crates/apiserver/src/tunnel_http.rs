@@ -49,6 +49,11 @@ use crate::tunnel_wire::{RegisterAck, RelayRequest, RelayResponse};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParkQuery {
     park_token: Option<String>,
+    /// `?dryRun=` must never be silently ignored on a state-changing tunnel
+    /// call: every route answers `400 Unsupported` with ZERO side effects
+    /// (`crate::dry_run`, Q59 supported subset).
+    #[serde(default)]
+    dry_run: crate::item_delete_reply::DryRunValues,
 }
 
 /// Generic 401 for every failed ownership check: identical bytes for a
@@ -61,8 +66,20 @@ fn park_token_unauthorized() -> Response {
     )
 }
 
+/// `?dryRun=` guard shared by the three tunnel routes (zero side effects).
+fn reject_dry_run(q: &ParkQuery) -> Option<Response> {
+    crate::dry_run::reject(q.dry_run.values())
+}
+
 /// `POST /api/v1/nodes/{name}/tunnel/register` — heartbeat ack.
-pub(crate) async fn register(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+pub(crate) async fn register(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ParkQuery>,
+) -> Response {
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     tracing::debug!(target: "init-pro", node = %name, "tunnel register/heartbeat");
     // S53 / Q65 (review P1-③): rotate the park credential and hand it out
     // in the ack (single active value; the previous token dies now).
@@ -88,10 +105,15 @@ pub(crate) async fn next(
 ) -> Response {
     // S53 / Q65 (review P1-③): ownership check INSIDE the same critical
     // section that seats the park (no TOCTOU), fail-closed on any miss.
+    // Auth stays FIRST (the 401 shape is unchanged for a bad credential);
+    // the dry-run guard runs after it and before the seat is taken.
     let park = match st.tunnels.park_checked(&name, q.park_token.as_deref()) {
         Ok(park) => park,
         Err(_) => return park_token_unauthorized(),
     };
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     let guard = LongPollGuard {
         tunnels: st.tunnels.clone(),
         node: name.clone(),
@@ -116,6 +138,12 @@ pub(crate) async fn respond(
     Query(q): Query<ParkQuery>,
     axum::Json(response): axum::Json<RelayResponse>,
 ) -> Response {
+    // The dry-run guard is purely query-based (no lookup, no state change),
+    // so running it first leaks nothing: a `?dryRun=All` response relay is
+    // refused with ZERO side effects instead of resolving the waiter.
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     // S53 / Q65 (review P1-③): auth runs FIRST — before the pending-id
     // lookup, so an unauthenticated caller learns nothing about ids.
     match st

@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -22,9 +22,9 @@ use crate::exec::{execute, snapshot};
 use crate::http::HttpJson;
 use crate::node::{node_task, now_str};
 use crate::objects::{self, PodView};
-use crate::probes::{
-    exec_probe_healthy, run_http_probe, run_tcp_probe, PodProbeState, ProbeHandler, ProbeKind,
-};
+use crate::probe_events::emit_invalid_probe_events;
+use crate::probes::dispatch::{order_due, DueProbe, ProbeDispatcher, ProbeKey};
+use crate::probes::{pod_identity, ready_sandbox, PodProbeState, ProbeKind};
 use crate::status::{build_pod_status, merge_pod_for_status, status_semantically_eq};
 use crate::sync::{self, Snapshot};
 use crate::volumes;
@@ -309,7 +309,14 @@ async fn sync_task(
     // T4.14 (Q55): dedup state for host-mounts + action-error events.
     let mut last_host_events: BTreeMap<String, String> = BTreeMap::new();
     let mut last_action_events: BTreeMap<String, String> = BTreeMap::new();
+    // G62: dedup state for ProbeInvalid events (one per bad declaration).
+    let mut last_probe_events: BTreeMap<String, String> = BTreeMap::new();
     let mut probes = PodProbeState::new();
+    // Second-round review: probes dispatch concurrently; the dispatcher
+    // outlives every pass so a result slower than one cycle has a home.
+    // Its wait is bounded by the sync period: a slow probe never costs the
+    // loop more than one extra period.
+    let mut dispatcher = ProbeDispatcher::with_budget(cfg.sync_period);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -351,10 +358,12 @@ async fn sync_task(
                 &desired,
                 &gpu,
                 &mut probes,
+                &mut dispatcher,
                 &mut last_status,
                 &mut last_env_events,
                 &mut last_host_events,
                 &mut last_action_events,
+                &mut last_probe_events,
             ) => {}
         }
     }
@@ -368,10 +377,12 @@ async fn sync_once(
     desired: &Desired,
     gpu: &crate::gpu::GpuHandle,
     probes: &mut PodProbeState,
+    dispatcher: &mut ProbeDispatcher,
     last_status: &mut BTreeMap<String, Value>,
     last_env_events: &mut BTreeMap<String, String>,
     last_host_events: &mut BTreeMap<String, String>,
     last_action_events: &mut BTreeMap<String, String>,
+    last_probe_events: &mut BTreeMap<String, String>,
 ) {
     let snap = match snapshot(cri).await {
         Ok(s) => s,
@@ -394,7 +405,7 @@ async fn sync_once(
     // (then exec probes simply fail, never crash the pass).
     let exec_ctl =
         runtime::CriCtl::for_paths(&runtime::AgentRuntimePaths::for_data_dir(&cfg.data_dir));
-    probe_pass(&wanted, &snap, probes, now, exec_ctl.as_ref()).await;
+    probe_pass(&wanted, &snap, probes, dispatcher, now, exec_ctl.as_ref()).await;
     let keep: BTreeSet<String> = wanted.keys().cloned().collect();
     probes.prune(&keep);
     // Volume pass (Sprint 20 S2, T4.2 Scope B): materialize emptyDir dirs
@@ -433,6 +444,10 @@ async fn sync_once(
         map.retain(|k, v| !v.deleted || actions.iter().any(|a| a.pod_key() == Some(k.as_str())));
     }
     let outcomes = execute(cri, actions).await;
+    // Review P2: a replacement that landed retires the replaced container's
+    // probe state now (the next pass notes the new incarnation only once it
+    // is RUNNING; until then the old liveness Failure must be gone).
+    retire_replaced(&outcomes, probes);
     // GPU4 (Q61): release ledgers of finished teardowns against the
     // PRE-execute snapshot (one cycle later, cleanup_candidates parity).
     let _ = crate::gpu::release_finished_cycle(gpu, &wanted, &snap, now);
@@ -474,6 +489,17 @@ async fn sync_once(
         &now_str(),
     )
     .await;
+    // G62: declared-but-malformed/unsupported probes never run; report
+    // them once per (incarnation, container, kind) so the operator sees why
+    // the container stays NotReady.
+    emit_invalid_probe_events(
+        client,
+        &cfg.node_name,
+        &wanted,
+        last_probe_events,
+        &now_str(),
+    )
+    .await;
     // Pod dir cleanup (S2 volumes + C4 date logs): deleted pods (their
     // sandbox teardown ran in `execute` above) and orphaned sandboxes
     // release `<log_root>/<uid>` -- `volumes/` AND the date-shaped log
@@ -488,13 +514,18 @@ async fn sync_once(
         }
     }
     // Status pass: PUT only when the semantic status actually changed.
+    // G62: the dedupe key is the pod INCARNATION (`ns/name#uid:<uid>`), so
+    // a same-name pod with a new UID always re-writes instead of skipping
+    // against the previous incarnation's status.
     let now = now_str();
     for (key, view) in &wanted {
         if view.deleted {
             continue;
         }
+        let identity = pod_identity(key, &view.uid);
         let status = build_pod_status(view, &snap, &now, probes, &cfg.node_ip);
-        if matches!(last_status.get(key), Some(prev) if status_semantically_eq(prev, &status)) {
+        if matches!(last_status.get(&identity), Some(prev) if status_semantically_eq(prev, &status))
+        {
             continue;
         }
         let body = merge_pod_for_status(&objects::pod_stub(view), &status);
@@ -505,7 +536,7 @@ async fn sync_once(
         );
         match client.put_json(&path, &body).await {
             Ok((200, _)) => {
-                last_status.insert(key.clone(), status);
+                last_status.insert(identity, status);
             }
             Ok((code, resp)) => {
                 tracing::debug!(target: "init-pro", code = %code, %resp, "kubelet: status PUT rejected");
@@ -513,7 +544,11 @@ async fn sync_once(
             Err(e) => tracing::debug!(target: "init-pro", error = %e, "kubelet: status PUT failed"),
         }
     }
-    last_status.retain(|k, _| wanted.contains_key(k));
+    let live: BTreeSet<String> = wanted
+        .values()
+        .map(|v| pod_identity(&v.key, &v.uid))
+        .collect();
+    last_status.retain(|k, _| live.contains(k));
     // C3 (bug sweep): disk-pressure-aware image GC. One statvfs per cycle
     // while the image root has space; a pressured root sweeps the CAS
     // (its walks run on the blocking pool -- D).
@@ -522,34 +557,59 @@ async fn sync_once(
 
 /// Drive due probes (httpGet / tcpSocket / exec — T4.8) for RUNNING
 /// containers of READY sandboxes that have an IP (Sprint 20 S1, T4.2
-/// Scope B). Trackers arm from the first RUNNING observation — CRI
+/// Scope B). The sandbox is selected by pod UID and the trackers are
+/// scoped to the pod incarnation (G62): a same-name pod with a new UID
+/// never inherits the old incarnation's probe results or probes the old
+/// sandbox. Trackers arm from the first RUNNING observation — CRI
 /// reports no container start time in S1, so that observation time is
 /// the start proxy (initialDelaySeconds counts from it). Pods without
 /// an IP are skipped entirely; their probe status stays Unknown until
 /// a probe actually runs. `exec_ctl` is the staged-crictl driver exec
 /// probes run through (`CriCtl::exec_container`, Q31 seam); `None`
 /// turns every exec probe into a plain failure.
-async fn probe_pass(
+///
+/// Second-round review — BOUNDED and CONCURRENT: due probes are handed
+/// to the [`ProbeDispatcher`] (one task each, at most
+/// `MAX_PROBES_IN_FLIGHT`) instead of being awaited inline one by one,
+/// so one wedged endpoint no longer holds the sync cycle for its
+/// `timeoutSeconds` nor makes N due probes cost the sum of their
+/// timeouts. The pass waits for results only inside the dispatcher's
+/// budget; late results fold at the next pass, a probe silent past its
+/// timeout is observed as a failure, and every fold is fenced on the
+/// container incarnation the probe actually ran against.
+pub(crate) async fn probe_pass(
     wanted: &BTreeMap<String, PodView>,
     snap: &Snapshot,
     probes: &mut PodProbeState,
+    dispatcher: &mut ProbeDispatcher,
     now: u64,
     exec_ctl: Option<&runtime::CriCtl>,
 ) {
+    // Results that landed since the previous pass, then probes that have
+    // been silent past their timeout -- both before anything new goes out,
+    // so a tracker is never dispatched twice for one round.
+    dispatcher.drain(probes, now);
+    dispatcher.expire(probes, now);
+    let keep: BTreeSet<String> = wanted.keys().cloned().collect();
+    dispatcher.prune(&keep);
+    // Third-round review: collect EVERY due probe first, then dispatch in
+    // the fair order (`order_due`: due age, then the probe key). The old
+    // walk dispatched in pod-map order, so with more due probes than the
+    // in-flight cap the lexicographic tail starved for as long as the head
+    // stayed due. The seq + incarnation fences and the pass budget are
+    // unchanged -- only WHO gets the slots next.
+    let mut due: Vec<DueProbe> = Vec::new();
     for view in wanted.values() {
         if view.deleted {
             continue;
         }
-        let Some(sb) = snap
-            .sandboxes
-            .iter()
-            .find(|s| s.namespace == view.namespace && s.name == view.name)
-        else {
+        // G62: scope every tracker to the pod incarnation FIRST — a
+        // same-name pod with a NEW uid starts from scratch (no inherited
+        // probe Success/Failure) and probes its own sandbox below.
+        probes.note_pod_uid(&view.key, &view.uid);
+        let Some(sb) = ready_sandbox(&snap.sandboxes, &view.uid) else {
             continue;
         };
-        if sb.state != "SANDBOX_READY" {
-            continue;
-        }
         let Some(host) = sb.ip.clone() else {
             continue;
         };
@@ -562,7 +622,12 @@ async fn probe_pass(
             if !kinds.iter().any(|(_, p)| p.is_some()) {
                 continue;
             }
-            // The live incarnation: highest-attempt RUNNING container.
+            // Review P2: NO RUNNING incarnation to probe -- the planner
+            // replaced the container and the new one is not up yet (or
+            // already exited). Retire the pair: the previous incarnation's
+            // liveness Failure must not outlive it (an OnFailure
+            // replacement that exited 0 stays completed), and the results
+            // the dispatcher still holds for it fail the fold fence.
             let Some(cv) = snap
                 .containers
                 .iter()
@@ -571,71 +636,94 @@ async fn probe_pass(
                 })
                 .max_by_key(|c| c.attempt)
             else {
+                retire_incarnation(probes, &view.key, &spec.name);
                 continue;
             };
             probes.note_incarnation(&view.key, &spec.name, &cv.id, cv.attempt);
             let state = probes.entry(&view.key, &spec.name);
             for (kind, pspec) in kinds {
                 let Some(pspec) = pspec else { continue };
+                if pspec.is_invalid() {
+                    continue; // declared but unusable: never runs (G62)
+                }
                 let tracker = state.tracker(kind);
                 tracker.arm(now, pspec);
-                if tracker.due(now) {
-                    let timeout = Duration::from_secs(u64::from(pspec.timeout_seconds));
-                    // Handler dispatch (T4.8): httpGet and tcpSocket go
-                    // over the pod network (pod IP as `host`); exec runs
-                    // in the live container incarnation via crictl.
-                    let res = match &pspec.handler {
-                        ProbeHandler::HttpGet(g) => run_http_probe(g, &host, g.port, timeout).await,
-                        ProbeHandler::TcpSocket(t) => run_tcp_probe(&host, t.port, timeout).await,
-                        ProbeHandler::Exec(e) => {
-                            run_exec_probe(exec_ctl, &cv.id, &e.command, timeout).await
-                        }
-                    };
-                    match res {
-                        Ok(()) => tracker.observe(true, now, pspec),
-                        Err(e) => {
-                            tracing::debug!(
-                                target: "init-pro",
-                                pod = %view.key,
-                                container = %spec.name,
-                                error = %e,
-                                "kubelet: probe failed"
-                            );
-                            tracker.observe(false, now, pspec);
-                        }
-                    }
+                if !tracker.due(now) {
+                    continue;
                 }
+                // Handler dispatch (T4.8): httpGet and tcpSocket go
+                // over the pod network (pod IP as `host`); exec runs
+                // in the live container incarnation via crictl.
+                let key = ProbeKey {
+                    pod_key: view.key.clone(),
+                    uid: view.uid.clone(),
+                    container: spec.name.clone(),
+                    kind,
+                    container_id: cv.id.clone(),
+                };
+                if dispatcher.is_running(&key) {
+                    continue; // in flight: folds with its result or expiry
+                }
+                due.push(DueProbe {
+                    key,
+                    attempt: cv.attempt,
+                    spec: pspec.clone(),
+                    host: host.clone(),
+                    due_at: tracker.next_probe_at.unwrap_or(now),
+                });
             }
         }
     }
+    // Fair order (third-round review): oldest due first, deterministic key
+    // tie-break -- the cap rotates across pods instead of fixing the head.
+    order_due(&mut due);
+    for probe in due {
+        if dispatcher.is_full() {
+            tracing::debug!(
+                target: "init-pro",
+                in_flight = dispatcher.in_flight(),
+                "kubelet: probe pass at the in-flight cap; due probes deferred"
+            );
+            break; // the rest stay due; the oldest of them go first next pass
+        }
+        dispatcher.dispatch(probe.key, probe.attempt, &probe.spec, &probe.host, exec_ctl);
+    }
+    dispatcher.settle(probes, now).await;
 }
 
-/// One exec probe (T4.8): run `command` in the LIVE container
-/// incarnation (`cv.id` from the snapshot the probe pass already holds)
-/// via the staged-crictl seam — the same `CriCtl::exec_container`
-/// primitive behind the kubelet's local exec route (Q31). The argv is
-/// passed VERBATIM, no shell wrapping (k8s parity, upstream
-/// `pkg/kubelet/prober` exec); healthy iff the exit code is 0
-/// ([`exec_probe_healthy`]). A missing crictl or any spawn/io/timeout
-/// error is a plain probe failure (observed `false`), never a crash.
-async fn run_exec_probe(
-    ctl: Option<&runtime::CriCtl>,
-    container_id: &str,
-    command: &[String],
-    timeout: Duration,
-) -> Result<(), String> {
-    let ctl = ctl.ok_or_else(|| "exec probe: no staged crictl binary (T4.1)".to_string())?;
-    let (rc, out) = ctl
-        .exec_container(container_id, command, timeout)
-        .await
-        .map_err(|e| format!("exec probe in {container_id} failed: {e}"))?;
-    if exec_probe_healthy(rc) {
-        Ok(())
-    } else {
-        Err(format!(
-            "exec probe in {container_id} exited {rc}: {}",
-            out.trim()
-        ))
+/// The incarnation noted for a container with NO live (RUNNING) CRI
+/// container to probe (review P2): an id no backend can report, so every
+/// result the dispatcher still holds for the previous incarnation fails the
+/// `tracks_incarnation` fold fence.
+const NO_LIVE_INCARNATION: &str = "\0retired";
+
+/// Retire the probe state of one (pod, container) incarnation (review P2):
+/// the trackers start clean and the fold fence advances past every result
+/// dispatched so far, so a late result of the replaced container never
+/// reaches the next incarnation. The next RUNNING observation notes the
+/// real incarnation and takes over the pair.
+fn retire_incarnation(probes: &mut PodProbeState, pod_key: &str, container: &str) {
+    probes.note_incarnation(pod_key, container, NO_LIVE_INCARNATION, 0);
+}
+
+/// Retire the probe state of every container whose replacement `execute`
+/// landed (review P2): the create succeeded AND every removal of the pod's
+/// previous containers succeeded, so the incarnation the trackers describe
+/// is gone. A failed removal keeps the state on purpose -- the old
+/// container is still there and its liveness Failure drives the retry.
+fn retire_replaced(outcomes: &[(sync::Action, Result<(), String>)], probes: &mut PodProbeState) {
+    for (action, res) in outcomes {
+        let (sync::Action::CreateStartContainer { pod_key, ccfg, .. }, Ok(())) = (action, res)
+        else {
+            continue;
+        };
+        let removed_cleanly = outcomes.iter().all(|(a, r)| match a {
+            sync::Action::RemoveContainer { pod_key: k, .. } if k == pod_key => r.is_ok(),
+            _ => true,
+        });
+        if removed_cleanly {
+            retire_incarnation(probes, pod_key, &ccfg.metadata.name);
+        }
     }
 }
 
@@ -677,90 +765,5 @@ fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn config_defaults() {
-        std::env::remove_var("INIT_PRO_SANDBOX_IMAGE");
-        let cfg = KubeletConfig::new("http://127.0.0.1:6443", "n1", "/tmp/dd");
-        assert_eq!(cfg.sandbox_image, runtime::DEFAULT_SANDBOX_IMAGE);
-        assert_eq!(cfg.sync_period, Duration::from_secs(2));
-        assert_eq!(cfg.heartbeat_period, Duration::from_secs(10));
-        assert_eq!(cfg.log_root(), PathBuf::from("/tmp/dd/pods"));
-    }
-
-    #[test]
-    fn apply_event_upserts_tombstones_and_filters() {
-        let mut map = BTreeMap::new();
-        let pod = serde_json::json!({
-            "metadata": {"name": "p", "namespace": "default", "uid": "u"},
-            "spec": {"nodeName": "n1"},
-        });
-        apply_event("ADDED", &pod, "n1", &mut map);
-        assert_eq!(map.len(), 1);
-        // Rescheduled away -> removed.
-        let mut away = pod.clone();
-        away["spec"]["nodeName"] = serde_json::json!("other");
-        apply_event("MODIFIED", &away, "n1", &mut map);
-        assert!(map.is_empty());
-        // Hard delete leaves a deleted tombstone for teardown.
-        apply_event("ADDED", &pod, "n1", &mut map);
-        apply_event("DELETED", &pod, "n1", &mut map);
-        assert_eq!(map.len(), 1);
-        assert!(map["default/p"].deleted);
-        // Soft delete (deletionTimestamp) stays desired with deleted=true.
-        let mut soft = pod.clone();
-        soft["metadata"]["deletionTimestamp"] = serde_json::json!("2026-08-16T00:00:00Z");
-        apply_event("MODIFIED", &soft, "n1", &mut map);
-        assert_eq!(map.len(), 1);
-        assert!(map["default/p"].deleted);
-        // Unknown event types are ignored.
-        apply_event("BOOKMARK", &pod, "n1", &mut map);
-        assert_eq!(map.len(), 1);
-    }
-
-    #[test]
-    fn default_node_name_is_never_empty() {
-        assert!(!default_node_name().is_empty());
-    }
-
-    #[test]
-    fn cleanup_candidates_collect_deleted_and_orphaned_pods() {
-        use crate::cri_backend::SandboxView;
-        let mut wanted = BTreeMap::new();
-        let alive = serde_json::json!({
-            "metadata": {"name": "a", "namespace": "d", "uid": "u-a"},
-            "spec": {"nodeName": "n1"},
-        });
-        let mut dying = alive.clone();
-        dying["metadata"]["name"] = serde_json::json!("gone");
-        dying["metadata"]["uid"] = serde_json::json!("u-gone");
-        dying["metadata"]["deletionTimestamp"] = serde_json::json!("2026-08-23T00:00:00Z");
-        apply_event("ADDED", &alive, "n1", &mut wanted);
-        apply_event("ADDED", &dying, "n1", &mut wanted);
-        let sb = |name: &str, uid: &str| SandboxView {
-            id: format!("sb-{name}"),
-            state: "SANDBOX_READY".into(),
-            labels: Default::default(),
-            name: name.into(),
-            namespace: "d".into(),
-            uid: uid.into(),
-            ip: None,
-        };
-        let snap = Snapshot {
-            sandboxes: vec![sb("a", "u-a"), sb("orphan", "u-o"), sb("", "")],
-            ..Default::default()
-        };
-        let cands = cleanup_candidates(&wanted, &snap);
-        assert_eq!(
-            cands,
-            vec![
-                ("d/gone".to_string(), "u-gone".to_string()),
-                ("d/orphan".to_string(), "u-o".to_string()),
-            ],
-            "deleted tombstone + sandbox absent from wanted; alive and garbage skipped"
-        );
-    }
-}
+#[path = "runner_tests.rs"] // config/event/cleanup cases (file size limit)
+mod tests;

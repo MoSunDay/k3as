@@ -3,11 +3,13 @@
 //! Handler expectations use mpsc channels inside `tokio::time::timeout`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use controllers::{Client, ControllerError, EventHandler, Informer, ObjectStore, Stop};
+use controllers::{
+    Client, ControllerError, EventHandler, Informer, ObjectStore, PreApplyHook, Stop,
+};
 use serde_json::{json, Value};
 use storage::{EmbeddedStorage, Key, KeyPrefix, StorageBackend, WatchEvent};
 
@@ -63,6 +65,27 @@ async fn expect_delete(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>
             .expect("handler dropped");
         if let WatchEvent::Delete { prev: Some(p), .. } = ev {
             if p.value.pointer("/metadata/name").and_then(Value::as_str) == Some(name) {
+                return;
+            }
+        }
+    }
+}
+
+/// A re-LIST synthesized DELETE: `prev: None`, only the storage path.
+async fn expect_synthetic_delete(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>,
+    name: &str,
+) {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for synthetic delete")
+            .expect("handler dropped");
+        if let WatchEvent::Delete {
+            key, prev: None, ..
+        } = ev
+        {
+            if key.ends_with(&format!("/{name}")) {
                 return;
             }
         }
@@ -147,6 +170,154 @@ async fn delete_event_removes_object_from_store() {
         .unwrap();
 }
 
+/// What a hook/handler observed for the cached owner: 0 = not yet, 1 =
+/// present, 2 = absent.
+fn observed(flag: &AtomicUsize, cache: &ObjectStore, name: &str) {
+    flag.store(
+        if cache.get("default", name).is_some() {
+            1
+        } else {
+            2
+        },
+        Ordering::SeqCst,
+    );
+}
+
+/// Q20 hook ordering, deterministic: on a watch DELETE the PRE-apply hook
+/// runs BEFORE the cache changes (it still sees the owner -- the instant an
+/// Orphan intent must be registered) and the POST-apply handler AFTER (the
+/// owner is gone -- the unchanged EventHandler contract), in that order.
+#[tokio::test]
+async fn pre_apply_hook_precedes_the_cache_change_and_the_handler_follows() {
+    let store = Arc::new(EmbeddedStorage::new());
+    seed(&store, "p1").await;
+    let client: Arc<dyn Client> = Arc::new(controllers::StorageClient::new(store.clone()));
+    let cache = Arc::new(ObjectStore::new());
+    let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let pre_saw = Arc::new(AtomicUsize::new(0));
+    let post_saw = Arc::new(AtomicUsize::new(0));
+    let pre: PreApplyHook = {
+        let cache = cache.clone();
+        let order = order.clone();
+        let pre_saw = pre_saw.clone();
+        Arc::new(move |ev: &WatchEvent| {
+            if let WatchEvent::Delete { prev: Some(_), .. } = ev {
+                order.lock().unwrap().push("pre");
+                observed(&pre_saw, &cache, "p1");
+            }
+        })
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handler: EventHandler = {
+        let cache = cache.clone();
+        let order = order.clone();
+        let post_saw = post_saw.clone();
+        Arc::new(move |ev: &WatchEvent| {
+            if let WatchEvent::Delete { prev: Some(_), .. } = ev {
+                order.lock().unwrap().push("post");
+                observed(&post_saw, &cache, "p1");
+            }
+            tx.send(ev.clone()).ok();
+        })
+    };
+    let stop = Stop::new();
+    let h = {
+        let stop = stop.clone();
+        let informer_cache = cache.clone();
+        tokio::spawn(async move {
+            Informer::new(KeyPrefix::new("", "pods", None))
+                .run_with_pre_apply(client, informer_cache, Some(pre), handler, stop)
+                .await;
+        })
+    };
+    expect_put(&mut rx, "p1").await;
+    assert_eq!(
+        pre_saw.load(Ordering::SeqCst),
+        0,
+        "Puts do not touch the hook"
+    );
+
+    store
+        .delete(&Key::new("", "pods", "default", "p1"), None)
+        .await
+        .unwrap();
+    expect_delete(&mut rx, "p1").await;
+
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["pre", "post"],
+        "pre-apply hook first, post-apply handler second"
+    );
+    assert_eq!(
+        pre_saw.load(Ordering::SeqCst),
+        1,
+        "the hook still saw the owner in the cache"
+    );
+    assert_eq!(
+        post_saw.load(Ordering::SeqCst),
+        2,
+        "the handler saw the owner gone (post-apply contract)"
+    );
+    assert!(cache.get("default", "p1").is_none());
+    stop.trigger();
+    tokio::time::timeout(Duration::from_secs(1), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Acknowledged boundary, pinned: a deletion a re-LIST discovers (synthetic
+/// DELETE with `prev: None`, no owner object) does NOT pass through the
+/// pre-apply hook -- it cannot register an Orphan intent. The handler still
+/// sees the event and the cache forgets the key.
+#[tokio::test]
+async fn relist_synthetic_deletes_bypass_the_pre_apply_hook() {
+    let store = Arc::new(EmbeddedStorage::new());
+    seed(&store, "p1").await;
+    let lists = Arc::new(AtomicUsize::new(0));
+    let client: Arc<dyn Client> = Arc::new(ClosedWatchClient {
+        store: store.clone(),
+        lists: lists.clone(),
+    });
+    let cache = Arc::new(ObjectStore::new());
+    let pre_calls = Arc::new(AtomicUsize::new(0));
+    let pre: PreApplyHook = {
+        let pre_calls = pre_calls.clone();
+        Arc::new(move |_ev: &WatchEvent| {
+            pre_calls.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let (handler, mut rx) = handlers();
+    let stop = Stop::new();
+    let h = {
+        let stop = stop.clone();
+        let informer_cache = cache.clone();
+        tokio::spawn(async move {
+            Informer::new(KeyPrefix::new("", "pods", None))
+                .run_with_pre_apply(client, informer_cache, Some(pre), handler, stop)
+                .await;
+        })
+    };
+    expect_put(&mut rx, "p1").await;
+    // Missed by the (always-closing) watch: only the next re-LIST sees it.
+    store
+        .delete(&Key::new("", "pods", "default", "p1"), None)
+        .await
+        .unwrap();
+    expect_synthetic_delete(&mut rx, "p1").await;
+    assert!(cache.get("default", "p1").is_none());
+    assert_eq!(
+        pre_calls.load(Ordering::SeqCst),
+        0,
+        "a synthetic re-LIST delete carries no object: no hook"
+    );
+    stop.trigger();
+    tokio::time::timeout(Duration::from_secs(1), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// Client whose `watch` hands back an immediately-closed stream (borrowed
 /// from a dropped backend), forcing the informer down its re-list path.
 struct ClosedWatchClient {
@@ -182,6 +353,10 @@ impl Client for ClosedWatchClient {
     }
     async fn delete(&self, key: &Key) -> Result<(), ControllerError> {
         self.store.delete(key, None).await?;
+        Ok(())
+    }
+    async fn delete_if_revision(&self, key: &Key, rv: u64) -> Result<(), ControllerError> {
+        self.store.delete(key, Some(rv)).await?;
         Ok(())
     }
     async fn watch(

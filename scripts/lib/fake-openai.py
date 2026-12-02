@@ -15,7 +15,18 @@ Endpoints:
   POST /v1/chat/completions -> honors body.stream: one assistant reply
                                (JSON) or SSE chunks terminated by [DONE]
 
+T7.7 (Q63) sandbox-e2e reuse (scripts/sandbox-e2e.sh SA9): the same fake
+is the loopback "upstream provider" behind the node-side per-attempt broker,
+so three optional knobs exist WITHOUT changing the defaults above:
+  --log FILE           append "<METHOD> <path> Authorization=<value|->" per
+                       request (the upstream leg is where the credential
+                       lives; the log is the only place it may appear)
+  --require-auth VALUE answer 401 unless the Authorization header is VALUE
+                       (proves the credential is injected by the broker)
+  --delay SECS         sleep before answering (timing cases)
+
 Usage: fake-openai.py --port 8080 [--model fake-model]
+                       [--log FILE] [--require-auth VALUE] [--delay SECS]
 """
 import argparse
 import json
@@ -30,15 +41,38 @@ def log(msg):
     sys.stderr.flush()
 
 
-def make_handler(model):
-    """Build a request-handler class bound to one advertised model alias."""
+def make_handler(model, request_log=None, require_auth=None, delay=0.0):
+    """Build a request-handler class bound to one advertised model alias.
+
+    `request_log` is an open text file (or None); `require_auth` is the
+    exact Authorization header value demanded (or None); `delay` seconds
+    are slept before every answer.
+    """
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        model_alias = model
 
         def log_message(self, fmt, *args):
             log("%s %s" % (self.address_string(), fmt % args))
+
+        def _note(self):
+            if self.request_log is not None:
+                self.request_log.write("%s %s Authorization=%s\n" % (
+                    self.command, self.path,
+                    self.headers.get("Authorization", "-")))
+
+        def _auth_ok(self):
+            if self.require_auth is None:
+                return True
+            if self.headers.get("Authorization") == self.require_auth:
+                return True
+            self._send_json(401, {"error": {
+                "message": "missing or wrong Authorization header"}})
+            return False
+
+        def _pause(self):
+            if self.delay > 0:
+                time.sleep(self.delay)
 
         def _send_json(self, code, body):
             raw = json.dumps(body).encode()
@@ -61,6 +95,10 @@ def make_handler(model):
                                             "not found: %s" % self.path}})
 
         def do_POST(self):
+            self._note()
+            if not self._auth_ok():
+                return
+            self._pause()
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message":
                                                 "not found: %s" % self.path}})
@@ -112,6 +150,12 @@ def make_handler(model):
             self.wfile.write(("%x\r\n" % len(raw)).encode() + raw + b"\r\n")
             self.wfile.flush()
 
+    # Class bodies do not close over the enclosing function's parameters
+    # (Python scoping), so the per-instance knobs are bound afterwards.
+    Handler.model_alias = model
+    Handler.request_log = request_log
+    Handler.require_auth = require_auth
+    Handler.delay = delay
     return Handler
 
 
@@ -120,9 +164,17 @@ def main():
     parser.add_argument("--port", type=int, default=8080, help="listen port")
     parser.add_argument("--model", default="fake-model",
                         help="model alias to advertise")
+    parser.add_argument("--log", default=None,
+                        help="append one line per request to this file")
+    parser.add_argument("--require-auth", default=None,
+                        help="exact Authorization header value required")
+    parser.add_argument("--delay", type=float, default=0.0,
+                        help="seconds to sleep before answering")
     args = parser.parse_args()
+    request_log = open(args.log, "a", buffering=1) if args.log else None
     server = ThreadingHTTPServer(("0.0.0.0", args.port),
-                                 make_handler(args.model))
+                                 make_handler(args.model, request_log,
+                                              args.require_auth, args.delay))
     log("listening on 0.0.0.0:%d model=%s" % (args.port, args.model))
     try:
         server.serve_forever()
@@ -130,6 +182,8 @@ def main():
         log("shutdown")
     finally:
         server.server_close()
+    if request_log is not None:
+        request_log.close()
     return 0
 
 

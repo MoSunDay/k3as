@@ -24,6 +24,7 @@ use storage::{Key, WatchEvent};
 use tokio::task::JoinHandle;
 
 use crate::client::Client;
+use crate::controllers::gc_orphan::{GcTask, SubmitOutcome};
 use crate::controllers::{
     cronworkflow, daemonset, deployment, endpoints, gc, namespace, node_cidr, pipeline, replicaset,
     service_lb, statefulset, workflow, Caches,
@@ -38,13 +39,28 @@ use crate::workqueue::WorkQueue;
 
 /// Fire-and-forget GC handoff on an owner DELETE event (Q20): the informer
 /// applies the event to its cache BEFORE invoking the handler, so the owner
-/// is already absent when the spawned cascade sweep runs. EventHandler is a
-/// sync closure; spawning is the bridge.
+/// is already absent when the cascade sweep runs (and the PRE-apply hook
+/// has already registered the Orphan intent, which `gc::handle_owner_deleted`
+/// activates here). EventHandler is a sync closure; the leadership task
+/// registry is the bridge (static-review issue 5): the task goes to
+/// `gc_orphan::run_task_supervisor`, a member of the controller set, so
+/// `abort_set` on leadership loss aborts it with the set. `Closed` (a
+/// registry was attached, its receiver is gone) DROPS the task -- never a
+/// detached spawn that could outlive the term; the detached fallback exists
+/// only for hand-built caches with no supervisor at all.
 pub(crate) fn spawn_gc_on_delete(client: &Arc<dyn Client>, caches: &Arc<Caches>, ev: &WatchEvent) {
-    if let WatchEvent::Delete {
+    let WatchEvent::Delete {
         prev: Some(prev), ..
     } = ev
-    {
+    else {
+        return;
+    };
+    let task = GcTask::OwnerDeleted {
+        client: client.clone(),
+        caches: caches.clone(),
+        owner: prev.value.clone(),
+    };
+    if let SubmitOutcome::NoRegistry = caches.orphan_intents.submit_task(task) {
         let client = client.clone();
         let caches = caches.clone();
         let owner = prev.value.clone();

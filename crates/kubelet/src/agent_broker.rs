@@ -8,27 +8,64 @@
 //! sandbox-facing socket); audit records carry no secrets. Wire protocol
 //! (one JSON object per connection, then EOF): request `{"op":…,"payload":…}`
 //! -> `{"ok":true,"body":…}` or `{"ok":false,"error":"<reason>"}`.
+//!
+//! T7.7 D8: operation names are OpenAI-compatible paths RELATIVE to the
+//! upstream base (`chat/completions`, `embeddings` — `/` is a legal path
+//! separator, `.`/`..`/empty segments are not); the upstream reply is
+//! de-chunked (`agent_broker_http`) and capped separately from the request;
+//! the allowlist is narrowed per attempt to the Agent's effective
+//! `providerOperations` (`narrow_to_policy`).
+//!
+//! Boundary hardening: the egress target is loopback-only by IP literal
+//! (`IpAddr::is_loopback`) or the exact `localhost` name (never a `127.`
+//! hostname prefix); the upstream base path and the credential value are
+//! rejected on CR/LF/control characters before the HTTP request/head is
+//! assembled; and the per-attempt socket filename keeps the complete
+//! `<name>-<uid8>` disambiguating suffix.
+//!
+//! Lifecycle (Q63, `agent_broker_server`): connections are served by a
+//! BOUNDED set of concurrent per-connection tasks (no unbounded spawning,
+//! explicit `broker busy` backpressure and a bounded queue wait), and
+//! `revoke`/`Drop` abort every in-flight and queued task — dropping its
+//! credential-bearing config and upstream TCP stream — after confirming
+//! termination within a bounded wait.
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nix::libc;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixStream};
 
-/// 1 MiB per-message cap (request and upstream response alike).
+#[path = "agent_broker_http.rs"] // D8: upstream body de-chunking (pure)
+mod http;
+#[path = "agent_broker_server.rs"] // Q63: bounded accept loop + revoke lifecycle
+mod server;
+
+#[cfg(test)] // the C7 wedge cases drive the bounded entry point directly
+pub(crate) use server::spawn_broker_bounded;
+pub use server::{spawn_broker, BrokerHandle};
+
+/// 1 MiB request cap (the sandbox frame and the forwarded upstream body).
 const MAX_BYTES: u64 = 1024 * 1024;
-/// Upstream write+read budget.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 8 MiB upstream response cap (D8: a non-streaming chat completion with
+/// tool arguments or an embeddings batch is far larger than a request; an
+/// oversized reply is an explicit error, never a silent truncation).
+const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+/// Upstream write+read budget (D8: a real model answering a long prompt
+/// needs tens of seconds; the sandbox-side client budgets 150 s).
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upstream connect budget (C7: a wedged loopback accept queue must not hold
-/// the single accept loop for the whole exchange budget).
+/// a serving permit for the whole exchange budget).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Request-body read budget per connection (C7): connections are served
-/// inline from the single accept loop, so a runner that never half-closes
-/// is closed after this instead of wedging every later provider call.
-const CONN_READ_TIMEOUT: Duration = EXCHANGE_TIMEOUT;
+/// Request-body read budget per connection (C7): a runner that never
+/// half-closes is closed after this instead of holding its connection task
+/// (and its permit) forever. Stays short regardless of the (much longer)
+/// upstream budget.
+const CONN_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reply write budget per connection (C7: a client that never drains its
 /// reply is closed after this; the drop closes the socket).
 const CONN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,22 +107,6 @@ pub fn broker_audit(agent: &str, attempt: &str, op: &str, allowed: bool) -> Valu
         "allowed": allowed })
 }
 
-/// A running per-attempt broker. Dropping the handle revokes the socket
-/// (sender drops -> accept loop exits -> socket unlinked, Q63);
-/// [`BrokerHandle::revoke`] does it immediately.
-pub struct BrokerHandle {
-    pub socket_path: PathBuf,
-    shutdown: tokio::sync::oneshot::Sender<()>,
-}
-
-impl BrokerHandle {
-    /// Revoke explicitly (idempotent; also runs on Drop via sender-drop).
-    pub async fn revoke(self) {
-        let _ = self.shutdown.send(());
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
 /// alnum/`-`/`_`/`.` only — header-name/path-token guard (no CRLF or path
 /// separators from operator config).
 fn safe_char(c: char) -> bool {
@@ -95,18 +116,130 @@ fn safe_token(s: &str) -> bool {
     !s.is_empty() && s.chars().all(safe_char)
 }
 
-/// Attempt-id → socket filename component (engine `convert::sanitize` rules).
+/// Upstream base path guard: `base` is interpolated into the HTTP request
+/// line, so only RFC 3986 path characters pass — CR/LF, every other control
+/// char, whitespace, non-ASCII and the URL delimiters `?`/`#` (which would
+/// change the request target) are rejected before any socket exists.
+fn safe_base(path: &str) -> bool {
+    path.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '_'
+                    | '.'
+                    | '~'
+                    | '/'
+                    | '%'
+                    | ':'
+                    | '@'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+            )
+    })
+}
+
+/// Credential header VALUE guard (Q63): the value is interpolated into one
+/// upstream header line, so CR/LF, every other control char (incl. TAB and
+/// DEL), non-ASCII and the empty value are rejected — an invalid operator
+/// config fails closed and never reaches the request builder.
+fn safe_credential_value(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+}
+
+/// Operation-name grammar (D8): `/`-separated non-empty segments of
+/// [`safe_char`]s, none of them `.` or `..` — an OpenAI-compatible path
+/// relative to the upstream base (`chat/completions`), never an absolute
+/// path, a traversal or an empty op.
+pub fn valid_operation(op: &str) -> bool {
+    !op.is_empty()
+        && op
+            .split('/')
+            .all(|seg| safe_token(seg) && !matches!(seg, "." | ".."))
+}
+
+/// Q63 defense in depth: the per-attempt allowlist is the operator list
+/// INTERSECTED with the Agent's effective `providerOperations`, so the
+/// broker that actually performs the network call never serves an op the
+/// spec narrowed away. The sandboxed runner is untrusted by definition;
+/// its own gate is the deterministic early half, this is the enforcement.
+pub fn narrow_to_policy(cfg: BrokerConfig, allowed: &BTreeSet<String>) -> BrokerConfig {
+    let mut cfg = cfg;
+    cfg.allowed_operations.retain(|op| allowed.contains(op));
+    cfg
+}
+
+/// Socket filename component budget (chars == bytes: the whitelist is
+/// ASCII). Linux `sun_path` holds 107 usable bytes and the component is
+/// only one part of `<data_dir>/run/agent-broker/<component>.sock`, so it
+/// stays bounded even for a long data dir.
+const ATTEMPT_COMPONENT_MAX: usize = 57;
+/// The internal attempt id is `<name<=48>-<uid8>` (Q63 `attempt_id`); the
+/// complete uid tail is kept whenever an id has to be shortened.
+const ATTEMPT_UID_TAIL: usize = 8;
+
+/// Attempt-id → socket filename component (engine `convert::sanitize`
+/// character rules). The full `<name>-<uid8>` internal id (<=57 chars) is
+/// preserved, so two same-name Agents in different namespaces never share
+/// (or unlink each other's) socket; longer ids keep the readable head plus
+/// the complete 8-char disambiguating tail.
 fn sanitize_attempt(attempt: &str) -> String {
-    let out: String = attempt
+    let clean: String = attempt
         .chars()
-        .take(48)
         .map(|c| if safe_char(c) { c } else { '-' })
         .collect();
-    if out.is_empty() {
+    let clean = if clean.is_empty() {
         "attempt".to_string()
     } else {
-        out
+        clean
+    };
+    shorten_attempt(&clean, ATTEMPT_COMPONENT_MAX).unwrap_or(clean)
+}
+
+/// Fit the socket component into the caller's actual `sun_path` budget.
+/// A long data dir must not erase the uid tail or make bind fail after the
+/// stale-socket unlink. `None` means even `head-uid8` cannot fit.
+fn shorten_attempt(clean: &str, max: usize) -> Option<String> {
+    let len = clean.chars().count();
+    if len <= max {
+        return Some(clean.to_string());
     }
+    let head_len = max.checked_sub(ATTEMPT_UID_TAIL + 1)?;
+    if head_len == 0 {
+        return None;
+    }
+    let head: String = clean.chars().take(head_len).collect();
+    let tail: String = clean.chars().skip(len - ATTEMPT_UID_TAIL).collect();
+    Some(format!("{head}-{tail}"))
+}
+
+fn broker_socket_path(dir: &Path, attempt: &str) -> std::io::Result<PathBuf> {
+    // Linux allocates 108 bytes including the trailing NUL.
+    const SUN_PATH_BYTES: usize = 107;
+    let overhead = dir.as_os_str().len() + 1 + ".sock".len();
+    let available = SUN_PATH_BYTES.checked_sub(overhead).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "broker socket dir is too long",
+        )
+    })?;
+    let clean = sanitize_attempt(attempt);
+    let component =
+        shorten_attempt(&clean, available.min(ATTEMPT_COMPONENT_MAX)).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "broker socket dir leaves no room for an attempt uid suffix",
+            )
+        })?;
+    Ok(dir.join(format!("{component}.sock")))
 }
 
 struct Upstream {
@@ -115,96 +248,98 @@ struct Upstream {
     base: String,
 }
 
+impl Upstream {
+    /// `Host` header value: IPv6 literals must be bracketed (RFC 7230 §5.4).
+    fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+}
+
+/// Authority → (connectable host, port). ONLY loopback literals and the
+/// `localhost` name pass; the host is stored without IPv6 brackets (the
+/// `Host` header re-adds them) and IP literals are normalized.
+fn parse_authority(authority: &str) -> Result<(String, u16), String> {
+    let bad = || LOOPBACK_MSG.to_string();
+    if authority.is_empty() {
+        return Err(bad());
+    }
+    // Bracketed IPv6: `[::1]` / `[::1]:port` (the only legal URL form).
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = match rest.split_once(']') {
+            Some((h, "")) => (h, 80),
+            Some((h, p)) => {
+                let p = p.strip_prefix(':').ok_or_else(bad)?;
+                (h, p.parse::<u16>().map_err(|_| bad())?)
+            }
+            None => return Err(bad()),
+        };
+        let ip: Ipv6Addr = host.parse().map_err(|_| bad())?;
+        return if ip.is_loopback() {
+            Ok((ip.to_string(), port))
+        } else {
+            Err(bad())
+        };
+    }
+    // Bare IP literal (`::1` or `127.0.0.1`): the whole authority is parsed
+    // first. `::1:8080` is itself an IPv6 literal (not loopback) and is
+    // rejected, so bracketed stays the only unambiguous host:port spelling.
+    if let Ok(ip) = authority.parse::<IpAddr>() {
+        return if ip.is_loopback() {
+            Ok((ip.to_string(), 80))
+        } else {
+            Err(bad())
+        };
+    }
+    // IPv4 literal or `localhost`, with an optional `:port`.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| bad())?),
+        None => (authority, 80),
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if ip.is_loopback() {
+            Ok((ip.to_string(), port))
+        } else {
+            Err(bad())
+        };
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(("localhost".to_string(), port));
+    }
+    Err(bad())
+}
+
 /// Parse/validate the single egress target: `http://<loopback>[:port][/base]`.
 fn parse_upstream(url: &str) -> Result<Upstream, String> {
     let bad = || LOOPBACK_MSG.to_string();
     let rest = url.strip_prefix("http://").ok_or_else(bad)?;
-    let i = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = (&rest[..i], &rest[i..]);
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| bad())?),
-        None => (authority.to_string(), 80),
-    };
-    if !(matches!(host.as_str(), "localhost" | "::1") || host.starts_with("127.")) {
+    if rest.is_empty() {
         return Err(bad());
     }
+    let i = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = (&rest[..i], &rest[i..]);
+    // The authority is an IP literal or `localhost`, never userinfo; query
+    // and fragment delimiters, whitespace and control characters are
+    // rejected before the path can reach the request line.
+    if authority
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#'))
+    {
+        return Err(bad());
+    }
+    if !safe_base(path) {
+        return Err(bad());
+    }
+    let (host, port) = parse_authority(authority)?;
     let up = Upstream {
         host,
         port,
         base: path.trim_end_matches('/').to_string(),
     };
     Ok(up)
-}
-
-/// Spawn: `<data_dir>/run/agent-broker/` (0o700), socket `<attempt>.sock`.
-pub async fn spawn_broker(
-    cfg: BrokerConfig,
-    data_dir: &Path,
-    agent: &str,
-    attempt: &str,
-) -> std::io::Result<BrokerHandle> {
-    spawn_broker_bounded(cfg, data_dir, agent, attempt, CONN_READ_TIMEOUT).await
-}
-
-/// [`spawn_broker`] with an explicit per-connection read budget (C7); the
-/// production entry point above pins it to [`CONN_READ_TIMEOUT`].
-async fn spawn_broker_bounded(
-    cfg: BrokerConfig,
-    data_dir: &Path,
-    agent: &str,
-    attempt: &str,
-    read_budget: Duration,
-) -> std::io::Result<BrokerHandle> {
-    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
-    let up = parse_upstream(&cfg.upstream_url).map_err(invalid)?;
-    if !safe_token(&cfg.credential_header) {
-        return Err(invalid("credential header is not a safe token".to_string()));
-    }
-    if let Some(op) = cfg.allowed_operations.iter().find(|op| !safe_token(op)) {
-        let msg = format!("allowed operation is not a safe path token: {op}");
-        return Err(invalid(msg));
-    }
-    let dir = data_dir.join("run").join("agent-broker");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let socket_path = dir.join(format!("{}.sock", sanitize_attempt(attempt)));
-    let _ = std::fs::remove_file(&socket_path); // stale socket from a crashed attempt
-    let listener = UnixListener::bind(&socket_path)?;
-    let (shutdown, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = BrokerHandle {
-        socket_path: socket_path.clone(),
-        shutdown,
-    };
-    let (agent, attempt) = (agent.to_string(), attempt.to_string());
-    tokio::spawn(async move {
-        let mut rx = rx;
-        loop {
-            tokio::select! {
-                _ = &mut rx => break,
-                accepted = listener.accept() => match accepted {
-                    Ok((conn, _)) => {
-                        serve_conn(conn, &cfg, &up, &agent, &attempt, read_budget).await
-                    }
-                    // C7: only a listener that can never accept again ends
-                    // the loop; transient errors are retried after a backoff
-                    // instead of killing the broker for the rest of the attempt.
-                    Err(e) if accept_error_is_fatal(&e) => {
-                        tracing::debug!(target: "init-pro", error = %e,
-                            "broker accept loop ended (C7)");
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::debug!(target: "init-pro", error = %e,
-                            "broker transient accept error (C7); retrying");
-                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                    }
-                },
-            }
-        }
-        drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
-    });
-    Ok(handle)
 }
 
 /// C7: should the accept loop END on this error? Fatal means the listener
@@ -238,9 +373,11 @@ fn accept_error_is_fatal(err: &std::io::Error) -> bool {
 }
 
 /// One connection: read one request object (to EOF), decide, reply once.
-/// Both halves are time-bounded (C7): this runs inline in the single accept
-/// loop, so a runner that never half-closes (or never drains its reply) is
-/// closed after `read_budget` rather than wedging every later provider call.
+/// Both halves are time-bounded (C7): connections are served by a bounded
+/// concurrent `JoinSet` of per-connection tasks (one serving permit each),
+/// so a runner that never half-closes (or never drains its reply) is closed
+/// after `read_budget` and releases its permit instead of holding a serving
+/// slot (or a queue position) forever.
 async fn serve_conn(
     mut conn: UnixStream,
     cfg: &BrokerConfig,
@@ -329,14 +466,20 @@ async fn upstream_call(
     payload: &Value,
 ) -> Result<Value, String> {
     let body = payload.to_string();
+    // Defense in depth at the interpolation point: even though
+    // `spawn_broker` rejects an invalid config, the request builder never
+    // emits a header line from an unchecked credential value.
+    if !safe_credential_value(&cfg.credential_value) {
+        return Err("invalid broker credential".to_string());
+    }
     // `base` is "" or has no trailing '/', so "" also yields "/<op>".
     let path = format!("{}/{}", up.base, op);
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n{header}: {value}\r\nX-Init-Pro-Op: {op}\r\nConnection: close\r\n\r\n{body}",
-        host = up.host, port = up.port, len = body.len(), header = cfg.credential_header, value = cfg.credential_value,
+        host = up.host_header(), port = up.port, len = body.len(), header = cfg.credential_header, value = cfg.credential_value,
     );
     // C7: bounded connect -- loopback usually fails fast, but a full backlog
-    // must not hold the accept loop for the whole exchange budget.
+    // must not hold a serving permit for the whole exchange budget.
     let mut stream = tokio::time::timeout(
         CONNECT_TIMEOUT,
         TcpStream::connect((up.host.as_str(), up.port)),
@@ -344,16 +487,26 @@ async fn upstream_call(
     .await
     .map_err(|_| "upstream unavailable: connect timeout".to_string())?
     .map_err(|e| format!("upstream unavailable: {e}"))?;
+    // `cap + 1`: `take` ends at the limit without an error, so one extra
+    // byte is what distinguishes "exactly at the cap" from "over it".
     let raw = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
         stream.write_all(req.as_bytes()).await?;
         stream.shutdown().await?;
         let mut buf = Vec::new();
-        stream.take(MAX_BYTES).read_to_end(&mut buf).await?;
+        stream
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .await?;
         Ok::<Vec<u8>, std::io::Error>(buf)
     })
     .await
     .map_err(|_| "upstream unavailable: timeout".to_string())?
     .map_err(|e| format!("upstream unavailable: {e}"))?;
+    if raw.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "upstream unavailable: response exceeds the {MAX_RESPONSE_BYTES}-byte cap"
+        ));
+    }
     const BAD_RESP: &str = "upstream unavailable: malformed response";
     let text = String::from_utf8_lossy(&raw);
     let (head, resp_body) = text.split_once("\r\n\r\n").ok_or(BAD_RESP.to_string())?;
@@ -366,7 +519,10 @@ async fn upstream_call(
     if !(200..300).contains(&code) {
         return Err(format!("upstream error: status {code}"));
     }
-    let trimmed = resp_body.trim();
+    // D8: de-chunk before interpreting (a chunked JSON body is not JSON).
+    let body = http::decode_response_body(head, resp_body.as_bytes())?;
+    let decoded = String::from_utf8_lossy(&body);
+    let trimmed = decoded.trim();
     Ok(serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_string())))
 }
 
@@ -517,3 +673,15 @@ mod tests {
 #[cfg(test)] // C7 accept-loop wedge/timeout regression cases
 #[path = "agent_broker_c7_tests.rs"]
 mod c7_tests;
+
+#[cfg(test)] // D8 operation grammar / narrowing / chunked + capped upstream cases
+#[path = "agent_broker_d8_tests.rs"]
+mod d8_tests;
+
+#[cfg(test)] // loopback / request-injection / attempt-suffix boundary cases
+#[path = "agent_broker_boundary_tests.rs"]
+mod boundary_tests;
+
+#[cfg(test)] // Q63 bounded concurrency + revoke/Drop cancellation cases
+#[path = "agent_broker_lifecycle_tests.rs"]
+mod lifecycle_tests;

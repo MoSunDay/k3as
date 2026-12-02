@@ -169,7 +169,8 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
 # agent). When cni0 already exists, reuse ITS /16 so the gateway matches;
 # otherwise the default 10.42.0.0/16 (clean-host path).
 CLUSTER_CIDR="10.42.0.0/16"
-CNI0_ADDR="$(ip -4 -o addr show dev cni0 2>/dev/null | awk '{print $4; exit}')"
+# `ip` exits 1 when cni0 does not exist (clean host); pipefail would abort the script, so neutralize and let the regex guard below keep the 10.42 default.
+CNI0_ADDR="$(ip -4 -o addr show dev cni0 2>/dev/null | awk '{print $4; exit}' || true)"
 if [[ "$CNI0_ADDR" =~ ^([0-9]+\.[0-9]+)\.[0-9]+\.[0-9]+/ ]]; then
   CLUSTER_CIDR="${BASH_REMATCH[1]}.0.0/16"
   echo "pod-env e2e: host cni0 is ${CNI0_ADDR}; reusing ${CLUSTER_CIDR}"

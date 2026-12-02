@@ -14,12 +14,13 @@
 //!  - concurrent writer between the read and the CAS -> `409 Conflict`.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use crate::apply::ApplyQuery;
 use crate::error::{storage_error, ApiError};
 use crate::state::{namespaced_key, set_namespace, set_type_meta, AppState};
 
@@ -111,8 +112,14 @@ pub(crate) async fn do_bind(
 pub(crate) async fn bind_pod(
     State(st): State<AppState>,
     Path((namespace, name)): Path<(String, String)>,
+    Query(q): Query<ApplyQuery>,
     body: Bytes,
 ) -> Response {
+    // `?dryRun=All` must never be silently ignored: a binding writes
+    // `spec.nodeName`, and this route has no dry-run projection.
+    if let Some(response) = crate::dry_run::reject(q.dry_run.values()) {
+        return response;
+    }
     let parsed = match serde_json::from_slice::<Value>(&body) {
         Ok(v) => v,
         Err(_) => return ApiError::BadRequest("invalid JSON".into()).into_response(),

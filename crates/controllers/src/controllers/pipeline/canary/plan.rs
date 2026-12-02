@@ -54,6 +54,83 @@ pub(super) struct ReleasePlan {
     pub revision_label: String,
 }
 
+/// The names a rollback / split reset touches: what a `status.pending`
+/// marker records so the resume path never has to recompute them from a
+/// `spec` that may have moved on (T8.5 commit point).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::controllers::pipeline) struct ReleaseNames {
+    /// Stable backend Service.
+    pub stable_service: String,
+    /// Canary backend Service.
+    pub canary_service: String,
+    /// Canary Deployment.
+    pub canary_deployment: String,
+    /// `TrafficSplit` (may be empty: nothing to reset).
+    pub traffic_split: String,
+}
+
+impl ReleasePlan {
+    /// The same revision / steps under `names`: the pinned identity of an
+    /// in-flight rollout. Every child shape, key and split write of the
+    /// pass is derived from the plan, so a `spec.release` rename mid-roll
+    /// (review P2 b) never leaks into the release that is already running.
+    pub(super) fn with_names(&self, names: &ReleaseNames) -> Self {
+        Self {
+            stable_service: names.stable_service.clone(),
+            canary_service: names.canary_service.clone(),
+            canary_deployment: names.canary_deployment.clone(),
+            traffic_split: names.traffic_split.clone(),
+            ..self.clone()
+        }
+    }
+}
+
+/// `status.pending` marker fields carrying the release names (shared by the
+/// rollback marker and the canary promotion marker).
+pub(super) const MARKER_CANARY_DEPLOYMENT: &str = "canaryDeployment";
+pub(super) const MARKER_CANARY_SERVICE: &str = "canaryService";
+pub(super) const MARKER_TRAFFIC_SPLIT: &str = "trafficSplit";
+pub(super) const MARKER_STABLE_SERVICE: &str = "stableService";
+
+impl ReleaseNames {
+    pub(super) fn of(plan: &ReleasePlan) -> Self {
+        Self {
+            stable_service: plan.stable_service.clone(),
+            canary_service: plan.canary_service.clone(),
+            canary_deployment: plan.canary_deployment.clone(),
+            traffic_split: plan.traffic_split.clone(),
+        }
+    }
+
+    /// Record the names into `marker` (the `status.pending` object).
+    pub(super) fn write_into(&self, marker: &mut Value) {
+        marker[MARKER_CANARY_DEPLOYMENT] = json!(self.canary_deployment);
+        marker[MARKER_CANARY_SERVICE] = json!(self.canary_service);
+        marker[MARKER_TRAFFIC_SPLIT] = json!(self.traffic_split);
+        marker[MARKER_STABLE_SERVICE] = json!(self.stable_service);
+    }
+
+    /// Decode the names [`ReleaseNames::write_into`] recorded. `None` when
+    /// a child name is missing/empty (the resume then falls back to the
+    /// label-based discovery); an empty split simply means nothing to reset.
+    pub(super) fn read_from(marker: &Value) -> Option<Self> {
+        let text = |field: &str| {
+            marker
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let names = Self {
+            stable_service: text(MARKER_STABLE_SERVICE),
+            canary_service: text(MARKER_CANARY_SERVICE),
+            canary_deployment: text(MARKER_CANARY_DEPLOYMENT),
+            traffic_split: text(MARKER_TRAFFIC_SPLIT),
+        };
+        (!names.canary_service.is_empty() && !names.canary_deployment.is_empty()).then_some(names)
+    }
+}
+
 /// Per-pass decision of the canary state machine (pure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepDecision {
@@ -180,16 +257,21 @@ pub(super) fn selector_labels(pipeline: &str) -> Value {
     Value::Object(labels)
 }
 
-/// `TrafficSplit.spec.backends` for canary `weight` (clamped to `0..=100`).
-pub(super) fn desired_backends(plan: &ReleasePlan, weight: i32) -> Vec<api::traffic::SplitBackend> {
-    let canary = weight.clamp(0, 100);
-    let backend = |service: &String, weight: i32| api::traffic::SplitBackend {
-        service: service.clone(),
+/// `TrafficSplit.spec.backends` for canary `weight` (clamped to `0..=100`):
+/// stable first, then canary; the weights always sum to 100.
+pub(super) fn desired_backends(
+    stable: &str,
+    canary: &str,
+    weight: i32,
+) -> Vec<api::traffic::SplitBackend> {
+    let canary_weight = weight.clamp(0, 100);
+    let backend = |service: &str, weight: i32| api::traffic::SplitBackend {
+        service: service.to_string(),
         weight,
     };
     vec![
-        backend(&plan.stable_service, 100 - canary),
-        backend(&plan.canary_service, canary),
+        backend(stable, 100 - canary_weight),
+        backend(canary, canary_weight),
     ]
 }
 

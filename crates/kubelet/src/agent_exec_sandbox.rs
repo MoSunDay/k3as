@@ -7,26 +7,60 @@
 //! attempt handle kills its engine on drop (H6), the per-attempt dirs are
 //! removed after the reap (H4), and repeat Pending failures log at debug
 //! (H2 -- `agents.rs` spaces the retries with the backoff curve).
+//!
+//! Q63 long-run review (wedged NFS): every `std::fs` step of the attempt
+//! that may sit behind the workspace mount -- the workspace stage itself
+//! (`agent_exec::workspace`, shared with the legacy branch), the policy
+//! write, the chmod walk, the control-plane verify, the audit read -- and
+//! the per-attempt staging run through `agent_sandbox_plan::workspace::isolated::run_isolated`:
+//! a detached thread, a bounded wait, and a quarantine. Second-round review
+//! (H1/M1): the workspace steps are ALL keyed by the MOUNT ROOT
+//! (`WorkspacePlan::key` -- one NFS server is one key whatever the leaf),
+//! held as ONE lease for the whole stage; the per-attempt staging and the
+//! teardown's socket/dir removal are keyed by the attempt dir. A timed-out
+//! step never completes the attempt: before the Running write it is a
+//! Pending outcome with nothing started; after it, the SAME teardown as
+//! every pre-session failure revokes the broker and releases the identity
+//! (socket, dirs), so the slot guard drops with the attempt. Nothing
+//! pretends to kill the kernel-parked worker; it owns paths only, and its
+//! key refuses further dispatch until it really returns.
+//!
+//! Second-round review (L3): the teardown's own filesystem work (socket
+//! unlink, attempt-dir removal) is isolated and bounded like every other
+//! step (`TeardownBudget::io`, under the attempt key of the Stage pool),
+//! and the `Drop` backstop runs its cleanup on a detached thread -- a
+//! cancelled or panicking attempt never parks a runtime worker on it.
+//!
+//! The fenced `Running` status write gates the spawn exactly like the
+//! legacy branch (`agent_exec::run_attempt`, Agent status refactor): an
+//! unconfirmed PATCH (`Gone` / `Failed`) never starts the broker or the
+//! engine, and only `Applied` / `Deduped` proceeds.
 
-use std::path::{Path, PathBuf};
-use std::process::Child;
-use std::time::Duration;
+use std::path::Path;
 
-use engine_client::{EngineClient, RunStream};
+use engine_client::EngineClient;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::agent_broker::{spawn_broker, BrokerHandle};
-use crate::agent_exec::{dedupe_id, fail_cond, patch_if_changed, Written};
+use crate::agent_broker::{narrow_to_policy, spawn_broker};
+use crate::agent_exec::workspace::StagedWorkspace;
+use crate::agent_exec::{
+    attempt_alive, dedupe_id, fail_cond, patch_if_changed, workspace as ws_stage, PatchOutcome,
+    Written, RUNNING_WRITE_REJECTED_MSG,
+};
 use crate::agent_objects as objs;
 use crate::agent_sandbox::{
-    open_workspace_to_sandbox, prepare_sandbox_dirs, remove_attempt_dirs, sandbox_spec,
+    hardened_stack_ready, open_workspace_to_sandbox, prepare_sandbox_dirs, sandbox_spec,
     sanitize_attempt_id, sanitize_env, select_sandbox, validate_hardened, SandboxInputs,
     SandboxSelection, BROKER_TARGET,
 };
+use crate::agent_sandbox_plan::workspace as ws_ctl;
+use crate::agent_sandbox_plan::workspace::isolated::{
+    self as sbx_io, IoKind, IsolatedError, AUDIT_IO_WAIT_CAP,
+};
 use crate::agent_sandbox_plan::{
-    attempt_id, audit_denial_count, container_plan, decode_policy, decode_sandbox, pending_reason,
-    stage_runner_into_rootfs, write_policy_file,
+    attempt_dir, attempt_id, audit_denial_count, container_plan, decode_policy, decode_sandbox,
+    pending_reason, write_policy_file,
 };
 use crate::agents::{AgentRecord, AgentRunnerConfig};
 use crate::engine::agent_stream::{wait_verdict, SandboxVerdict};
@@ -34,162 +68,17 @@ use crate::engine::launch;
 use crate::http::HttpJson;
 use api::agent_policy::{denial_audit, effective, EffectivePolicy, ToolClass};
 
-/// Teardown grace before the reap SIGKILL last resort (pump.rs parity).
-const REAP_GRACE: Duration = Duration::from_secs(5);
-/// Drain budget for the post-signal Exited/Bye frames (best-effort).
-const DRAIN_GRACE: Duration = Duration::from_secs(5);
-/// Budget for the fresh-connection Bye below (bounded so a wedged engine
-/// cannot stall teardown; the reap SIGKILL remains the backstop).
-const BYE_GRACE: Duration = Duration::from_secs(1);
-/// Bound of the drop-path reap (H6/C14): SIGKILL is already delivered when
-/// the bound expires, so an unreaped engine is init's, never a leak.
-const DROP_REAP_GRACE: Duration = Duration::from_secs(2);
-
-/// H1 (C5): every wait of [`teardown`] in one value, so the end-to-end
-/// bound is explicit (drain + 2x bye + reap) and a test can shrink it.
-/// Production callers pass [`TEARDOWN_BUDGET`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TeardownBudget {
-    /// Signal + Shutdown + the Exited/Bye drain share ONE budget: a
-    /// deadline checked between frames could never bound one wedged read.
-    drain: Duration,
-    /// The fresh-connection Bye (the connect and the reply, each).
-    bye: Duration,
-    /// Reap wait before the SIGKILL last resort (pump.rs parity).
-    reap: Duration,
-}
-
-const TEARDOWN_BUDGET: TeardownBudget = TeardownBudget {
-    drain: DRAIN_GRACE,
-    bye: BYE_GRACE,
-    reap: REAP_GRACE,
+/// The teardown plane of one attempt -- the handle with its drop backstop,
+/// the bounded end-to-end teardown and its budget -- split off for the
+/// file-size budget (H1/H6/H4/L3).
+#[path = "agent_exec_sandbox_teardown.rs"]
+mod teardown_plane;
+use teardown_plane::{teardown, Attempt, TEARDOWN_BUDGET};
+// Budget/report shapes the test modules assert on (re-exported for `use super::*`).
+#[cfg(test)]
+use teardown_plane::{
+    TeardownBudget, TeardownReport, BYE_GRACE, DRAIN_GRACE, REAP_GRACE, TEARDOWN_IO_GRACE,
 };
-
-/// What one [`teardown`] observed. Returned as a value (not only logged)
-/// so the bounded-wait contract (H1/C5) and the dir removal (H4/C14) are
-/// testable; production callers let it drop.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct TeardownReport {
-    /// The stream phase hit `budget.drain`: a wedged engine. The reap
-    /// SIGKILL (and the stdin parent tie, H6) remain the backstop.
-    drain_timed_out: bool,
-    /// The engine process was waited on by us (`false`: left to init).
-    reaped: bool,
-    /// The per-attempt dirs are gone (H4).
-    dirs_removed: bool,
-}
-
-/// What one attempt spawned: torn down on EVERY exit path (AS4).
-struct Attempt {
-    id: String,
-    socket: PathBuf,
-    /// Node data dir (H4/C14: locates the per-attempt dirs to remove).
-    data_dir: PathBuf,
-    /// The engine process WITH its stdin pipe (`launch::spawn_engine`):
-    /// the pipe's write end is the engine's parent tie (H6/C14) -- closing
-    /// it (the drop below) makes the engine exit even if the kill is missed.
-    child: Option<Child>,
-    broker: Option<BrokerHandle>,
-}
-
-/// H6/C14: a dropped `Attempt` never leaves an engine behind. Every normal
-/// path runs [`teardown`], which `take()`s the child, so this only fires
-/// on a panic or a cancelled task: SIGKILL + bounded reap, then the socket
-/// and the per-attempt dirs (H4). The broker revokes through its own Drop.
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let reaped = launch::kill_and_reap(child, DROP_REAP_GRACE);
-            tracing::warn!(target: "init-pro", attempt = %self.id, reaped,
-                "T7.7 attempt dropped without teardown (C14); engine killed");
-        }
-        let _ = std::fs::remove_file(&self.socket);
-        let _ = remove_attempt_dirs(&self.data_dir, &self.id);
-    }
-}
-
-/// The one shared teardown (AS4). With a live stream and `kill`: signal
-/// 9, then Shutdown so the ENGINE runs its graceful stop —
-/// `engine/src/session.rs` `stop()` = child.kill + wait + `cleanup()` →
-/// `cgroup::remove` writes `cgroup.kill` (`nsrun/src/cgroup.rs`), killing
-/// every attempt-cgroup descendant; a wedged engine surviving to the reap
-/// SIGKILL still takes the container down via PR_SET_PDEATHSIG
-/// (`nsrun/src/child.rs`). After a natural `Exited` the cgroup is already
-/// cleaned but the engine CLOSES the session without draining our Shutdown
-/// frame — a fresh-connection Shutdown (below) parks it into Bye + exit.
-/// Then: reap, revoke the broker, unlink socket, remove the attempt dirs
-/// (H4/C14).
-///
-/// Bounded end to end (C5/H1): `RunStream::next` has no read timeout, so
-/// a deadline checked BETWEEN frames could never bound one wedged read.
-/// The whole stream phase (Signal, Shutdown, Exited/Bye drain) shares one
-/// `budget.drain` and the fresh-connection Bye is bounded by `budget.bye`;
-/// the reap (`budget.reap`, then SIGKILL) stays the backstop.
-async fn teardown(
-    attempt: &mut Attempt,
-    stream: Option<&mut RunStream>,
-    kill: bool,
-    budget: TeardownBudget,
-) -> TeardownReport {
-    let mut report = TeardownReport::default();
-    if let Some(stream) = stream {
-        let id = attempt.id.clone();
-        let drain = async {
-            if kill {
-                let _ = stream.send_signal(&id, 9).await;
-            }
-            let _ = stream.send_shutdown().await;
-            while let Ok(Some(_)) = stream.next().await {} // Exited/Bye tail until EOF
-        };
-        report.drain_timed_out = tokio::time::timeout(budget.drain, drain).await.is_err();
-        if report.drain_timed_out {
-            tracing::warn!(target: "init-pro", attempt = %attempt.id,
-                "T7.7 teardown drain timed out (C5); the reap SIGKILL is the backstop");
-        }
-    } else if let Some(child) = attempt.child.as_mut() {
-        // No session was ever established: no container to stop gently.
-        let _ = child.kill();
-    }
-    // The run stream dies with its session: when the container exited
-    // first (natural, or racing past our Signal 9), `engine/src/session.rs`
-    // returns Continue WITHOUT draining our Shutdown frame and closes the
-    // socket — the engine would park in its accept loop until the reap
-    // SIGKILL a full REAP_GRACE later. Ask once more on a fresh connection
-    // (`backend.rs` stop_sandbox_engine parity): a parked engine answers
-    // Bye and exits; a busy one takes the request from its backlog.
-    if let Some(child) = attempt.child.as_mut() {
-        if child.try_wait().ok().flatten().is_none() {
-            // C5/H1: the connect itself is bounded -- a wedged backlog must
-            // not stall teardown either.
-            if let Ok(Ok(client)) =
-                tokio::time::timeout(budget.bye, EngineClient::connect(&attempt.socket)).await
-            {
-                let _ = tokio::time::timeout(budget.bye, client.shutdown()).await;
-            }
-        }
-    }
-    if let Some(mut child) = attempt.child.take() {
-        // The blocking reap cannot be cancelled: it always runs to the
-        // bounded wait + SIGKILL, whatever happens to this task.
-        report.reaped = tokio::task::spawn_blocking(move || launch::reap(&mut child, budget.reap))
-            .await
-            .is_ok_and(|r| r.is_ok());
-    }
-    if let Some(broker) = attempt.broker.take() {
-        broker.revoke().await;
-    }
-    let _ = std::fs::remove_file(&attempt.socket);
-    // H4/C14: the engine (and with it the sandbox mount namespace) is gone
-    // and the broker socket is revoked BEFORE the private rootfs/scratch go;
-    // the workspace is a pinned per-address NFS root outside this tree, so
-    // no umount is involved here.
-    report.dirs_removed = remove_attempt_dirs(&attempt.data_dir, &attempt.id);
-    if !report.dirs_removed {
-        tracing::debug!(target: "init-pro", attempt = %attempt.id,
-            "T7.7 attempt dirs not fully removed (C14)");
-    }
-    report
-}
 
 /// H2 (C14): `true` when the last status body written for this Agent is
 /// already Pending with this `reason` -- a REPEAT failure, logged at debug
@@ -222,9 +111,10 @@ async fn warn_first_pending<F: FnOnce()>(
 
 /// Hardened-path branch of [`crate::agent_exec::run_attempt`]. `None` =
 /// not a hardened Agent (caller continues the legacy path) or cancelled
-/// (same as legacy). `Some((phase, condition))` = terminal/observable
-/// outcome. Fail-closed (Q63): every failure returns a condition, never
-/// a silent legacy subprocess.
+/// (same as legacy -- including a PRE-spawn cancel, T7.7 no-overlap review:
+/// no Running write, no broker, no engine). `Some((phase, condition))` =
+/// terminal/observable outcome. Fail-closed (Q63): every failure returns
+/// a condition, never a silent legacy subprocess.
 pub(crate) async fn try_hardened(
     client: &HttpJson,
     cfg: &AgentRunnerConfig,
@@ -233,6 +123,12 @@ pub(crate) async fn try_hardened(
     keep_going: &mut watch::Receiver<bool>,
 ) -> Option<(&'static str, Value)> {
     let view = &record.view;
+    // T7.7 no-overlap review: a pre-cancelled attempt leaves no trace.
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "sandboxed attempt cancelled before it started; nothing written, nothing started");
+        return None;
+    }
     let require_hardened = cfg
         .sandbox
         .as_ref()
@@ -249,9 +145,10 @@ pub(crate) async fn try_hardened(
         None => None,
     };
     // T7.7 D7 (Q63): the containment stack = sandbox config + staged
-    // runner + staged HARDENED agent-runner (the gated in-process runner).
-    let node_ready =
-        cfg.sandbox.is_some() && cfg.runner_bin.is_some() && cfg.hardened_runner_bin.is_some();
+    // HARDENED agent-runner (the gated in-process runner). The legacy
+    // opencode runner binary is NOT required here (review fix): the
+    // hardened path never spawns it.
+    let node_ready = hardened_stack_ready(cfg.sandbox.is_some(), cfg.hardened_runner_bin.is_some());
     let node_cfg = match select_sandbox(sandbox.as_ref(), node_ready, require_hardened) {
         // Node mandates hardening but this Agent has no spec.sandbox:
         // refuse BEFORE the legacy spawn could ever run (T7.7, Q63).
@@ -271,7 +168,6 @@ pub(crate) async fn try_hardened(
                 tracing::warn!(
                     target: "init-pro", agent = %view.key,
                     sandbox_config = cfg.sandbox.is_some(),
-                    runner = cfg.runner_bin.is_some(),
                     hardened_agent_runner = cfg.hardened_runner_bin.is_some(),
                     "T7.7 containment stack incomplete (Q63); hardened Agents stay Pending"
                 )
@@ -317,38 +213,95 @@ pub(crate) async fn try_hardened(
             return Some((objs::PHASE_FAILED, fail_cond("PolicyViolation", &reason)));
         }
     };
-    // Workspace: the same NFS-subpath work as the legacy path (observable
-    // parity of the Workspace* failure shapes).
-    let ws_host = match objs::workspace_source(&record.raw, cfg.anyhome_addr.as_deref()) {
-        Some((addr, path)) => {
-            match crate::agent_exec::mount_workspace(&cfg.data_dir, &addr, &path, &view.name).await
-            {
-                Ok(ws) => ws,
-                Err(e) => {
-                    tracing::warn!(target: "init-pro", agent = %view.key, error = %e,
-                        "sandbox workspace mount failed");
-                    return Some((objs::PHASE_FAILED, fail_cond("WorkspaceMountFailed", &e)));
-                }
-            }
-        }
-        None => {
-            tracing::warn!(target: "init-pro", agent = %view.key, "node-local workspace");
-            crate::agent_exec::workspace_dir(&cfg.data_dir, &view.name)
-        }
+    // Workspace: the SAME bounded stage as the legacy path
+    // (`agent_exec::workspace`, second-round review H1/M1) -- root mkdir,
+    // probe, (re)mount, scaffold under ONE lease keyed by the MOUNT ROOT.
+    // A quarantined root is refused by the acquire at once (Pending
+    // `WorkspaceIOBusy`), a hung step quarantines the root (Pending
+    // `WorkspaceIOTimeout`), a transient verdict is retryable Pending, and
+    // only a deterministic failure is terminal (observable parity of the
+    // historical `Workspace*Failed` shapes). Every later workspace step
+    // below (policy write, chmod walk, audit read) is keyed by the SAME
+    // `ws_plan.key`, so one wedged root stops them all.
+    let source = objs::workspace_source(&record.raw, cfg.anyhome_addr.as_deref());
+    let ws_plan = match ws_stage::plan_workspace(
+        &cfg.data_dir,
+        source.as_ref().map(|(addr, _)| addr.as_str()),
+        source.as_ref().map_or("", |(_, path)| path.as_str()),
+        &view.name,
+    ) {
+        Ok(plan) => plan,
+        // Workspace I/O hardening: a traversal/invalid export is terminal
+        // BEFORE any bind/chmod/scaffold -- fail-closed, no fallback.
+        Err(e) => return e.pending(&cfg.data_dir),
     };
-    if let Err(e) = crate::agent_exec::prepare_workspace(&ws_host).await {
-        return Some((objs::PHASE_FAILED, fail_cond("WorkspacePrepareFailed", &e)));
+    let staged = match ws_stage::stage_workspace(
+        &ws_plan,
+        &ws_stage::default_mount_bin(),
+        cfg.sandbox_io_wait,
+    )
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return e.pending(&ws_plan.key),
+    };
+    let ws_key = ws_plan.key.clone();
+    let ws_host = &staged.host;
+    if source.is_none() {
+        tracing::warn!(target: "init-pro", agent = %view.key, "node-local workspace");
     }
     // T7.7 D7 (Q63): the effective policy rides the workspace at
-    // `/workspace/.init-pro/policy.json` (camelCase wire form, Q10); the
-    // hardened agent-runner refuses to dispatch without it (fail-closed).
-    if let Err(e) = write_policy_file(&ws_host, &eff) {
-        tracing::warn!(target: "init-pro", agent = %view.key, error = %e,
-            "sandbox policy file write failed");
-        return Some((
-            objs::PHASE_FAILED,
-            fail_cond("PolicyWriteFailed", &e.to_string()),
-        ));
+    // `/workspace/.init-pro/policy.json` (camelCase wire form, Q10) as an
+    // operator-visible copy. The runner executes a second copy staged in
+    // the attempt-private rootfs, so shared/NFS writers cannot swap policy.
+    // Q63 long-run review: the write is `std::fs` behind a possibly wedged
+    // NFS mount -- isolated + bounded, never inline on the runtime thread
+    // (H1/M1: keyed by the mount root like every workspace step).
+    let policy_outcome = {
+        let (ws, eff) = (ws_host.to_path_buf(), eff.clone());
+        sbx_io::run_isolated(
+            ws_key.clone(),
+            IoKind::Workspace,
+            cfg.sandbox_io_wait,
+            move || write_policy_file(&ws, &eff),
+        )
+        .await
+    };
+    match policy_outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            // Post-stage ESTALE/EIO: the mount went stale under the write
+            // (anyhome restarted) -- retryable, nothing started yet.
+            if let Some(out) = transient_workspace_pending("policy write", &e) {
+                tracing::debug!(target: "init-pro", agent = %view.key, error = %e,
+                    "sandbox policy write transient; retrying");
+                return Some(out);
+            }
+            tracing::warn!(target: "init-pro", agent = %view.key, error = %e,
+                "sandbox policy file write failed");
+            return Some((
+                objs::PHASE_FAILED,
+                fail_cond("PolicyWriteFailed", &e.to_string()),
+            ));
+        }
+        Err(e) => return pending_io(&e, IoKind::Workspace, "policy write", &ws_key),
+    }
+    // Q63 long-run review: a previous attempt of THIS id whose staging
+    // worker has not returned still owns the attempt identity (dirs,
+    // engine/broker sockets) -- it is never reused behind a live worker.
+    let attempt_key = attempt_dir(&cfg.data_dir, &attempt);
+    if let Some(e) = sbx_io::preflight(&attempt_key, IoKind::Stage) {
+        tracing::debug!(target: "init-pro", agent = %view.key, key = %attempt_key.display(),
+            reason = ?e, "sandbox identity not dispatchable; no Running write (Q63)");
+        return pending_io(&e, IoKind::Stage, "sandbox staging", &attempt_key);
+    }
+    // T7.7 no-overlap review: re-check after the workspace stage (NFS
+    // mount, scaffold, chmod walk, policy) -- a cancel that landed
+    // meanwhile is not answered with a Running write.
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "sandboxed attempt cancelled during the workspace stage; no Running write, nothing started");
+        return None;
     }
     let running = objs::status_patch(
         objs::PHASE_RUNNING,
@@ -359,10 +312,48 @@ pub(crate) async fn try_hardened(
             "sandboxed runner started",
         )],
     );
-    patch_if_changed(client, written, view, &running).await;
+    // Agent status refactor: the SAME fenced-Running gate as the legacy
+    // branch (`agent_exec::run_attempt`). Without an owned, observable
+    // Running status nothing would drive or clean up the attempt, so an
+    // unconfirmed PATCH (deleted / re-created => `Gone`; rejected or
+    // unreachable => `Failed`) must not start the broker (credentials) or
+    // the engine (Q63). The outer executor writes the returned Pending
+    // outcome, so no second patch is issued here.
+    let outcome = patch_if_changed(client, written, view, &running).await;
+    if !outcome.is_confirmed() {
+        tracing::warn!(target: "init-pro", agent = %view.key, outcome = ?outcome,
+            "sandboxed Running status write not confirmed; no broker or engine started");
+        return match outcome {
+            // Deleted / re-created mid-flight: nothing left to patch.
+            PatchOutcome::Gone => None,
+            // Retryable: stay Pending (the loop backs off, Q37 at-least-once).
+            _ => Some((
+                objs::PHASE_PENDING,
+                fail_cond("StatusWriteRejected", RUNNING_WRITE_REJECTED_MSG),
+            )),
+        };
+    }
+    // T7.7 no-overlap review: immediately before the broker (credentials)
+    // and the engine -- the Running round-trip is a cancellation window
+    // too. Nothing is torn down here because nothing was started yet;
+    // every later pre-spawn exit goes through `abandoned` (`run_engine`).
+    if !attempt_alive(keep_going) {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "sandboxed attempt cancelled after the Running write; no broker, no engine started");
+        return None;
+    }
     // From here every failure path must tear the attempt down (AS4/AS6).
     let broker = match node_cfg.broker.clone() {
-        Some(bcfg) => match spawn_broker(bcfg, &cfg.data_dir, &view.key, &attempt).await {
+        // T7.7 D8 (Q63): the broker enforces the EFFECTIVE ops (operator
+        // allowlist ∩ spec narrowing) — the sandboxed runner is untrusted.
+        Some(bcfg) => match spawn_broker(
+            narrow_to_policy(bcfg, &eff.provider_operations),
+            &cfg.data_dir,
+            &view.key,
+            &attempt,
+        )
+        .await
+        {
             Ok(h) => Some(h),
             Err(e) => {
                 return Some((
@@ -381,7 +372,45 @@ pub(crate) async fn try_hardened(
         child: None,
         broker,
     };
-    run_engine(cfg, &eff, &ws_host, view, &mut spawned, keep_going).await
+    run_engine(cfg, &eff, &staged, view, &mut spawned, keep_going).await
+}
+
+/// Post-stage workspace I/O verdict (Q63 long-run review): an ESTALE/EIO/
+/// timeout THROUGH the mount (anyhome restarted under the pinned mount) is
+/// a RETRYABLE Pending under the stage's own transient reason -- a terminal
+/// `Failed` here could never be undone by the healed server, so the Agent
+/// would stay dead until an operator edit. Deterministic errors (EACCES,
+/// EROFS, a control-plane violation) keep the caller's terminal shape: the
+/// verdict is the SAME `is_transient_io` the workspace stage uses, so a
+/// stale mount is classified identically before and after the stage.
+/// Crate-visible for the pure verdict case in `agent_exec_sandbox_io_tests`.
+pub(crate) fn transient_workspace_pending(
+    what: &str,
+    e: &std::io::Error,
+) -> Option<(&'static str, Value)> {
+    ws_stage::is_transient_io(e).then(|| {
+        (
+            objs::PHASE_PENDING,
+            fail_cond(
+                "WorkspaceIOTransient",
+                &format!("{what}: {e} (server settling?; retrying)"),
+            ),
+        )
+    })
+}
+
+/// T7.7 no-overlap review: a cancel that landed while the attempt was
+/// staging (after the broker and/or the dirs exist, before the engine
+/// session) exits through the SHARED teardown -- broker revoked, socket +
+/// per-attempt dirs removed (AS4), a spawned engine killed and reaped
+/// (H6) -- and abandons the attempt exactly like a mid-flight cancel
+/// (`None`). The `attempt_alive` gates of [`run_engine`] all end here.
+async fn abandoned(spawned: &mut Attempt) -> Option<(&'static str, Value)> {
+    let report = teardown(spawned, None, false, TEARDOWN_BUDGET).await;
+    tracing::debug!(target: "init-pro", attempt = %spawned.id,
+        dirs_removed = report.dirs_removed,
+        "sandboxed attempt cancelled before the engine session; torn down");
+    None
 }
 
 /// Engine spawn + event loop + shared teardown for one attempt. Split off
@@ -389,53 +418,136 @@ pub(crate) async fn try_hardened(
 async fn run_engine(
     cfg: &AgentRunnerConfig,
     eff: &EffectivePolicy,
-    ws_host: &Path,
+    staged: &StagedWorkspace,
     view: &objs::AgentView,
     spawned: &mut Attempt,
     keep_going: &mut watch::Receiver<bool>,
 ) -> Option<(&'static str, Value)> {
+    let (ws_host, ws_key) = (&staged.host, &staged.key);
     // Shared fail-closed mapping for every pre-session engine failure.
     async fn spawn_failed(spawned: &mut Attempt, msg: String) -> Option<(&'static str, Value)> {
         teardown(spawned, None, false, TEARDOWN_BUDGET).await;
         Some((objs::PHASE_FAILED, fail_cond("SandboxSpawnFailed", &msg)))
     }
-    let (rootfs, scratch) = match prepare_sandbox_dirs(&cfg.data_dir, &spawned.id) {
-        Ok(pair) => pair,
-        Err(e) => return spawn_failed(spawned, e.to_string()).await,
-    };
+    // Q63 long-run review: an I/O step that did not return under its bound
+    // gets the SAME teardown as every pre-session failure -- the broker
+    // (credentials) is revoked, the socket + attempt dirs are removed, so
+    // the identity is released exactly once and the slot guard drops with
+    // the attempt -- and the attempt stays Pending (retryable). The
+    // detached worker owns paths only; nothing pretends to kill it.
+    async fn spawn_pending(
+        spawned: &mut Attempt,
+        e: &IsolatedError,
+        kind: IoKind,
+        what: &str,
+        key: &Path,
+    ) -> Option<(&'static str, Value)> {
+        teardown(spawned, None, false, TEARDOWN_BUDGET).await;
+        pending_io(e, kind, what, key)
+    }
+    if !attempt_alive(keep_going) {
+        return abandoned(spawned).await;
+    }
     // Q63 D7 runner staging: argv[0] is the HARDENED agent-runner (the
     // gated in-process tool registry), staged from
     // `<data>/bin/agent-runner` (or INIT_PRO_AGENT_HARDENED_RUNNER_BIN).
     // `/runner` lives INSIDE the private rootfs (a ro bind is noexec and
-    // could never run it; see the fn doc); its parent dir is copied so any
-    // sibling payload rides along. The legacy opencode CLI is NOT argv[0].
-    let runner_host = cfg.hardened_runner_bin.clone();
-    if runner_host.is_none() {
+    // could never run it; see the fn doc); ONLY the runner file + its ELF
+    // loader/DT_NEEDED closure are staged — never the override's whole
+    // parent dir. The legacy opencode CLI is NOT argv[0].
+    let Some(runner_host) = cfg.hardened_runner_bin.clone() else {
         return spawn_failed(
             spawned,
             "hardened agent-runner not staged (Q63); no fallback".to_string(),
         )
         .await;
-    }
+    };
     let runner_base = runner_host
-        .as_ref()
-        .and_then(|p| p.file_name())
+        .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "agent-runner".to_string());
-    if let Some(runner) = &runner_host {
-        if let Err(e) = stage_runner_into_rootfs(&rootfs, runner) {
-            return spawn_failed(spawned, format!("stage hardened agent-runner: {e}")).await;
+    // Q63 long-run review: staging is `std::fs` (skeleton, runner copy +
+    // ELF closure, fsync) -- isolated + bounded under the ATTEMPT identity
+    // (the attempt dir). A hung step tears the attempt down (the broker is
+    // revoked by the shared teardown) and quarantines the id, so the next
+    // attempt of the same object never reuses the dirs/sockets behind the
+    // live worker; the same check runs before the Running write.
+    let stage_key = attempt_dir(&cfg.data_dir, &spawned.id);
+    let staging = {
+        let (data_dir, id, runner, eff) = (
+            cfg.data_dir.clone(),
+            spawned.id.clone(),
+            runner_host.clone(),
+            eff.clone(),
+        );
+        sbx_io::run_isolated(
+            stage_key.clone(),
+            IoKind::Stage,
+            cfg.sandbox_io_wait,
+            move || stage_attempt(&data_dir, &id, &runner, &eff),
+        )
+        .await
+    };
+    let (rootfs, scratch) = match staging {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return spawn_failed(spawned, format!("stage hardened sandbox: {e}")).await,
+        Err(e) => {
+            return spawn_pending(spawned, &e, IoKind::Stage, "sandbox staging", &stage_key).await
+        }
+    };
+    if !attempt_alive(keep_going) {
+        return abandoned(spawned).await;
+    }
+    // Q63 long-run review: the chmod walk and the control-plane re-verify
+    // are `std::fs` THROUGH the (possibly NFS) workspace -- ONE isolated +
+    // bounded step under the workspace key (H1/M1: the MOUNT ROOT the stage
+    // leased; a root quarantined by the stage's own timeout refuses this
+    // dispatch at once). The `prompt.md` stat is gone: the stage's scaffold
+    // worker already reported it (`staged.prompt_file`).
+    let prompt_file = staged.prompt_file.clone();
+    let opened = {
+        let ws = ws_host.to_path_buf();
+        sbx_io::run_isolated(
+            ws_key.clone(),
+            IoKind::Workspace,
+            cfg.sandbox_io_wait,
+            move || {
+                // Q63: the workspace is a designated writable surface for the
+                // sandbox uid; open it (best-effort, NFS modes are server-side
+                // — Q36). The rootfs itself stays root-owned so writes outside
+                // workspace/scratch must fail for the non-root identity (AS2).
+                open_workspace_to_sandbox(&ws);
+                // Q63: the chmod walk must have left the node-owned `.init-pro`
+                // control plane intact (0755 dir, 0644 policy, 0666 reply/audit).
+                // Re-verify AFTER the walk and BEFORE the sandbox exists: any
+                // drift fails closed (the policy the runner loads must be the
+                // bytes this attempt wrote — never a symlink/renamed entry the
+                // sandbox planted).
+                ws_ctl::verify(&ws)?;
+                Ok::<_, std::io::Error>(())
+            },
+        )
+    }
+    .await;
+    match opened {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            // Post-stage ESTALE/EIO through the chmod walk / verify: the
+            // SAME teardown as every pre-session failure (the broker's
+            // credentials are revoked), then a retryable Pending -- the
+            // healed server picks it up on the next attempt.
+            if let Some(out) = transient_workspace_pending("workspace open", &e) {
+                tracing::debug!(target: "init-pro", agent = %view.key, error = %e,
+                    "sandbox workspace open transient; torn down and retrying");
+                teardown(spawned, None, false, TEARDOWN_BUDGET).await;
+                return Some(out);
+            }
+            return spawn_failed(spawned, format!("workspace control plane: {e}")).await;
+        }
+        Err(e) => {
+            return spawn_pending(spawned, &e, IoKind::Workspace, "workspace open", ws_key).await
         }
     }
-    let prompt_file = {
-        let p = ws_host.join("prompt.md");
-        p.is_file().then_some(p)
-    };
-    // Q63: the workspace is a designated writable surface for the sandbox
-    // uid; open it (best-effort, NFS modes are server-side — Q36). The
-    // rootfs itself stays root-owned so writes outside workspace/scratch
-    // fail for the non-root identity (AS2).
-    open_workspace_to_sandbox(ws_host);
     let (argv, plan_envs) = container_plan(view, prompt_file.as_deref(), &runner_base, &spawned.id);
     // Q63: the runner sees the IN-CONTAINER broker endpoint, never the
     // host path (invisible inside the private mount namespace).
@@ -449,7 +561,8 @@ async fn run_engine(
         eff: eff.clone(),
         workspace_host: ws_host.to_path_buf(),
         scratch_host: scratch,
-        runner_host,
+        // Q63: staged above (the `None` case failed closed before any spawn).
+        runner_host: Some(runner_host),
         broker_socket: spawned.broker.as_ref().map(|b| b.socket_path.clone()),
         argv,
         env,
@@ -462,6 +575,12 @@ async fn run_engine(
     // Stale socket from a previous run of the same object id: best-effort
     // unlink (spawn_engine does not; the broker does its own).
     let _ = std::fs::remove_file(&spawned.socket);
+    // T7.7 no-overlap review: immediately before the engine process --
+    // staging the runner ELF and the policy can take a while, and no
+    // process is started for an attempt whose object is gone.
+    if !attempt_alive(keep_going) {
+        return abandoned(spawned).await;
+    }
     match launch::spawn_engine(&spawned.socket, false, false) {
         Ok(child) => spawned.child = Some(child),
         Err(e) => return spawn_failed(spawned, e.to_string()).await,
@@ -473,6 +592,12 @@ async fn run_engine(
         Ok(c) => c,
         Err(e) => return spawn_failed(spawned, e.to_string()).await,
     };
+    // T7.7 no-overlap review: the engine boot above is another window; a
+    // cancelled attempt gets no container session at all (the engine is
+    // torn down through the same path as every pre-session failure).
+    if !attempt_alive(keep_going) {
+        return abandoned(spawned).await;
+    }
     let mut stream = match client.run(spec).await {
         Ok(s) => s,
         Err(e) => return spawn_failed(spawned, e.to_string()).await,
@@ -480,24 +605,41 @@ async fn run_engine(
     let (verdict, stderr) =
         wait_verdict(&mut stream, &spawned.id, cfg.exec_timeout, keep_going).await;
     let natural = matches!(verdict, SandboxVerdict::Exited(_));
+    let attempt = spawned.id.clone();
     teardown(spawned, Some(&mut stream), !natural, TEARDOWN_BUDGET).await;
     let session_note = objs::session_id_from_stderr(&stderr)
         .map(|s| format!("; session {s}"))
         .unwrap_or_default();
-    // T7.7 D7 (Q63): advisory denial count from the in-workspace audit
-    // JSONL — agent-tamperable by design, so it never influences the
-    // verdict, only observability. Read after teardown (the runner may
-    // flush its last line at exit).
-    let attempt = spawned.id.clone();
-    let audit_note = match audit_denial_count(ws_host, &attempt) {
-        Some(n) if n > 0 => {
-            tracing::warn!(
-                target: "init-pro", attempt = %attempt, denials = n,
-                "T7.7 gate denials recorded in the workspace audit (advisory, Q63)"
-            );
-            format!(" (audit: {n} denials [advisory])")
+    // flush its last line at exit). The read is `std::fs` through the
+    // (possibly NFS) workspace, so it is isolated + bounded like every
+    // other workspace step (Q63 long-run review) -- under a SHORTER cap:
+    // being advisory it must never delay the terminal status write by the
+    // full step wait. A refused read (quarantined workspace, saturated
+    // registry) just omits the note; the verdict never depends on it.
+    let audit_note = {
+        let (ws, attempt_for_worker) = (ws_host.to_path_buf(), attempt.clone());
+        match sbx_io::run_isolated(
+            ws_key.clone(),
+            IoKind::Workspace,
+            cfg.sandbox_io_wait.min(AUDIT_IO_WAIT_CAP),
+            move || audit_denial_count(&ws, &attempt_for_worker),
+        )
+        .await
+        {
+            Ok(Some(n)) if n > 0 => {
+                tracing::warn!(
+                    target: "init-pro", attempt = %attempt, denials = n,
+                    "T7.7 gate denials recorded in the workspace audit (advisory, Q63)"
+                );
+                format!(" (audit: {n} denials [advisory])")
+            }
+            Ok(_) => String::new(),
+            Err(e) => {
+                tracing::debug!(target: "init-pro", attempt = %attempt, error = ?e,
+                    "T7.7 audit read skipped (advisory, Q63; the workspace key is quarantined)");
+                String::new()
+            }
         }
-        _ => String::new(),
     };
     match verdict {
         SandboxVerdict::Cancelled => None, // deleted mid-flight
@@ -531,3 +673,14 @@ async fn run_engine(
 #[cfg(test)] // H1/H6 teardown-helper cases split out (file size limit)
 #[path = "agent_exec_sandbox_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+/// The isolated-steps seam of the hardened attempt (Q63 long-run review;
+/// split off for the file-size budget): the Pending shape of a step that
+/// did not complete and the per-attempt staging closure.
+#[path = "agent_exec_sandbox_io.rs"]
+mod io_steps;
+use io_steps::{pending_io, stage_attempt};
+
+#[cfg(test)] // Q63 long-run review: the wedged-workspace cases (file size limit)
+#[path = "agent_exec_sandbox_io_tests.rs"]
+mod io_tests;

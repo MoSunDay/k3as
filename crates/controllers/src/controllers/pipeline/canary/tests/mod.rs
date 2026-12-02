@@ -1,9 +1,12 @@
 //! Storage-level tests for the canary release controller (TODO **T8.5**,
 //! decision **Q58**): one `roll`/`abort` pass against the real
 //! `EmbeddedStorage`, so the get/create-CAS plumbing is exercised, not
-//! mocked. The full manager + registry flow lives in `tests/canary.rs`.
+//! mocked. The full manager + registry flow lives in `tests/canary.rs`;
+//! the wind-down effect order (split drained before any delete) in
+//! [`rollback_tests`].
 
 mod fixtures;
+mod rollback_tests;
 
 use serde_json::{json, Value};
 

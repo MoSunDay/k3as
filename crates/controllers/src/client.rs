@@ -29,11 +29,45 @@ pub trait Client: Send + Sync {
         if_revision: Option<u64>,
     ) -> Result<Value, ControllerError>;
     async fn delete(&self, key: &Key) -> Result<(), ControllerError>;
+    /// Delete `key` only while its live `mod_revision` still equals `rv`
+    /// (the `metadata.resourceVersion` a LIST handed out), i.e. the
+    /// compare-and-delete the garbage collector builds on (Q20).
+    ///
+    /// Backed by `StorageBackend::delete(key, Some(rv))`: a revision
+    /// mismatch surfaces as [`ControllerError::is_conflict`] (the object
+    /// changed since it was listed -- the caller must re-list and decide
+    /// again, NEVER retry blind), an absent key is a benign `Ok(())` (the
+    /// store answers `Ok(None)`), and a backend failure propagates. Blind
+    /// [`delete`](Self::delete) stays reserved for callers that already own
+    /// the decision (namespace drain, history retention, reconcilers).
+    async fn delete_if_revision(&self, key: &Key, rv: u64) -> Result<(), ControllerError>;
     async fn watch(
         &self,
         prefix: &KeyPrefix,
         start_revision: Option<u64>,
     ) -> Result<Watch, ControllerError>;
+
+    /// The store's highest assigned cluster revision -- the re-WATCH floor
+    /// the informer derives from every LIST (T3.1a).
+    ///
+    /// Read it BEFORE the LIST, the same ordering the router's
+    /// `endpoints_watch.rs` service-plane reflector uses: every write the
+    /// LIST can observe was assigned at or below it, so a watch starting at
+    /// `rev + 1` cannot skip a write the LIST missed. Without that floor a
+    /// silent prefix keeps re-watching from its own stale max RV, and once
+    /// history compaction moves the watermark past it every watch answers
+    /// `StorageError::Compacted` (etcd `ErrCompacted` / upstream 410 Gone)
+    /// while the re-LIST recomputes the same start -- an unbounded spin.
+    ///
+    /// * `Ok(Some(rev))` -- the cluster revision.
+    /// * `Ok(None)` -- this client cannot provide one (a hand-rolled test
+    ///   double); the informer falls back to the prefix's own max RV, i.e.
+    ///   the historical behaviour.
+    /// * `Err` -- a real backend failure; the informer keeps its existing
+    ///   bounded A6 backoff and retries.
+    async fn current_revision(&self) -> Result<Option<u64>, ControllerError> {
+        Ok(None)
+    }
 }
 
 /// In-process client over a shared storage backend (Q19).
@@ -155,12 +189,26 @@ impl Client for StorageClient {
         Ok(())
     }
 
+    /// Compare-and-delete: the revision the sweep listed is the CAS base,
+    /// so a dependent that changed since the LIST is left for the next pass
+    /// (`StorageError::Conflict`); an absent key is a benign no-op.
+    async fn delete_if_revision(&self, key: &Key, rv: u64) -> Result<(), ControllerError> {
+        self.store.delete(key, Some(rv)).await?;
+        Ok(())
+    }
+
     async fn watch(
         &self,
         prefix: &KeyPrefix,
         start_revision: Option<u64>,
     ) -> Result<Watch, ControllerError> {
         Ok(self.store.watch(prefix, start_revision).await?)
+    }
+
+    /// Straight passthrough: `StorageBackend::current_revision` already owns
+    /// the monotonic cluster revision (T2.2), so no backend semantics move.
+    async fn current_revision(&self) -> Result<Option<u64>, ControllerError> {
+        Ok(Some(self.store.current_revision().await?))
     }
 }
 

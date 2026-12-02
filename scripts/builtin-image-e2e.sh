@@ -282,13 +282,21 @@ code="$(post_pod_json img-svc2 '{"apiVersion":"v1","kind":"Pod","metadata":{"nam
 # bind fails in ~50ms (status writes lag under load — phase stability is
 # NOT evidence); the crash-loop VERDICT is restartCount growth (>=2).
 RC2=""
+MAX_RC2=0
 for _ in $(seq 1 60); do # 30s
   RC2="$(pod_restart_count img-svc2)"
+  if [[ "$RC2" =~ ^[0-9]+$ ]] && (( RC2 > MAX_RC2 )); then
+    MAX_RC2="$RC2"
+  fi
   [[ "$RC2" =~ ^[0-9]+$ ]] && [[ "$RC2" -ge 2 ]] && break
   sleep 0.5
 done
-[[ "${RC2:-x}" =~ ^[0-9]+$ ]] && [[ "$RC2" -ge 2 ]] \
-  || bimg_fail "I6 conflicting pod never crash-looped (restartCount=${RC2:-none}; agent log: $(tail -3 "$AGENT_LOG" | tr '\n' ' '))"
+if ! { [[ "${RC2:-x}" =~ ^[0-9]+$ ]] && [[ "$RC2" -ge 2 ]]; }; then
+  POD2_STATUS="$(curl -s "$BASE/api/v1/namespaces/default/pods/img-svc2" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("status", {}), separators=(",", ":")))' 2>/dev/null || true)"
+  POD1_STATUS="$(curl -s "$BASE/api/v1/namespaces/default/pods/img-svc" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("status", {}), separators=(",", ":")))' 2>/dev/null || true)"
+  CONFLICT_BODY="$(curl -fsS -m 2 "http://127.0.0.1:${NODEPORT}/index.html" 2>/dev/null || true)"
+  bimg_fail "I6 conflicting pod never crash-looped (restartCount=${RC2:-none}, maxObserved=$MAX_RC2; firstBody=${CONFLICT_BODY:-<empty>}; img-svc2.status=${POD2_STATUS:-<none>}; img-svc.status=${POD1_STATUS:-<none>}; agent log: $(tail -3 "$AGENT_LOG" | tr '\n' ' '))"
+fi
 BODY="$(curl -fsS "http://127.0.0.1:${NODEPORT}/index.html" 2>/dev/null || true)"
 [[ "$BODY" == "IMG-ENTRYPOINT" ]] || bimg_fail "I6 first pod stopped serving after the conflict"
 bimg_ok "I6 host-port conflict: second pod crash-loops, first pod keeps serving"

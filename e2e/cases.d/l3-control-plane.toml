@@ -26,20 +26,20 @@ id = "golden:workloads"
 script = "scripts/golden/suites/workloads.sh"
 runner = "golden"
 layer = 3
-todos = ["T3.1", "T7.3"]
-cases = ["G60", "G61", "G62", "G63", "G64", "G65", "G66"]
+todos = ["T3.1"]
+cases = ["G60", "G61", "G62", "G63"]
 skip = ["no-vendor-bundle", "no-cc", "foreign-cni0"]
-title = "real STS/DS/CronWorkflow behaviour on agent+containerd (T3.1b, T7.3C)"
+title = "real STS ordinals/OrderedReady + DS placement/node-delete on agent+containerd (T3.1b); the pair's CronWorkflow leg G64-G66 is registered under golden:cronworkflows"
 
 [[suite]]
 id = "golden:cronworkflows"
 script = "scripts/golden/suites/cronworkflows.sh"
 runner = "golden"
 layer = 3
-todos = []
-cases = []
-skip = []
-title = "reserved overflow valve (G66-G68 consumed by workloads.sh); zero cases today"
+todos = ["T7.3"]
+cases = ["G64", "G65", "G66"]
+skip = ["no-vendor-bundle", "no-cc", "foreign-cni0"]
+title = "CronWorkflow real tick on the workloads pair: child fired + Succeeded + no stampede (T7.3 Scope C); rides the workloads.sh pair, so it SKIPs with it (that SKIP line names G60-G66)"
 
 [[suite]]
 id = "golden:nscascade"

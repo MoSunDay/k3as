@@ -26,18 +26,49 @@ pub mod authz_bootstrap;
 mod authz_tests;
 pub(crate) mod binding;
 mod collection;
+// Second-round APIServer review: the deletion-integrity guards shared by
+// POST/PUT/PATCH/SSA and the status subresources (server-owned
+// `metadata.deletionTimestamp` / `metadata.finalizers`, uid fencing).
+mod deletion;
 mod discovery_handlers;
+// Q59 supported-subset follow-up: `?dryRun=` on every non-DELETE write
+// route is `400 Unsupported` with ZERO writes (never silently ignored);
+// the DELETE route keeps its real dry-run projection.
+mod dry_run;
 mod error;
 mod item;
 // S52-D0 hygiene split: the axum wrapper handlers moved out of `item.rs`
 // (file-size cap; the shared do_* logic stays there).
 mod item_http;
+// DELETE review follow-up: the DELETE route (finalizer-gated soft delete,
+// finalizer-completion sweep, A8/Q65 tunnel state) moved out of `item.rs`
+// (file-size cap; the `item_http.rs` precedent), and the Orphan
+// propagation marker plumbing (T3.1b, Q20) sits in its own unit.
+mod item_delete;
+// `v1.DeleteOptions` body support (preconditions.uid / resourceVersion,
+// propagationPolicy, dryRun) merged with the query string.
+mod item_delete_options;
+// File-size cap: the pure soft-delete stamp / Orphan-marker projection
+// (shared by the real soft-delete write) and the `?dryRun=All` reply moved
+// out of `item_delete.rs` (the `item_delete_reply.rs` precedent).
+mod item_delete_projection;
+// Second-round review (file-size cap): the DELETE request-parameter parsing
+// and wire reply projections shared by `item_delete` / `item_orphan`.
+mod item_delete_reply;
+mod item_orphan;
 // T4.5 (Q65): `kubelet_hop` is PUBLIC so the node-side tunnel dialer
 // (crates/cli/src/tunnel_dialer.rs) reuses the exact frozen wire contract
 // (build_hop_request / parse_hop_response / call_kubelet) instead of
 // re-implementing it.
 pub mod kubelet_hop;
 pub(crate) mod node_status;
+// T1.2c follow-up: PATCH optimistic-concurrency retry policy (the
+// "merge-patch 并发 409" defect registered in plans/init-pro/plan/01-api.md).
+mod patch_conflict;
+// Review follow-up: the classification unit tests live beside
+// `patch_conflict.rs` (file-size cap; the `authz_tests` precedent).
+#[cfg(test)]
+mod patch_conflict_tests;
 pub(crate) mod pod_io;
 #[cfg(test)]
 mod pod_io_tests;
