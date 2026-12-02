@@ -26,6 +26,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 # the workspace sources land, so source edits don't bust this layer.
 COPY link_repos.lock ./
 COPY scripts/bootstrap-link-repos.sh ./scripts/
+# The lock's pin patches ride along (nfsserve-auth-identity, Q66: versioned
+# in THIS repo; bootstrap applies them from $ROOT/scripts/patches during
+# materialization). Without this COPY the cold build dies at apply_patch.
+COPY scripts/patches/ ./scripts/patches/
 RUN ./scripts/bootstrap-link-repos.sh
 COPY crates/ ./crates/
 COPY vendor/versions.toml ./vendor/versions.toml
