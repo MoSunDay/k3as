@@ -24,8 +24,10 @@ is complete; the Phase 2 execution plan is historical and Phase 3
 
 ## The SSOT (single source of truth)
 
-- `plans/init-pro/index.md` - the TODO status table (54 TODOs across 9
-  layers) + the critical-path DAG. Authoritative status of record.
+- `plans/init-pro/index.md` - the TODO status table (54 cards across 9
+  layers; **53 closable** — T3.4 `abandoned (user-adjudicated, Q67)` —
+  trial posture `v0.3.0-trial`) + the critical-path DAG. Authoritative
+  status of record.
 - `plans/init-pro/plan/*.md` - per-layer detail mirroring the same TODO
   IDs (`00-foundation.md` ... `08-delivery.md`; Layer 4 is split
   `04-node.md` T4.1-T4.10 + `04b-builtin-engine.md` T4.11-T4.15; Layer 8
@@ -45,17 +47,16 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
 - `crates/router/src/lib.rs` previously claimed "T5.4 in progress, Scope A".
   NOW fixed: header says T5.4 done (hot reload implemented and tested); TLS
   is T5.5 and NOT started (post-Q32 there is no TLS code in the router).
-- The repo's root project-instructions header (the `# agents.md` preamble fed to
-  the agent) still describes the PRE-SPRINT-25 state (mlua/Lua Router,
-  libsql/sqlite T2.3, T4.3 not started); trust index.md + CHANGELOG.md as
-  the live source, not that preamble.
-- OPEN (user-owned, do not edit on the agent's own initiative):
-  `README.md:119-130` / `README_zh.md:119-125` still show the pre-Q32
-  "Router VM (single mlua VM)" architecture diagram, and the CLI about
-  string at `crates/cli/src/lib.rs:33` still says "built-in Lua Router" —
-  post-Q32 the Router is a native Rust data plane on openrusty. Awaiting a
-  user-driven README/CLI-about refresh; code and SSOT already tell the
-  truth.
+- RESOLVED (2026-12-02, TLC-8 of the trial-closure plan, user-approved):
+  README.md / README_zh.md now describe the post-Q32 Router (openrusty h2c
+  data plane) and the CLI about string no longer says "Lua Router"; the
+  preamble itself is post-Q32 too. Residual truth-alignment: the README
+  test-count badge refreshes per gate run; decisions.md runs Q1-Q68.
+- Trial posture (Q67/Q68, 2026-12-02): T3.4 HA multi-server is abandoned
+  by user adjudication; R7 / F7-F8 / the full netpol battery /
+  acceptance-2node are waived SKIP for `v0.3.0-trial` (waiver covers rerun
+  timing only — the gaps stay registered for general-production Gate 2).
+  See `docs/trial-deploy-baseline.md` + `docs/release-notes-v0.3.0-trial.md`.
 
 ## Build & verify (canonical commands)
 
@@ -146,7 +147,8 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   link_repos/arust-workflow reference, Q42), T7.4 (anyhome, Q36; entity
   decommissioned S54/Q66 — plane rebased on nfsserve + the in-tree DirFs,
   contract intact), and T7.5 (anyhome Pod-level annotation mounts, Q43).
-  Phase 1 (M0 + M1) is complete; 43/54 TODOs done.
+  Phase 1 (M0 + M1) is complete; 43 of 53 closable TODOs done (T3.4
+  abandoned, Q67).
 - Delivery plane (Layer 8, T8.1-T8.5 done in Sprints 45-46, Q56/Q57/Q58):
   certs.d plain-HTTP image trust (`hosts.toml`, T8.1) + registry V2 push
   client + `docker save` importer; `TrafficSplit` (`ts`) weighted one-click
