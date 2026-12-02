@@ -17,6 +17,7 @@ use super::*;
 /// presence is reported by the worker.
 #[tokio::test]
 async fn a_local_stage_scaffolds_the_workspace_on_the_worker() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("local-ok");
     let plan = valid_plan(&data, None, "", "ag-1");
     let staged = stage_workspace(&plan, &default_mount_bin(), Duration::from_secs(5))
@@ -43,6 +44,7 @@ async fn a_local_stage_scaffolds_the_workspace_on_the_worker() {
 /// PARENT export and the root, then the scaffold runs on `<root>/<leaf>`.
 #[tokio::test]
 async fn an_nfs_stage_mounts_the_parent_export_then_scaffolds_the_leaf() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("nfs-ok");
     let bin = fake_mount("nfs-ok", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.1:2049"), "/agent/sub", "ag-1");
@@ -72,6 +74,7 @@ async fn an_nfs_stage_mounts_the_parent_export_then_scaffolds_the_leaf() {
 /// `WorkspaceIOTransient` -- retryable, nothing quarantined.
 #[tokio::test]
 async fn mount_failures_split_into_terminal_and_transient() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("nfs-bad");
     let bin = fake_mount(
         "nfs-bad",
@@ -121,6 +124,7 @@ async fn mount_failures_split_into_terminal_and_transient() {
 /// the root is refused before any lease, worker, mkdir or helper runs.
 #[tokio::test]
 async fn the_stage_refuses_an_escaping_plan_before_any_io() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("plan-escape");
     let bin = fake_mount("plan-escape", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.9:2049"), "/agent/ag-1", "ag-1");
@@ -152,6 +156,7 @@ async fn the_stage_refuses_an_escaping_plan_before_any_io() {
 /// lease, root mkdir or helper, exactly like an escaping host path.
 #[tokio::test]
 async fn the_stage_refuses_an_invalid_address_before_any_io() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("bad-addr");
     let bin = fake_mount("bad-addr", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.8:2049"), "/agent/ag-1", "ag-1");
@@ -186,6 +191,7 @@ async fn the_stage_refuses_an_invalid_address_before_any_io() {
 /// mount is not ours to unmount), no helper at all, no scaffold below it.
 #[tokio::test]
 async fn a_foreign_source_at_the_root_is_terminal_and_never_reused() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("foreign-src");
     let bin = fake_mount("foreign-src", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.6:2049"), "/agent/ag-1", "ag-1");
@@ -235,6 +241,7 @@ async fn a_foreign_source_at_the_root_is_terminal_and_never_reused() {
 /// mount survives), the scaffold runs on `<root>/<leaf>` like after a Mount.
 #[tokio::test]
 async fn a_root_mounted_from_the_expected_source_is_reused_without_a_helper() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("reuse-src");
     let bin = fake_mount("reuse-src", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.7:2049"), "/agent/ag-1", "ag-1");
@@ -266,6 +273,7 @@ async fn a_root_mounted_from_the_expected_source_is_reused_without_a_helper() {
 /// quarantined (a planted link is deterministic, not a hang).
 #[tokio::test]
 async fn a_planted_opencoder_symlink_is_refused_and_its_target_untouched() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     // Node-local: the per-Agent dir itself is a link to an outside tree.
     let data = temp_dir("symlink-host");
     let outside = temp_dir("symlink-host-outside");
@@ -356,6 +364,7 @@ async fn a_planted_opencoder_symlink_is_refused_and_its_target_untouched() {
 /// link never makes the stage follow it.
 #[tokio::test]
 async fn prompt_md_is_a_prompt_file_only_as_a_regular_file() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("prompt-md");
     let plan = valid_plan(&data, None, "", "ag-1");
     let bin = default_mount_bin();

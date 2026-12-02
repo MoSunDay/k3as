@@ -50,12 +50,12 @@ boot_cluster() { # server (embedded registry) + builtin agent; sets SRV_PID/AGEN
     --https-listen-port "$API_PORT" \
     --registry-addr "127.0.0.1:${REG_PORT}" >"$SRV_LOG" 2>&1 &
   SRV_PID=$!
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 300); do
     grep -q "discovery listening" "$SRV_LOG" && break; sleep 0.1
   done
   grep -q "discovery listening" "$SRV_LOG" \
     || bimg_fail "server never reported listening ($(tail -5 "$SRV_LOG" | tr '\n' ' '))"
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 300); do
     [[ "$(curl -s -o /dev/null -w '%{http_code}' "$REG/v2/" 2>/dev/null)" == "200" ]] && break; sleep 0.1
   done
   [[ "$(curl -s -o /dev/null -w '%{http_code}' "$REG/v2/")" == "200" ]] \
@@ -64,7 +64,7 @@ boot_cluster() { # server (embedded registry) + builtin agent; sets SRV_PID/AGEN
     --node-name "$NODE" --container-engine builtin --kubelet-port "$KUBELET_PORT" \
     --registry-addr "127.0.0.1:${REG_PORT}" $(bimg_rootfs_args)>"$AGENT_LOG" 2>&1 &
   AGENT_PID=$!
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 900); do
     grep -q "kubelet started (T4.12 built-in engine)" "$AGENT_LOG" && break; sleep 0.1
   done
   grep -q "kubelet started (T4.12 built-in engine)" "$AGENT_LOG" \
@@ -306,7 +306,9 @@ restart_agent() { # EXTRA_ARGS... : stop the agent, relaunch on the SAME
     --node-name "$NODE" --container-engine builtin --kubelet-port "${KUBELET_PORT:-$(pick_port)}" \
     --registry-addr "127.0.0.1:${REG_PORT}" $(bimg_rootfs_args)"$@" >"$AGENT_LOG" 2>&1 &
   AGENT_PID=$!
-  for i in $(seq 1 300); do
+  # 90 s: the boot window must survive a busy shared host (a 30 s cap
+  # flaked "agent restart never came up" in the trial-closure r3 face).
+  for i in $(seq 1 900); do
     grep -q "kubelet started (T4.12 built-in engine)" "$AGENT_LOG" && break; sleep 0.1
   done
   grep -q "kubelet started (T4.12 built-in engine)" "$AGENT_LOG" \

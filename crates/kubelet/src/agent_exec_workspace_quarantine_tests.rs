@@ -18,6 +18,7 @@ use crate::nfs_mount;
 /// (EACCES, ENOENT, EROFS: terminal) -- by errno and by mount helper text.
 #[test]
 fn verdict_classification_separates_transient_from_deterministic() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     for errno in [5, 11, 16, 110, 116] {
         assert!(
             is_transient_io(&io::Error::from_raw_os_error(errno)),
@@ -49,6 +50,7 @@ fn verdict_classification_separates_transient_from_deterministic() {
 /// isolated refusal Pending under the workspace busy/timeout shape.
 #[test]
 fn stage_errors_map_to_exactly_one_outcome_each() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let k = Path::new("/k");
     assert_eq!(
         phase_of(
@@ -78,6 +80,7 @@ fn stage_errors_map_to_exactly_one_outcome_each() {
 /// texts never match it, and a bad export / permission never matches it.
 #[test]
 fn helper_timeouts_are_recognized_by_their_own_shape() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     assert!(is_helper_timeout_error(
         "/x/mount.nfs: /x/mount.nfs did not finish within 30s (killed)"
     ));
@@ -103,6 +106,7 @@ fn helper_timeouts_are_recognized_by_their_own_shape() {
 /// fails here instead of silently un-quarantining a killed helper's root.
 #[tokio::test]
 async fn the_real_helper_timeout_line_is_classified_as_a_helper_timeout() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let bin = fake_mount("real-helper-timeout", "exec sleep 30");
     let dir = temp_dir("real-helper-timeout-dir");
     let started = std::time::Instant::now();
@@ -142,6 +146,7 @@ async fn the_real_helper_timeout_line_is_classified_as_a_helper_timeout() {
 /// second worker or a mount.nfs call, and resumes when the worker returns.
 #[tokio::test]
 async fn a_hung_root_step_quarantines_the_mount_root() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("nfs-hang");
     let bin = fake_mount("nfs-hang", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.3:2049"), "/agent/sub", "ag-1");
@@ -206,6 +211,7 @@ async fn a_hung_root_step_quarantines_the_mount_root() {
 /// is recognized separately from the transient server verdicts.
 #[tokio::test]
 async fn a_killed_mount_helper_is_transient_and_quarantines_the_root() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("helper-timeout");
     let bin = fake_mount("helper-timeout", "sleep 30");
     let plan = valid_plan(&data, Some("10.0.0.4:2049"), "/agent/ag-1", "ag-1");
@@ -241,6 +247,7 @@ async fn a_killed_mount_helper_is_transient_and_quarantines_the_root() {
 /// worker; the root resumes once the parked worker returns.
 #[tokio::test]
 async fn a_sibling_waiting_on_the_root_lock_is_refused_once_the_root_is_quarantined() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = temp_dir("sibling-lock");
     let bin = fake_mount("sibling-lock", "exit 0");
     let plan = valid_plan(&data, Some("10.0.0.5:2049"), "/agent/ag-1", "ag-1");
