@@ -64,18 +64,6 @@ else
 fi
 [[ -n "$VENDOR_CACHE" ]] || skip "no vendored cni-plugins tarball ($CNI_TGZ_NAME)"
 
-# T4.4 namespace hygiene: a leftover INIT-PRO-NPOL-* chain set from an
-# earlier crashed run would fake NP4. Only OUR chain namespace is touched.
-npol_chain_count() { iptables-save -t filter 2>/dev/null | grep -c '^:INIT-PRO-NPOL-' || true; }
-if [[ "$(npol_chain_count)" != "0" ]]; then
-  echo "netpol e2e: pre-cleaning $(npol_chain_count) leftover INIT-PRO-NPOL chains"
-  iptables -D FORWARD -j INIT-PRO-NPOL-FWD 2>/dev/null || true
-  for c in $(iptables-save -t filter 2>/dev/null | sed -n 's/^:\(INIT-PRO-NPOL-[A-Za-z0-9-]*\).*/\1/p'); do
-    iptables -F "$c" 2>/dev/null || true
-    iptables -X "$c" 2>/dev/null || true
-  done
-fi
-
 pick_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null \
     || echo $((20000 + RANDOM % 10000))
@@ -106,6 +94,21 @@ if [[ "$CNI0_PREEXISTS" == "1" ]]; then
   if [[ -n "$CNI0_IP" && "${CNI0_IP%.*.*}" != "10.42" ]]; then
     skip "host cni0 holds $CNI0_IP - stale CNI state from another cluster"
   fi
+fi
+
+# T4.4 namespace hygiene: a leftover INIT-PRO-NPOL-* chain set from an
+# earlier crashed run would fake NP4. Only OUR chain namespace is touched.
+# Placed AFTER every SKIP-grade precondition (foreign-cni0 gate last) so a
+# foreign live-agent host is never touched and the leading-SKIP stdout
+# contract holds: no iptables mutation can precede a SKIP.
+npol_chain_count() { iptables-save -t filter 2>/dev/null | grep -c '^:INIT-PRO-NPOL-' || true; }
+if [[ "$(npol_chain_count)" != "0" ]]; then
+  echo "netpol e2e: pre-cleaning $(npol_chain_count) leftover INIT-PRO-NPOL chains"
+  iptables -D FORWARD -j INIT-PRO-NPOL-FWD 2>/dev/null || true
+  for c in $(iptables-save -t filter 2>/dev/null | sed -n 's/^:\(INIT-PRO-NPOL-[A-Za-z0-9-]*\).*/\1/p'); do
+    iptables -F "$c" 2>/dev/null || true
+    iptables -X "$c" 2>/dev/null || true
+  done
 fi
 
 cleanup() {
