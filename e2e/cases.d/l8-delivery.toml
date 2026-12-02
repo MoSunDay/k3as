@@ -1,5 +1,7 @@
 # Layer 8 -- delivery plane (T8.1-T8.5): certs.d trust, registry push client
-# + docker-save importer, TrafficSplit, ServicePipeline/Build, canary.
+# + docker-save importer, TrafficSplit, ServicePipeline/Build, canary
+# (steps/promote/abort + the review-closeout r1/r2 dynamic wind-down evidence:
+# tag flip-back mid-soak DL12, tag transition under an in-flight canary DL13).
 
 [[suite]]
 id = "delivery-e2e"
@@ -7,6 +9,6 @@ script = "scripts/delivery-e2e.sh"
 runner = "battery"
 layer = 8
 todos = ["T8.1", "T8.2", "T8.3", "T8.4", "T8.5"]
-cases = ["DL1", "DL2", "DL3", "DL4", "DL5", "DL6", "DL7", "DL8", "DL9", "DL10", "DL11"]
+cases = ["DL1", "DL2", "DL3", "DL4", "DL5", "DL6", "DL7", "DL8", "DL9", "DL10", "DL11", "DL12", "DL13"]
 skip = ["no-binary", "no-curl", "no-python3"]
-title = "ServicePipeline build->publish->promote, canary steps/promote/abort, TrafficSplit weights, docker-save importer, archive mode, bounded terminal-Build history (Q56-Q58)"
+title = "ServicePipeline build->publish->promote, canary steps/promote/abort, TrafficSplit weights, docker-save importer, archive mode, bounded terminal-Build history, canary tag flip-back mid-soak + tag transition under an in-flight canary (Q56-Q58)"

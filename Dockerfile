@@ -4,7 +4,10 @@
 # crictl | containerd | etcd | flannel), so one image serves every role.
 #
 # Build:  docker build -t init-pro .
-# Run:    docker run --rm -p 6443:6443 init-pro server
+# Run:    docker run --rm -p 6443:6443 init-pro server --bind-address 0.0.0.0
+# (External exposure is ALWAYS an explicit operator override: authn/TLS are
+#  opt-in (Q47/T5.5), so the default CMD binds loopback only -- the image
+#  never silently serves an anonymous apiserver on 0.0.0.0.)
 # (Bundled peers are NOT embedded by default; set --build-arg EMBED=1 to bake
 #  containerd/runc/cni into the binary, which needs network during build.)
 ARG EMBED=0
@@ -44,4 +47,4 @@ RUN for a in server agent kubectl ctr crictl containerd etcd flannel; do \
 # ports once those layers land; document 6443 now, the stable default.
 EXPOSE 6443
 ENTRYPOINT ["init-pro"]
-CMD ["server", "--bind-address", "0.0.0.0", "--https-listen-port", "6443"]
+CMD ["server", "--bind-address", "127.0.0.1", "--https-listen-port", "6443"]

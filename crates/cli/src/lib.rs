@@ -43,7 +43,7 @@ use common::embed::EmbeddedManifest;
     name = "init-pro",
     bin_name = "init-pro",
     version = common::version(),
-    about = "A single-binary, k3s-compatible Kubernetes distribution with a built-in Lua Router",
+    about = "A single-binary, k3s-compatible Kubernetes distribution with a built-in Router (openrusty h2c data plane, Q32)",
     long_about = None,
     propagate_version = true,
 )]
