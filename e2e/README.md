@@ -85,6 +85,19 @@ scripts/all-gates.sh --list          # print the gate list; runs nothing
   grep -h '^OK ' /tmp/init-pro-all-gates.*/e2e-*.log | wc -l   # case ids actually asserted
   grep -n '^FAIL' /tmp/init-pro-all-gates.*/*.log              # must stay empty
   ```
+- **Waived SKIP ledger (Q68, user-adjudicated 2026-12-02, trial gate).**
+  Four environment-blocked evidence faces are WAIVED for the
+  `v0.3.0-trial` release and do NOT block it: `registry-e2e R7` (real-CRI
+  pull leg, needs `INIT_PRO_E2E_CONTAINERD=1` + a live runtime endpoint),
+  `flannel-e2e F7/F8` (two-node real-machine host-gw,
+  `FLANNEL_E2E_REMOTE_NODE`-gated), the full `netpol-e2e` NP battery
+  (this host is occupied by the in-service node04 tenant agent -- Q64
+  one-host-one-agent), and `acceptance-2node` (16 cases, no second node).
+  The waiver covers the RERUN TIMING only, not the gap: the real evidence
+  obligations move to the known-gaps ledger (general-production Gate 2).
+  The suites stay registered, self-SKIP per Q25, and standard battery
+  runs are unchanged. See `docs/trial-deploy-baseline.md` SS6 and
+  decisions.md Q68.
 - **Registered post-review run (2026-11-29, v6)**: `KEEP_LOGS=1`, lo+dummy0
   isolated netns, log `/tmp/all-gates-post-review-final-v6.log`, gate dir
   `/tmp/init-pro-all-gates.wIEcQ4/` (07:49:48 -> 08:12:29, rc=0):

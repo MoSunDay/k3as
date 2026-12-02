@@ -3857,3 +3857,68 @@ apiserver/kubelet/cli 钉死测试原样复跑通过; workspace tests 1511/0、
 golden 75/0、parity 31/31、clippy 0、agent-exec-e2e 9/0。许可面当日
 修正: nfsserve/mirrorfs 为 BSD-3-Clause 而非初稿误写的 Apache-2.0,
 `LICENSES/BSD-3-Clause.txt` 逐字取自上游 LICENSE。）
+
+## Q67 — 内网单租户试用上线口径: `v0.3.0-trial` + T3.4 HA 多 server 用户裁决放弃 (trial-release / T3.4) (LOCKED 2026-12-02, 收尾规划裁决)
+
+**Context.** Phase 4 原闭环口径是 54/54 全闭环 (`phase-4-closure.md` §0)。
+S58 后功能面 43 done / 4 in-progress / 7 not-started, 其中 T3.4 (HA 多
+server: etcd-gRPC client + 集群选举 + failover e2e) 是最大单体切片且
+not-started。真实需求是**内网单租户试用上线**, 不是通用生产——默认
+TLS / HA / 备份工具化 / 完整 CI 属通用生产 Gate 2, 明确不在本次范围。
+§6 deferral 台账原文明文 "弃置需用户裁决, 不得默认"。
+
+**Options.**
+- A) 维持 54/54 全闭环再上线 (先做 T3.4 大切片)。
+- B) 默认弃置 T3.4 且不留痕 (违反台账「无第三态」禁令)。
+- C) **用户裁决放弃 T3.4 + 以试用口径收口上线**, 全链明文登记。
+
+**Decision: C.** 上线目标锁定为**内网单租户试用版** (tag
+`v0.3.0-trial`): 一租户一集群、租户独占节点、单 server、内网明文 h2c
+姿态 (Q38)、rdb 备份 = 停机拷贝、升级 = 两端同升 (基线文档
+`docs/trial-deploy-baseline.md` 承载, 含边界声明)。T3.4 状态改
+`abandoned (user-adjudicated)` (2026-12-02), 从 54/54 闭环分母扣除
+(54 → **53 可收口卡**); `phase-4-closure.md` §2/§4/§6 同步销账。
+通用生产口径**不成立**且不被本决策隐含批准。
+
+**Consequences.**
+- `+` 账目诚实: 53 可收口 + 1 明文弃置, 零沉默漂移; 无 S59 大切片。
+- `+` 试用判据 (TLC) 二元可验: all-gates PASS + 清洁 soak 7/7 + tag
+  + 发布说明 (含边界声明)。
+- `−` 单 server 无 HA: server 宕 = 租户集群不可用, 恢复 = rdb 停机
+  拷贝回放 (试用口径接受)。
+- `−` Q18/Q33 的 etcd-gRPC client 失去唯一消费者: T3.4 弃置后该
+  client 无调用方, 未来 HA 需新裁决重开 (re-adjudication), 本决策
+  不预授权。
+
+## Q68 — 环境阻塞电池豁免: R7 / F7-F8 / netpol 完整电池 / acceptance-2node 16 项登记 waived SKIP (trial gate) (LOCKED 2026-12-02, 收尾规划裁决)
+
+**Context.** 四套 e2e 证据面在本环境长期被**环境性**阻塞, 非代码缺陷:
+R7 (registry-e2e 真 CRI pull leg, 需 `INIT_PRO_E2E_CONTAINERD=1` + 活
+runtime endpoint)、F7/F8 (flannel-e2e 两节点真机 host-gw, env-gated
+`FLANNEL_E2E_REMOTE_NODE`)、netpol-e2e NP 完整电池 (本宿主被在役
+node04 租户 agent 阻塞: host-global `INIT-PRO-NPOL-*` 归属冲突 +
+cni0 被占, Q64 一 host 一 agent)、acceptance-2node 16 项 (无第二节
+点)。`phase-4-closure.md` 曾将其登记为「待条件 (评审上线条件, 未消)」。
+用户裁决: 试用上线不需要等待这些电池补跑 (释明: 豁免的是环境阻塞套件
+的**补跑**; all-gates 标准 battery 照跑, 被豁免套件按 Q25 self-SKIP
+不计失败)。
+
+**Options.**
+- A) 阻塞试用等补跑 (无窗口 → 「待条件」无限期挂起)。
+- B) 静默删除这些套件 (掩盖缺口)。
+- C) **waived SKIP 登记**: 套件保留、self-SKIP 语义保留、豁免明文入账。
+
+**Decision: C.** 四套环境阻塞电池登记 **waived (user-adjudicated,
+Q68)**, 不阻断 `v0.3.0-trial`; `phase-4-closure.md` 的「待条件」措辞
+同日修正为豁免口径。豁免仅覆盖**补跑时机**, 不覆盖缺口本身: 真实证据
+义务转记为已知缺口 (通用生产 Gate 2 前置), 不得静默降级。
+
+**Consequences.**
+- `+` 试用不被无期环境窗口阻塞; all-gates 口径保持
+  「SKIP = pass-with-skip (Q25)」。
+- `+` 缺口可见可审计: waived 名单在 index / e2e README / 发布说明三处
+  登记。
+- `−` R7 / F7-F8 / netpol 完整电池 / 2node 动态证据至今未采集; 多节点
+  明文注册面风险写入试用基线文档。
+- 与 Q64 互补: 豁免不改变一 host 一 agent 隔离裁决, 只承认本宿主采集
+  不了该证据。
