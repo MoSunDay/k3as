@@ -27,15 +27,23 @@
 #     the nsrun clone3/namespace port (T4.11, Q48); only
 #     crates/kiri-init/src/linux/ is referenced — the GPL-2.0 guest/kernel
 #     tree is never touched (see NOTICE).
-#   * Reachability notes: all MoSunDay/* pins except rdb are origin/main
-#     tips. rdb's validated line (8de5dcc) was rewritten out of upstream
-#     main (d52ef49 is a parallel rebase), so the pin is published as the
-#     dedicated branch `pin/init-pro` on MoSunDay/rdb — full clone +
-#     checkout reaches it. nfsserve is the tip of its public upstream.
-#     Cold clones materialize 6 mandatory pins: openrusty, rdb,
-#     flannel-rust, opencoder, nfsserve, arust-workflow (Q66; the former
-#     any-home + libsql pair is decommissioned). arust-workflow (Q42) is
-#     the workflow engine+model extraction — origin/main tip, consumed as
+#   * Reachability notes (refreshed 2026-12-03, v0.3.0-trial cold-build
+#     verify): every MoSunDay/* pin is published on the dedicated branch
+#     `pin/init-pro` AT ITS PINNED SHA (openrusty 4180ad3, rdb 8de5dcc,
+#     flannel-rust 76397b5, opencoder c1a1b2e); the main lines drift
+#     independently of this lock and are never consulted. nfsserve
+#     reaches its pin (c00c361) as an ancestor of the huggingface
+#     upstream main; arust-workflow's pin (687ed32) is its origin/main
+#     tip. The four pin/init-pro branches were (re)published 2026-12-03
+#     after remote-side drift orphaned the pins (rdb's branch had moved
+#     to cac626d3 != pin; openrusty/flannel-rust/opencoder had no ref
+#     containing the pin) — full clone + checkout reaches all 6 pins
+#     again (scratch-clone verified 6/6; container bootstrap materialized
+#     all six and applied the nfsserve patch in the v0.3.0-trial docker
+#     build verify). Cold clones materialize 6 mandatory pins: openrusty,
+#     rdb, flannel-rust, opencoder, nfsserve, arust-workflow (Q66; the
+#     former any-home + libsql pair is decommissioned). arust-workflow
+#     (Q42) is the workflow engine+model extraction, consumed as
 #     workspace path deps by crates/api and crates/controllers.
 
 [[repo]]

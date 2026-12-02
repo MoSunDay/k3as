@@ -153,9 +153,35 @@ t≈10170–10230 s 的 flush 窗口, 末段回落 —— 峰值判据按设计�
 (`semantic_eq` 于 object.rs:141 只剥离易变元数据) → 每 4.5 s 约 3 次 pipeline RV 写;
 簇级 no-op 维持 —— 已登记为一般发布前待办, 不阻塞试用。
 
-**登记 (release-verify / tag):** PENDING —— soak 绿后依次执行
-`scripts/release-verify.sh --skip-build` (dev-face 注册, SHA256/体积落档 release 档) +
-`Dockerfile` 构建核验 + tag `v0.3.0-trial`; 收口提交 / 二进制 SHA256 / tag 在此登记。
+**登记 (release-verify / tag):** `scripts/release-verify.sh --skip-build --bin
+target/debug/init-pro --manifest target/release/init-pro-trial-devface.json`
+**PASS** (register, 2026-12-03) —— dev-face debug 构建 = all-gates r4 / 10800 s
+soak 实测的同一二进制, sha256
+`56600e1256112ae4d223191a6f77dbf88c6f356863e037178276a05c366b0154`,
+1,040,290,424 B (992.1 MiB), `init-pro 0.2.0`, 注册于 soak 证据提交 `f36a1ff`
+(v0.2.0-115-gf36a1ff); manifest schema `init-pro-release/v1`, 字段
+`build_profile` 为脚本 schema 常量 "release", 实际登记物为 dev-face 构建 ——
+以 sha256/size/version 三重核对为准 (登记不修)。**打 tag 前置面 (全绿)**:
+all-gates r4 PASS / 600 s smoke PASS 7/7 / 10800 s soak PASS 7/7 /
+release-verify register PASS / docker build verify PASS。
+**docker build verify 曾 FAIL 两次 (已修复, 全程登记)**: (1) 冷克隆 bootstrap
+在 4/6 pin 断裂 —— 远端漂移孤立了 pin (rdb 的 `pin/init-pro` 分支被移至
+cac626d3 != pin 8de5dcc; openrusty/flannel-rust/opencoder 无任何含 pin 的
+ref; nfsserve/arust-workflow 可达)。修复: 按本锁既定发布约定 (rdb 先例) 从
+本地 dev 树 (pin 对象在案, 外来工作树零触碰) 重发 `pin/init-pro` 至各 pin
+sha —— openrusty 4180ad39 (新建) / rdb 8de5dcc (force, cac626d3 → 8de5dcc) /
+flannel-rust 76397b5 (新建) / opencoder c1a1b2e (新建); 修复后 scratch 冷克隆
+**6/6 可达**, 锁注释 Reachability notes 同批刷新 (纯注释, [[repo]] 记录零改动)。
+(2) builder stage 缺 `COPY scripts/patches/` —— nfsserve pin patch 在冷构建
+apply 于不存在的路径 (报 "did not apply cleanly", 实为文件缺失; pin 处
+`git apply --check` 单独验证干净), `e5069e2` 修复。修复后 docker build verify
+**PASS**: 镜像 `init-pro:v0.3.0-trial-verify` (EMBED=0 缺省; 六 pin 全
+materialized + nfsserve patch applied; Step 21/21), CMD
+`["server","--bind-address","127.0.0.1","--https-listen-port","6443"]`
+(B1-1 loopback 姿态) + ENTRYPOINT `["init-pro"]` + 容器 `--version` smoke
+`init-pro 0.2.0`。tag `v0.3.0-trial` 打在本提交 (收口提交, 工作树 clean);
+tag 后复跑 register 刷新 manifest (on_tag/describe/lock sha) 并以 `--verify`
+复核, 结果记于 tag 注记。
 
 ## Follow-up — 复审收口 r1 (review-closeout): GC 原子 claim / intent / task 协调 + pipeline 翻回 / 提交点 / 保留删除 CAS + apiserver DELETE 全路径 CAS 与 deletionTimestamp 服务端所有权 + kubelet probe 三态 / UID 实例隔离 / workspace I/O 隔离 + golden G60-G66 注册: all-gates PASS (2198/0; golden 97/0; 46 suites / 319 cases; 同代码面清洁 10800 s soak r1 PASS 7/7) (非 sprint; 无 TODO 状态变化; 未提交) (2026-12-01) — 末尾折叠 2026-12-01c review-fix r2 续注 (pipeline finalizer / tag 过渡回滚 / SSA 子资源身份; 实现落盘, all-gates r2 与新清洁 soak PENDING; 本条 r1 证据自 r2 起为旧代码面历史)
 
