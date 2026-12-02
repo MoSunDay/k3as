@@ -3030,7 +3030,7 @@ Building/Publishing/Succeeded/Failed 之外) 的子对象时, 旧逻辑镜像 `B
 不再更新), 而 `create_build` 在 Building 期就盖 `lastBuild`, 失败后仍必须报告一次。
 新测试: `retention/tests/stale_tests.rs` 5 + `reconcile_tests.rs` 5 +
 `unknown_phase_tests.rs` 5 + `plan/tests.rs` 新增 1 (retention 目录 17 → 27); 三项
-**无 e2e 用例** (delivery-e2e 仍 DL1–DL11), canary 专属翻回动态证据仍无。证据: 再评审
+(2026-12-02 trial-closure 注记: 动态 e2e 已补 —— delivery DL12/DL13 + `canary/{flipback,transition}.rs`, 下句「无 e2e 用例」自此为历史口径) 当时 delivery-e2e 仍 DL1–DL11, canary 专属翻回动态证据当时仍无。证据: 再评审
 终版 all-gates (`/tmp/all-gates-review-fixes-final-20261130.log`, 22:52:55 → 23:16:20
 rc=0, RESULT PASS, gates=11 rows=33 fails=0 skips=0): workspace **1984/0/0** (controllers
 lib 258/0), clippy -D warnings PASS, delivery DL1–DL11 PASS; 源码指纹前后
@@ -3047,7 +3047,7 @@ compare-and-delete (Conflict 重读 有界 3, NotFound 幂等, 无 RV 保留) �
 `spec.image.tag` 被操作员翻走后, 已排队的 pending promotion **不再应用** (`promotion_matches_spec`); 弃置发布经 `supersede_release`
 走与 abort/rollback 相同的提交点一次性 回收 (身份解析见 Q58 注记); `spec.release` 被移除 → `abandon_release` 直接提升。(3) **提交点**
 (`commit.rs` / `repair.rs`): 外部副作用前先 CAS 提交 `status.pending` marker 并重读证明快照仍 当前, 崩溃后 `resume_pending` 从 marker
-续做。**无翻回动态 e2e** (delivery-e2e 仍 DL1–DL11; 翻回 / supersede / identity sweep = 单测 + 静态复核)。 r1 证据 (**旧代码面历史**,
+续做。(2026-12-02 trial-closure 注记: 翻回动态 e2e 已落地 —— DL12/DL13 + `canary/{flipback,transition}.rs`; 下句「无翻回动态 e2e」自此为历史口径) 当时 delivery-e2e 仍 DL1–DL11, 翻回 / supersede / identity sweep = 单测 + 静态复核。 r1 证据 (**旧代码面历史**,
 不迁移到 r2): all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 rc=0, RESULT
 PASS, workspace **2198/0/0**; 指纹 `c2087720…` 前后一致; 宿主 49 窗口 `external_heavy_io=none`) + 同代码面清洁 10800 s soak
 r1 PASS 7/7 (07:56:46 → 10:56:46 +08, 568 次 bump → 10 Build children / `observedTag=b8506` 重启存活; 见 Q33 注记)。

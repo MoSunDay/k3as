@@ -148,7 +148,8 @@ port-forward — the relay is logs/exec only (documented Q31 deviation).
   then ~937 (the Sprint 18 bump was +3 status tests for
   podIP/podIPs/hostIP) — superseded. Latest recorded (2026-12-01
   review-closeout all-gates r1 — **r1 code face**, old-code-face history
-  since the 2026-12-01c review-fix r2, whose all-gates run is PENDING):
+  since the 2026-12-01c review-fix r2; superseded by the 2026-12-02
+  trial-closure face — fresh workspace tally in `plans/init-pro/index.md`):
   kubelet lib **510 passed / 0 failed** inside the workspace **2198 passed
   / 0 failed / 0 ignored** run (details in the last bullet below).
 - Golden G25 — 3 assertions: pod Running+Ready on the agent node;
@@ -156,7 +157,8 @@ port-forward — the relay is logs/exec only (documented Q31 deviation).
   sandboxes. Gated on the vendor bundle + `cc`, SKIPs otherwise.
 - 2026-12-01 review-closeout all-gates (**r1 code face — old-code-face
   history since the 2026-12-01c review-fix r2**; the r2 all-gates run and a
-  new clean soak are PENDING, no r2 PASS is claimed; see the
+  r2 face is committed (24a79ee); the 2026-12-02 trial-closure face carries
+  the fresh evidence; see the
   `plans/init-pro/index.md` 2026-12-01c entry): kubelet lib **510/0** inside
   the workspace 2198/0/0 run (`/tmp/all-gates-review-closeout-r1.log`, rc
   0, gate dir `/tmp/init-pro-all-gates.uBfFFd`, 06:55:35 -> 07:19:58);

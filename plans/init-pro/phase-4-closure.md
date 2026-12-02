@@ -532,7 +532,7 @@ load average 178.14/204.77/215.00 + `/root/opencoder` 外部
   reconcile 翻回两例)。定向跑 `/tmp/r1-retention-tests-20261129.log` 17/17 但早于
   一行 clippy 修复 → **当前树执行证据 = 终版 all-gates**: controllers 227/0 含
   全部 17 个 retention 测试 (plan_tests 10 + reconcile_tests 5 + flip_tests 2),
-  workspace 1878/0/0, delivery-e2e DL1–DL11 PASS。canary 无专属翻回动态证据 (终版亦然)。
+  workspace 1878/0/0, delivery-e2e DL1–DL11 PASS。canary 专属翻回动态证据当时无 (2026-12-02 trial-closure 已补: DL12/DL13 + canary flipback/transition 动态组)。
 - **G61 — golden OrderedReady never-ready latch** (`workloads.sh`): PASS 原条件
   可被 Pending 无沙箱的 `g61-sts-0` 空通过 (既存条件, 本次闭环)。新增
   `WL61_NEVER_READY` latch, PASS 需曾观测 `g61-sts-0 Running False `; POST /
@@ -592,7 +592,7 @@ decisions.md 仅在 Q20/Q56/Q59/Q63 末尾追加 as-built 注记; 未提交工�
   删除), 相等则从 fresh 对象重算; (b) 非 converged 持未知 Build phase 子对象 →
   一次终态稳定 `Failed/InvalidBuildPhase` (`hold_invalid_child`; §16 残留 (b) 闭环);
   (c) `BuildFailed` 报告门控 = phase Failed ∧ `lastBuild.name` 同 ∧ `Ready=False/
-  BuildFailed` 条件。retention 目录测试 17 → 27 (+ `plan/tests.rs` 1); **三项无 e2e**, delivery-e2e 仍 DL1–DL11。
+  BuildFailed` 条件。retention 目录测试 17 → 27 (+ `plan/tests.rs` 1); 三项当时无 e2e (2026-12-02 trial-closure 注记: delivery-e2e 现为 DL1–DL13, retention 侧仍单测口径)。
 - **GC LIST-RV CAS + informer pre-apply Orphan 意图 (T3.1b/Q20)** — `Client::
   delete_if_revision` → `store.delete(key, Some(rv))`: Conflict/NotFound 良性跳过,
   无 RV 的 listed 对象保留, 永不盲删, per-dependent 错误隔离; `informer.rs`
@@ -719,7 +719,7 @@ review-fix r2 起, 本节 all-gates r1 / soak r1 / 指纹 `c2087720…` `1351559
   (identity 标签 + ownerReference, 优先于改名 spec) → spec 恢复, 收尾 identity sweep 回收仍引用已删
   Service 的 split; 无法归属 → `Failed/ReleaseIdentityAmbiguous` fail-closed, 永不按裸名删; (d) 提交点
   `commit.rs` / `repair.rs`: 外部副作用前先 CAS 提交 `status.pending` marker 并重读证明快照当前, 崩溃由
-  `resume_pending` 续做。**无翻回动态 e2e** (delivery-e2e 仍 DL1–DL11; 翻回 / supersede / identity sweep 仅单测 + 静态复核)。
+  `resume_pending` 续做。翻回动态 e2e 当时无 (delivery-e2e 当时 DL1–DL11; 2026-12-02 trial-closure 落地 DL12/DL13 + canary flipback/transition 动态组)。
 - **apiserver 写路径 CAS / 所有权 / dryRun (T1.2/Q59; T4.5/Q65 A8)** — DELETE 一律 CAS: 无调用方 RV 时以
   fresh 读 revision 作 CAS (软删戳 / 剥 marker / 硬删), 丢 CAS 后重读重判模式, 有界
   `MAX_DELETE_RETRIES = 3` (耗尽 409), **不再有无条件删除** (订正 §17「省略/空串仍无条件删除」为当时口径);
