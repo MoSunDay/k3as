@@ -4,7 +4,7 @@
 
 `cases.toml` is the SSOT for the e2e battery layout; the suites live one file
 per layer in `cases.d/` (`l0-foundation` ... `l8-delivery`, plus
-`xc-longrun`). Current inventory: **46 suites / 319 case ids over layers
+`xc-longrun`). Current inventory: **46 suites / 321 case ids over layers
 L0-L9** -- 22 `battery` rows, 15 `golden` shards (84 case ids), 4 `gate`, 1
 `ci`, 1 `manual`, 3 `tool`. (A grep for `G`-prefixed ids over the registry
 finds 96: the 84 golden shard ids + the 5 golden harness ids G01-G05 + the
@@ -276,7 +276,14 @@ agent:
   suites inside it, serially** -- as root, e.g.
   `unshare --net --mount --pid --fork --mount-proc`, then `ip link set lo up`
   first: nearly every suite's apiserver binds `127.0.0.1` and the Router
-  aliases VIPs on `lo`, both of which need a live loopback. A fresh netns
+  aliases VIPs on `lo`, both of which need a live loopback. The namespace
+  also needs a default interface, or flanneld crash-loops (`Failed to find
+  any valid interface to use: failed to get default interface` -> node
+  `NetworkUnavailable=True (FlannelExited)` -> RunPodSandbox fails -> the
+  G25/G26 rows FAIL). The registered recipe therefore continues:
+  `ip link add dummy0 type dummy && ip addr add 10.99.0.1/24 dev dummy0 &&
+  ip link set dummy0 up && ip route add default via 10.99.0.1` -- a
+  `lo`-only netns is NOT sufficient for the agent suites. A fresh netns
   has no `cni0`, so the foreign-cni0 SKIP cannot fire (the remaining
   preconditions are the suite's own: vendor bundle, `cc`, `/dev/net/tun`,
   ...), and the CNI devices, VIP aliases and iptables state stay inside the

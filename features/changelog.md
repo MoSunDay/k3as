@@ -4,23 +4,21 @@ Feature-centric deltas, reverse chronological. NOT a duplicate of
 `CHANGELOG.md` (which is sprint-centric with auditable test counts); this
 ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
 
-- e2e-gates / golden (review-closeout r1 evidence, 2026-12-01): all-gates on the
-  review-closeout r1 code face — old-code-face history since the 2026-12-01c review-fix
-  r2 (pipeline finalizer / tag-transition rollback / SSA subresource identity landed,
-  uncommitted; the r2 all-gates run and a new clean 10800 s soak are PENDING, no
-  r2 PASS claimed; log `/tmp/all-gates-review-closeout-r1.log`, rc file 0, gate dir
-  `/tmp/init-pro-all-gates.uBfFFd/`, 06:55:35 -> 07:19:58): RESULT PASS, gates=11
-  rows=33 fails=0 skips=0; tests 2198/0/0 (controllers lib 315/0, kubelet lib
-  510/0, apiserver lib 144/0); fmt/build/clippy/ unsafe-audit/engine-singlethread
-  PASS; golden 97 OK / 0 FAIL (`SKIP g24` best-effort); domain battery 22/22 (the
-  soak row is a 46 s smoke 7/7, NOT a 10800 s acceptance); coverage 46 suites
-  / 319 cases / 0 uncovered; flag parity 32/32. Source fingerprint `c2087720…`
-  identical before/after (tested code window only); binary after the gate SHA256
-  `ec9cd211…`. Host: 49 monitor windows all `external_heavy_io=none` (seen=0);
-  `cni0` + routes identical; iptables identical except generated timestamps.
-  Case-level SKIPs unchanged: g24, battery R7 containerd leg, F7/F8 remote node.
+- e2e-gates / golden (trial-closure face evidence, 2026-12-03): all-gates on the committed
+  trial-closure face 1b4b5f6 (B1-6 = test/script-only; binary bit-identical to the 691b904
+  B1-hardening face; docs-only commits after; binary SHA256 56600e12…0154 (full sha in CHANGELOG),
+  `init-pro 0.2.0`): RESULT PASS, gates=11 rows=33 fails=0, skips=0 (row-level pass-with-skip x3:
+  g24/R7/F7-F8); tests 2308/0/0 (log /tmp/all-gates-closure-r4.log, rc 0,
+  gate dir /tmp/init-pro-all-gates.PT2kGD); fmt/build/clippy/unsafe-audit/engine-singlethread PASS;
+  golden 97 OK / 0 FAIL; domain battery 22/22 rows PASS (soak row = 45 s smoke 7/7, NOT a
+  10800 s acceptance); coverage 46 suites / 321 cases / 0 uncovered (DL1-DL13 + the canary
+  flipback/transition dynamic groups registered 2026-12-02); flag parity 32/32. Face batch =
+  B1-1..B1-6 (canary DL12/DL13 e2e 6/6, release-verify, Dockerfile CMD, LICENSE+URL, TLC-8
+  truth-alignment, Q67/Q68 posture, face-determinism hardening; details in CHANGELOG.md). The
+  face runs inside a fresh `unshare --net --mount --pid --fork --mount-proc` netns (one host one
+  agent, Q64; e2e/README.md). Count trail: 1984 -> 2198 (r1) -> 2305 (r2, no log) -> 2308 (this face).
 - soak (long-run; 2026-12-01; review-closeout r1 code face — old-code-face history since
-  the 2026-12-01c review-fix r2, whose clean soak is PENDING): **clean 10800 s soak r1
+  the 2026-12-01c review-fix r2; the trial-face soak is the 2026-12-02 top bullet): **clean 10800 s soak r1
   PASS 7/7**; log `/tmp/soak-review-closeout-clean-10800-r1.log`, rc 0; 07:56:46+08:00
   -> 10:56:46+08:00; binary `ec9cd211…` == the all-gates r1 gate binary, before = after;
   SK2 8516 iterations ERRS=0; SK3 RSS 49/136/115M < 209M bound; 359 monitor windows zero
@@ -42,14 +40,14 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
 - delivery-plane (T8.3/T8.5, Q56/Q58): review-closeout (2026-12-01; as-built only) — commit-point / repair / retention / canary: a pending promotion marker a tag flip-back
   leaves behind is SUPERSEDED, never applied; pending-promotion/spec interleavings and promote/abort are CAS; retention re-GETs fresh and deletes by UID/RV; auxiliary GC never
   blocks the main flow. Release names are pinned in `status.rollout` and the marker, so deletion/rename cannot strand an old split or children; a legacy identityless multi-child
-  rollout fails closed with `ReleaseIdentityAmbiguous`. Evidence: unit/deterministic interleaving only for the new flip-back paths — NO dynamic canary flip-back e2e claimed.
-  **review-fix r2 addendum (2026-12-01c; as-built, uncommitted; r2 all-gates + clean soak PENDING, no r2 PASS claimed)**: `roll` adds finalizer `init-pro.io/canary-cleanup`
+  rollout fails closed with `ReleaseIdentityAmbiguous`. Evidence: unit/deterministic interleaving for the flip-back paths; dynamic canary flip-back/transition e2e landed 2026-12-02 (DL12/DL13 + `canary/{flipback,transition}.rs`).
+  **review-fix r2 addendum (2026-12-01c; as-built; r2 face committed 24a79ee, commit-claim 2305/0, no preserved log; trial-face evidence = 2026-12-02 top bullet)**: `roll` adds finalizer `init-pro.io/canary-cleanup`
   (`pipeline/finalizer.rs`) before the first canary child; its DELETE turns `Terminating` and `canary::cleanup_on_delete` (`canary/teardown.rs`) settles it: resume `status.pending`
   → CAS `Aborted` + rollback marker unless the owned child/split is stable → apply → clear → `finalize` drops only its own finalizer (external finalizers kept) → RV-CAS
   `delete_if_revision` (Conflict requeue / NotFound idempotent / crash-resumable); plane disabled → stays Terminating, nobody resets TrafficSplit. A tag transition on an in-flight
   release (`transition_needed` / `rollback_transition`) rolls back through the abort commit point first (`RolledBack` condition; spec tag not observed). Same batch registers the
   `splitReset` marker (`commit::PENDING_SPLIT_RESET`), previously absent from the SSOT but already in the tree. Regressions `repair/tests` delete 7 / finalize 4 / transition 4 +
-  `zero_tests` finalizer 1 + splitReset 2 + `finalizer.rs` 2; still NO dynamic flip-back / transition / deletion e2e (DL1-DL11). Full text: `plans/init-pro/index.md` 2026-12-01c entry.
+  `zero_tests` finalizer 1 + splitReset 2 + `finalizer.rs` 2; flip-back/transition dynamic e2e landed 2026-12-02 (DL12/DL13 + `canary/{flipback,transition}.rs`); deletion e2e still none (inventory DL1-DL13). Full text: `plans/init-pro/index.md` 2026-12-01c entry.
 - apiserver (T1.2, Q10): review-closeout (2026-12-01; as-built only) — all DELETE paths are CAS (RV-less = bounded
   fresh-read retry); a soft/orphan/finalizer failure never clears the tunnel; finalizer re-add is protected;
   `deletionTimestamp` is server-owned across PUT/PATCH/POST/SSA (no add/clear/mutate/null resurrection); UID
@@ -131,7 +129,7 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   `retention/tests/stale_tests.rs` 5, `reconcile_tests.rs` 5,
   `unknown_phase_tests.rs` 5, `plan/tests.rs` +1 (retention dir now 27:
   plan 10 / flip 2 / reconcile 5 / stale 5 / unknown_phase 5).
-  Unit/EmbeddedStorage level only — delivery-e2e is still DL1-DL11.
+  Unit/EmbeddedStorage level only — delivery-e2e carried DL12/DL13 since 2026-12-02.
 - controllers (T3.1b, Q20): review-fix follow-up (2026-11-30) — **GC
   delete is a CAS against the revision THIS pass listed**
   (`Client::delete_if_revision` -> `store.delete(key, Some(rv))`):
@@ -187,7 +185,7 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   NOT clean (external sqlite in the host monitor); correctness evidence only.
   Case-level SKIPs g24 / R7 / F7/F8. The then-open items are historical: the clean
   10800 s soak was later the review-closeout r1 PASS (top; itself old-code-face
-  history since the 2026-12-01c review-fix r2 — r2 clean soak PENDING); real
+  history since the 2026-12-01c review-fix r2 — r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet)); real
   R7 / F7/F8 / two-node / GPU / INF6 / canary flip-back evidence remain absent.
 - delivery-plane (T8.3, Q56): review blocker **R1** (2026-11-29; landed,
   verified in the R1/G61-round all-gates run — 1878/0, retention tests
@@ -247,7 +245,7 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   correctness evidence only — not clean/perf/long-run evidence, the 45 s
   soak is gate smoke, and the 10800 s RSS defect stayed OPEN at that time
   (no final long-run GO then; true before the 2026-12-01 clean-r4 PASS, HISTORY
-  bullet above; the review-closeout r1 soak PASS top bullet is itself old-code-face history since the 2026-12-01c review-fix r2 -- r2 clean soak PENDING; acceptance blocker only). An earlier attempt the same day
+  bullet above; the review-closeout r1 soak PASS top bullet is itself old-code-face history since the 2026-12-01c review-fix r2 -- r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet); acceptance blocker only). An earlier attempt the same day
   (`/tmp/all-gates-r1-g61-20261129.log`, 18:23:33 -> 19:00:45, rc=1) had
   tests/golden/battery green but FAILED only clippy on one unused `sp` in a
   controllers lib test — a FAIL diagnostic, fixed, then re-run.
@@ -290,7 +288,7 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   `6aa838f7…` before = after. NOT clean (external cargo/rustc in 37 of 49
   monitor windows); correctness evidence only. The soak row is the 45 s
   gate smoke; no clean 10800 s soak then (the historical r4 and the
-  review-closeout r1 PASS are above -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING), r3 stays a contaminated diagnostic FAIL; no
+  review-closeout r1 PASS are above -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet)), r3 stays a contaminated diagnostic FAIL; no
   real R7 / F7/F8 / acceptance-2node / real GPU / INF6.
 - e2e-gates (HISTORY — post-review v6 evidence, 2026-11-29): all-gates on
   the post-review tree (`/tmp/all-gates-post-review-final-v6.log`, gate dir
@@ -318,7 +316,7 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   FAIL 53/217/200M). r1/r2 were aborted on sight of external compilers.
   The clean 10800 s acceptance was still blocked / not obtained at that
   time and code face (true before the 2026-12-01 clean-r4 PASS 7/7, HISTORY
-  bullet above; the review-closeout r1 soak PASS top bullet -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING -- closed ONLY this acceptance blocker -- no heap root-cause
+  bullet above; the review-closeout r1 soak PASS top bullet -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet) -- closed ONLY this acceptance blocker -- no heap root-cause
   fix); the R1/G61 all-gates and the 2026-11-30 all-gates each ran only
   the 45 s gate smoke and did not change this).
 
@@ -390,13 +388,13 @@ ties changes to feature cards. Detailed per-sprint history: `CHANGELOG.md`.
   assertion lines / 0 FAIL over 89 distinct G ids, battery 8.1-8.22 all
   PASS (R7 `crictl not on PATH` and F7/F8 two-node are registered
   case-level SKIPs). The 10800 s RSS defect stayed OPEN at that time (true
-  before the 2026-12-01 clean-r4 PASS, HISTORY bullet above; the review-closeout r1 soak PASS top bullet -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING -- closed this acceptance blocker only); a
+  before the 2026-12-01 clean-r4 PASS, HISTORY bullet above; the review-closeout r1 soak PASS top bullet -- itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet) -- closed this acceptance blocker only); a
   passing 45 s soak row is a gate smoke test only. A separate 1200 s high-rate run
   on the final working tree (`SOAK_ITER_SLEEP=0.02 SOAK_WATCH=1`, same isolation,
   `/tmp/soak-final-code-1200.log`) PASSed SK1-SK7 (3761 iterations, ERRS=0, RSS
   67M -> 140M peak, restart survival observedTag=b3751) -- a diagnostic profile,
   NOT 10800 s normal-speed evidence; the 10800 s re-run was still required at that
-  time and has since been satisfied by the 2026-12-01 clean-r4 PASS (HISTORY bullet above; the review-closeout r1 soak PASS top bullet is itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING); a
+  time and has since been satisfied by the 2026-12-01 clean-r4 PASS (HISTORY bullet above; the review-closeout r1 soak PASS top bullet is itself old-code-face history since the 2026-12-01c review-fix r2, r2 clean soak PENDING then; superseded by the 2026-12-02 trial-closure face (top bullet)); a
   heap profile remains untaken / root cause unclaimed (CHANGELOG same-day entry).
 - builtin-engine (T4.13 I6): non-sprint follow-up (2026-11-28) — I6 gets
   diagnostics ONLY (max observed restartCount, both Pod statuses, first

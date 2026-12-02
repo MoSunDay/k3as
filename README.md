@@ -71,7 +71,7 @@ progress** — the `storage` crate landed (T2.1) and the apiserver now serves
 > **T0.6 (golden conformance)** is a merge gate, not a node: every TODO must
 > keep it green. See [`plans/init-pro/index.md`](plans/init-pro/index.md) for
 > the authoritative SSOT and [`CHANGELOG.md`](CHANGELOG.md) for per-sprint
-> retrospectives (326 tests passing, 0 failing; golden harness 12/12).
+> retrospectives (2308 tests passing, 0 failing; golden harness 12/12).
 
 Today the server is a **functional data plane**: API discovery + REST CRUD
 (create/list/get/replace/delete/patch) + a chunked watch stream, all backed by
@@ -98,7 +98,7 @@ target/debug/init-pro agent --help                   # agent subcommand
 ### Verify the build
 
 ```bash
-cargo test  --workspace --locked                       # 326 tests
+cargo test  --workspace --locked                       # 2308 tests
 cargo clippy --workspace --all-targets -- -D warnings  # zero warnings
 cargo fmt   --all --check                              # clean
 ```

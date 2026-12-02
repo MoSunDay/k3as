@@ -70,9 +70,12 @@ namespace drain/finalize), G60-G63 (`golden:workloads`: StatefulSet
 ordinals, the G61 OrderedReady latch, DaemonSet pin, Node deletion) and
 G64-G66 (`golden:cronworkflows`, T7.3 Scope C). Latest recorded workspace
 tally (review-closeout **r1 code face** — old-code-face history since the
-2026-12-01c review-fix r2; the r2 all-gates run is PENDING, see the
-`plans/init-pro/index.md` 2026-12-01c entry): **2198 passed / 0 failed /
-0 ignored** (2026-12-01 review-closeout all-gates r1, detailed below).
+2026-12-01c review-fix r2; superseded by the 2026-12-02 trial-closure face — see the
+`plans/init-pro/index.md` 2026-12-01c entry and the 2026-12-02 entry): **2198 passed / 0 failed /
+0 ignored** (2026-12-01 review-closeout all-gates r1, detailed below). Trial-closure face
+(2026-12-02): workspace **2308 passed / 0 failed / 0 ignored** — adds the
+`canary/{flipback,transition}.rs` dynamic groups (+3) on the committed trial face
+(all-gates r4 PASS on face 1b4b5f6, 2026-12-03: /tmp/all-gates-closure-r4.log, gate dir /tmp/init-pro-all-gates.PT2kGD).
 SSOT: `plans/init-pro/index.md` (T3.1 done).
 
 2026-11-30 follow-up gate (isolated all-gates, RESULT PASS 11/33/0; log
@@ -90,8 +93,8 @@ log `/tmp/all-gates-review-closeout-r1.log`, rc 0, gate dir
 `/tmp/init-pro-all-gates.uBfFFd`, 06:55:35 -> 07:19:58; **r1 code face —
 old-code-face history since the 2026-12-01c review-fix r2** (pipeline
 finalizer / tag-transition rollback / SSA subresource identity landed
-uncommitted; the r2 all-gates run and a new clean soak are PENDING, no r2
-PASS is claimed; `plans/init-pro/index.md` 2026-12-01c entry)): workspace
+committed as 24a79ee (commit-claim 2305/0, no preserved log); the 2026-12-02
+trial-closure face carries the fresh evidence; `plans/init-pro/index.md` 2026-12-01c entry)): workspace
 2198/0/0, controllers lib 315/0, golden 97/0 with G21 (GC cascade) OK
 (`SKIP g24` best-effort), coverage 46 suites / 319 cases / 0 uncovered
 (gate 9 `--logs` log-checks only the battery / golden rows — 15 golden

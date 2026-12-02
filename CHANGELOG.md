@@ -7,6 +7,141 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## Follow-up — 试用收口 (trial-closure): B0 证据/口径收口 + B1 试用加固: 动态 canary 翻回/过渡 e2e (DL12/DL13) + release-verify 注册门 + Dockerfile/License 收口 + TLC-8 README 真相对齐 + Q67/Q68 试用口径三件套 + all-gates face (2308/0; golden 97 OK; 46 suites / 321 cases) (非 sprint; T3.4 abandoned (user-adjudicated, Q67); 试用姿态 v0.3.0-trial) (2026-12-02)
+
+**Goal:** 登记 v0.3.0-trial 收尾批次 (B0 证据/口径 + B1 试用加固), 冻结试用姿态:
+T3.4 由用户裁决改判 `abandoned` (Q67, closable 54 → 53), R7 / F7-F8 / netpol 全组 /
+acceptance-2node 四项登记为 Q68 豁免 SKIP (豁免只覆盖重跑时机, 缺口仍登记在案,
+general-production Gate 2 不豁免)。无新 TODO、无新 Q 之外的语义变化; 试用发布红线:
+soak SK3 FAIL 不打 tag; 任一 gate FAIL 不发布; 沙箱/鉴权回归立即阻断。
+
+**代码面 (B1):** (1) **B1-3 动态 canary e2e** —— delivery-e2e 新增 DL12
+(`tag_flip_back_mid_soak_rolls_back_canary_and_keeps_observed_tag` +
+`abort_mid_soak_flips_traffic_back_to_stable_and_stays_settled`, `canary/flipback.rs`) 与
+DL13 (`tag_transition_mid_soak_supersedes_canary`, `canary/transition.rs`); canary.rs 429 行 +
+canary/release.rs 243 行; 6/6 稳定; `e2e/cases.d/l8-delivery.toml` → DL1–DL13 (46 suites /
+321 cases)。(2) **B1-2 `scripts/release-verify.sh`** —— build/verify/skip-build 三模式发布注册门,
+link_repos 只读核对, 篡改即失败 (dev-face 二进制以 `--skip-build` 注册, 跳过 pin 树核验;
+pin 树 verify-only 红线不变)。(3) **B1-1** Dockerfile CMD → `127.0.0.1` (与二进制缺省
+`--bind-address 127.0.0.1` 对齐)。(4) **B1-5** 根 `LICENSE` (Apache-2.0) + workspace
+`repository` 字段。(5) **B1-6 (r3 后追加) 面跑确定性加固** (`1b4b5f6`, 纯测试/脚本):
+kubelet 沙箱 IO-pool 测试的进程级共享门 (`io_test_serial`, 38 用例全串行 —— IO-pool
+上限 `MAX_WORKSPACE_IN_FLIGHT`/`MAX_STAGE_IN_FLIGHT = 8` (Q63) 下并行测试线程的
+parked worker 可使无关用例首次派发被 `Refused(Saturated)` 拒绝, 且单点失败泄漏
+parked worker 形成级联) + 预算放宽 (300 ms / 60 ms → 2 s; 该预算同时是 wedge 超时与
+活成功路径预算, 16 线程并行测试 CPU 争用下曾以 `WorkspaceIOTimeout` 过期) +
+`builtin-image-lib.sh` 启动等待帽 10 s/30 s → 30 s/90 s (busy-host 冷启动;
+r3 "agent restart never came up")。生产路径零改动 (`#[cfg(test)]` 模块 + 脚本帽;
+scheduler/kubelet 生产代码/sandbox/router 零触碰)。
+
+**文档面:** TLC-8 README/README_zh Router 段落真相对齐 (Q32/Q38; CLI about 字符串同步);
+B1-4 `docs/trial-deploy-baseline.md` (146 行) + `docs/release-notes-v0.3.0-trial.md` (证据占位);
+e2e/README.md Q68 豁免 SKIP 台账 + netns 运行配方; agents.md 漂移监视刷新 (53 closable;
+TLC-8 已解决); index.md / decisions.md / phase-4-closure.md (恒 800 行) / features/* 同批
+口径收口 (DL1–DL11 → DL1–DL13 订正; 319 → 321; r2「PENDING」口径改为试用面接管)。
+
+**Q67/Q68 (decisions.md):** Q67 = 试用口径: 单租户内网试用发布 `v0.3.0-trial`,
+T3.4 (HA multi-server) `abandoned (user-adjudicated)`; Q68 = 上述四项豁免 SKIP
+(R7 / F7-F8 / netpol 全组 / acceptance-2node; 仅重跑时机豁免)。
+
+**B0-4 可审计测试计数轨迹:** 1984 (2026-11-30 再评审 III all-gates, 日志在案) → 2198
+(2026-12-01 review-closeout r1, `/tmp/all-gates-review-closeout-r1.log`) → 2305
+(r2 面 @24a79ee 提交声明, **无留存日志, 不可复核**) → **2308** (本试用面, 日志在案)。
+历史简报中的「+84」不可复现, 以本轨迹登记替代; 2308 = 2305 + B1-3 的 3 个动态用例。
+
+**分诊记录 (首次面跑 FAIL → 复判为宿主负载计时 flake):** 首跑
+(/tmp/all-gates-trial-closure.log, gate 目录 /tmp/init-pro-all-gates.0aFw7h) RESULT FAIL (4 gates: golden G23 extender placement /
+builtin-hostroot I6+H8 / sandbox SA1a / coverage 派生) —— 与二进制指纹 56600e12…0154 同面,
+分诊: (a) 该批次 diff 无生产代码; (b) 宿主 15 分钟负载均值 47.35 (峰值 125–250, 外部会话
+cargo 作业) 与三个失败面的硬编码计时窗 (G23 6 s 启动等待 + 20 s 排位轮询; I6 30 s
+restartCount≥2 轮询; SA1a 40 s Succeeded 轮询 vs 31.77 s 隔离 I/O worker 启动) 吻合;
+(c) 同机低负载 (≈5) 复跑三面全绿: golden 75/0 (G23 OK), sandbox 38/0 (SA1a OK),
+builtin-hostroot PASS (I6/H8 OK); (d) 失败跑内沙箱遏制/鉴权面 SA2–SA9h 全绿 —— 红线 (3)
+未触发。G23 的证据文件为 suite 自清理的 mktemp (post-hoc 不可读, 已在此登记)。
+
+**netns 配方与挂起证据 (收口面 r1, lo-only, 已被终面取代):** 终面前的准备跑 r1
+(单元 `init-pro-allgates-closure`, 日志 `/tmp/all-gates-closure-r1.log`, 逐行快照
+`/tmp/allgates-closure-r1-rows.txt`, gate 目录 `/tmp/init-pro-all-gates.WTF4sU`,
+KEEP_LOGS) 揭示 **lo-only netns 不足**: flanneld 需要 default interface ——
+`Failed to find any valid interface to use: failed to get default interface` →
+node `NetworkUnavailable=True (FlannelExited)` → RunPodSandbox 失败 → agent 节点
+suite 全 FAIL (G25a/b, G26a-d, G29, G30, G60, G61; G23/G24 照常 OK, 其余面正常)。
+注册配方 (e2e/README.md 指南节已同步): `unshare --net --mount --pid --fork
+--mount-proc --propagation private` + `lo up` + **`dummy0 10.99.0.1/24` +
+default route via 10.99.0.1**; 配方单独验证: dummy0 netns 内独立
+golden-conformance **97 OK / 0 FAIL** ("ALL golden conformance checks passed",
+日志 `/tmp/golden-dummy0-test.log`), G25a-d/G26a-d 全 OK。r1 还挂起在
+engine-selftest E11 (挂起证据 `/tmp/all-gates-closure-r1.hang-evidence.txt`):
+根因已隔离 —— util-linux 2.37.2 的 `unshare --fork` 给 fork 子进程遗留
+`SigIgn=0x5006 {INT,QUIT,PIPE,TERM}` (探针: `unshare --pid --fork /bin/grep`
+即复现; 无 `--fork` 不复现; systemd-run 子进程仅忽略 SIGPIPE), POSIX 禁止
+非交互 shell trap 一个继承自忽略的信号 → busybox sh 的 `trap "exit 7" TERM`
+永不安装 → E11 的 `kill -15` 被丢弃 → 无超时 `wait` 永久挂起 (E10 SIGKILL
+不可忽略故通过)。已注册的 soak 隔离模式 `env --default-signal` (被忽略信号
+复位为 SIG_DFL) 即为配方级解法; 终面 = 同配方 + `env --default-signal` +
+显式 PATH/HOME。r1 gates 1–6 全绿 (含 `cargo test totals: 2308 passed / 0
+failed / 0 ignored`, 与 2308 计数二次吻合), gate 7 golden 80/14, 8.4 起挂起,
+无 RESULT 行 —— 按「被终面取代」登记。另: systemd-run 不继承 shell profile
+→ 必须显式导出 PATH/HOME (r1 attempt-1 与终面 attempt-1 均死于 `cargo:
+未找到命令`)。
+
+**终面前跑 r2 (同配方 dummy0 + default-signal + PATH, load 9–30, 被终面取代):**
+r2 (单元 `init-pro-allgates-closure2`, 日志 `/tmp/all-gates-closure-r2.log`, gate
+目录 `/tmp/init-pro-all-gates.oIT1zh`, KEEP_LOGS) RESULT FAIL (5 gates, 全部 battery
+行): gates 1–7 + 8.1–8.13 + 8.17 + 8.19–8.21 + 9/10 全绿 —— `cargo test totals:
+2308 passed / 0 failed` (第三次独立吻合), golden **97/0** ("ALL golden conformance
+checks passed"; 1 SKIP = g24 sandbox smoke, netns 内嵌 registry 预检不可达 —— 配方性
+SKIP, 计入台账), clippy/fmt/unsafe-audit/engine-singlethread PASS, delivery
+DL1–DL13 / sandbox SA / agent-exec (511 s) / durability / registry / anyhome 全 PASS。
+5 个 FAIL 全部为宿主负载族 (load 9–30, 外部会话 rustc/clippy/node 作业): 8.14
+service-traffic + 8.15 flannel + 8.16 netpol 同签名 **"containerd never healthy"**
+(agent 侧 containerd staging/启动超 30 s 等待帽; 与 G25 同路径在低负载下 1.7–4.5 s
+即 healthy), 8.18 builtin-hostroot I6+H8 (restartCount 冻在 1, 30 s 窗口; 与首跑
+同族, 独立低负载复跑曾 PASS), 8.22 soak 烟测 SK2 churn ERRS=3/28 (`api error ->
+000` 连接失败, SK3–SK7 全 OK; 注册清洁 soak 8516 迭代 ERRS=0)。净命名空间下
+service-traffic / flannel / netpol **首次真正执行** (宿主面因 foreign-cni0 SKIP;
+Q68 豁免只覆盖重跑时机) —— 终面在低负载窗口重跑 (r3)。
+
+**终面前跑 r3 (face ec125bb, 低负载 load≈5, 被 B1-6 + r4 取代):** r3 (单元
+`init-pro-allgates-closure3`, 日志
+`/tmp/all-gates-closure-r3.log`, gate 目录 `/tmp/init-pro-all-gates.PscwiK`)
+RESULT FAIL (2 gates) —— 首次在**低负载**下暴露出两个非负载族缺陷: gate 3
+`cargo test` 4 failed (exit 101, 1829 passed —— 同一二进制后续用例中止): kubelet
+沙箱 IO-pool 测试的**进程级池容量竞态** (详见 B1-6), 与 8.18
+builtin-hostroot-e2e "agent restart never came up" (30 s 启动帽在低负载下仍超限,
+agent 日志尾停在 `auto-detected --node-ip` —— 启动路径慢, 非崩溃)。二者均由 B1-6
+(`1b4b5f6`) 修复并单独验证 (cargo test -p kubelet 8/8 稳定; hostroot H1-H8 +
+HD1-HD5 在注册 netns 配方内独立全绿, 32 OK)。**收口面顺延为 `1b4b5f6` + docs-only
+工作树, 终面 = r4。**
+
+**证据 (收口面 all-gates, 隔离 netns):** r4 `RESULT: PASS` (2026-12-03 01:33–02:13,
+墙钟 ~40 min, 负载 4.56 启动 / 3–5 运行中)。面 = `1b4b5f6` + docs-only 工作树; 二进制
+指纹 `56600e1256112ae4d223191a6f77dbf88c6f356863e037178276a05c366b0154` (debug build, 1,040,290,424 B; docs-only 工作树不改变指纹)。单元
+`init-pro-allgates-closure4`; 日志 `/tmp/all-gates-closure-r4.log`; gate 目录
+`/tmp/init-pro-all-gates.PT2kGD` (31 份 gate 日志)。totals: gates=11 / rows=33 /
+fails=0 / skips=0; cargo test 2308/0/0 (B0-4 轨迹第 4 次独立确认); golden 97/0
+("ALL golden conformance checks passed"); e2e battery 22/22 全 PASS —— 含 8.14
+service-traffic (ST1-ST6, 51 s) / 8.15 flannel (F1-F5, 45 s) / 8.16 netpol 全组
+(49 s) 的隔离 netns 首次真实执行, 8.18 builtin-hostroot (375 s), 8.22 soak-smoke
+(SK2 37 iters, ERRS=0); coverage PASS (46 suites / battery 22 scripts parity /
+0 uncovered)。pass-with-SKIP ×3 (Q68 豁免口径): g24 sandbox-smoke (netns registry
+preflight) / R7 containerd pull leg / F7-F8 (需 FLANNEL_E2E_REMOTE_NODE)。r1 hang
+根因 (util-linux 2.37.2 `unshare --fork` 子进程 SigIgn=0x5006 遗留) 由
+`env --default-signal` 配方级化解, E11 于 r2/r3/r4 三次独立通过。
+
+**证据 (清洁 10800 s soak):** PENDING —— 于本 docs 批次提交后在注册 netns 配方内
+执行 (`SOAK_SECONDS=10800 SOAK_ITER_SLEEP=1 SOAK_WATCH=1`, 外层
+`timeout --signal=TERM --kill-after=30s 11500s`; 先行 600 s 缺省剖面 smoke)。
+SK1-SK7 7/7 且 RSS 峰值界内方打 tag (红线: SK3 FAIL 不打 tag); 完成后在此登记。
+
+**登记不修 (registered-not-fixed):** canary abort 重触发重复盖 Ready 条件
+(`semantic_eq` 于 object.rs:141 只剥离易变元数据) → 每 4.5 s 约 3 次 pipeline RV 写;
+簇级 no-op 维持 —— 已登记为一般发布前待办, 不阻塞试用。
+
+**登记 (release-verify / tag):** PENDING —— soak 绿后依次执行
+`scripts/release-verify.sh --skip-build` (dev-face 注册, SHA256/体积落档 release 档) +
+`Dockerfile` 构建核验 + tag `v0.3.0-trial`; 收口提交 / 二进制 SHA256 / tag 在此登记。
+
 ## Follow-up — 复审收口 r1 (review-closeout): GC 原子 claim / intent / task 协调 + pipeline 翻回 / 提交点 / 保留删除 CAS + apiserver DELETE 全路径 CAS 与 deletionTimestamp 服务端所有权 + kubelet probe 三态 / UID 实例隔离 / workspace I/O 隔离 + golden G60-G66 注册: all-gates PASS (2198/0; golden 97/0; 46 suites / 319 cases; 同代码面清洁 10800 s soak r1 PASS 7/7) (非 sprint; 无 TODO 状态变化; 未提交) (2026-12-01) — 末尾折叠 2026-12-01c review-fix r2 续注 (pipeline finalizer / tag 过渡回滚 / SSA 子资源身份; 实现落盘, all-gates r2 与新清洁 soak PENDING; 本条 r1 证据自 r2 起为旧代码面历史)
 
 **Goal:** 登记 2026-12-01 复审收口 (review-closeout) 批次: as-built only, 不改用户面
