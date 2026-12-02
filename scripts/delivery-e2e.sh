@@ -40,6 +40,19 @@
 #                    reclaims every older terminal child (the v6 Build +
 #                    web-hist-00/01), pipeline stays converged (T8.3
 #                    long-run GC, chronological, owner-scoped).
+#   DL12 flip-back — fresh pipeline (archive mode, no release) promotes v7;
+#                    tag v8 parks on 50/50 (soak 300 s); the tag is flipped
+#                    BACK to the observed v7 mid-soak -> Promoted v7 with
+#                    Ready/Promoted "spec tag flipped back to v7", canary
+#                    children 404, weights 100/0, stable image :v7, Builds
+#                    v7+v8 only (nothing rebuilt), zero writes on resync
+#                    (review-closeout r1, Q58).
+#   DL13 transition — tag v9 while the v8 canary soaks -> the v8 release is
+#                    rolled back through the abort commit point and v9
+#                    re-steps 50/50 -> Promoted v9; sampled throughout: at
+#                    most ONE owned canary pair, no canary weight while the
+#                    canary Service is absent, no foreign split backend; one
+#                    Build per tag v7/v8/v9 (review-fix r2, Q58).
 #
 # SKIP contract: missing binary/curl/python3/tar or unwired flags => one
 # `SKIP ` line on stdout, exit 0. Each check prints `OK   DL<n> <text>`;
@@ -66,7 +79,7 @@ TS_NAME="web-entry"                          # TrafficSplit == entry Service (Q5
 CAN_DEP="web-canary"                         # <target.deployment>-canary
 CAN_SVC="web-stable-canary"                  # <stableService>-canary
 
-PASS=0; FAIL=0; WHY=""; NOTE=""; SRV_PID=""; SRV_LOG=""
+PASS=0; FAIL=0; WHY=""; NOTE=""; SRV_PID=""; SRV_LOG=""; TORN=0; TS_RV_A=""; TS_RV_B=""
 ok()   { echo "OK   $*"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL $*" >&2; FAIL=$((FAIL+1)); }
 skip() { echo "SKIP $*"; }
@@ -162,6 +175,56 @@ settled() {
   builds_get
   jtest "$OUT/builds.json" "any(b['spec']['image']['tag'] == '$1' and b.get('status',{}).get('phase') == 'Failed' for b in d['items'])"
 }
+# --- DL12/DL13 readers (review-closeout r1/r2: flip-back + transition) -----
+del()   { curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE$1" 2>/dev/null || true; }
+sp_uid() { sp_get; jget "$OUT/sp.json" "d['metadata'].get('uid','')"; }
+# sorted tags of the LIVE pipeline's controller-owned Builds (owner-uid scoped)
+owned_build_tags() {
+  builds_get
+  jget "$OUT/builds.json" "sorted(b['spec']['image']['tag'] for b in d['items'] if b['spec'].get('pipeline')=='web' and any(o.get('uid')==x and o.get('controller') for o in b['metadata'].get('ownerReferences',[])))" "$(sp_uid)"
+}
+# split drained: stable 100 and the canary backend at 0 or gone (a release
+# that never rolled, or a wind-down, leaves no canary backend / a 0 one)
+split_at_rest() {
+  ts_get
+  jtest "$OUT/ts.json" "[b['weight'] for b in d['spec']['backends'] if b['service']=='web-stable'] == [100] and all(b['weight']==0 for b in d['spec']['backends'] if b['service']=='$CAN_SVC')"
+}
+# TAG settled after a wind-down: Promoted on TAG, pair recycled, split drained
+sp_settled()    { sp_observes "$1" "'Promoted'" && children_gone && split_at_rest; }
+promoted_v9()   { sp_observes v9 "'Promoted'" && children_exist && weights_are 100 0; }
+# TAG soaking on the parked 50/50 step with its pair out
+soaking() {
+  sp_get
+  jtest "$OUT/sp.json" "d['status'].get('phase')=='Rolling' and d['status'].get('rollout',{}).get('revision') == x" "$REF:$1" \
+    && children_exist && weights_are 50 50
+}
+# One sample of the tag-transition invariants: at most ONE owned canary
+# Deployment and Service (metadata labels init-pro.io/pipeline=web +
+# init-pro.io/canary=true), no split backend other than the stable/canary
+# pair, and no canary weight while the canary Service is absent. The three
+# GETs are not one snapshot (the reconciler creates Deployment -> Service ->
+# weights within a few ms, about one curl), so the absent-Service rule is
+# judged only when the split's resourceVersion is the SAME before and after
+# the LISTs (a consistent read); a sample whose split moved in between is a
+# torn read and is counted (TORN), not judged.
+transition_sample() {
+  local svc=1
+  ts_get; TS_RV_A="$(jget "$OUT/ts.json" "d['metadata'].get('resourceVersion')")"
+  get "$DEPP/deployments" "$OUT/deps.json" >/dev/null; get "$SVCP/services" "$OUT/svcs.json" >/dev/null
+  ts_get; TS_RV_B="$(jget "$OUT/ts.json" "d['metadata'].get('resourceVersion')")"
+  jtest "$OUT/deps.json" "sum(1 for d in d['items'] if d['metadata'].get('labels',{}).get('init-pro.io/canary')=='true' and d['metadata'].get('labels',{}).get('init-pro.io/pipeline')=='web') <= 1" \
+    || { WHY="two canary Deployments: $(jget "$OUT/deps.json" "[d['metadata']['name'] for d in d['items'] if d['metadata'].get('labels',{}).get('init-pro.io/canary')=='true']")"; return 1; }
+  jtest "$OUT/svcs.json" "sum(1 for s in d['items'] if s['metadata'].get('labels',{}).get('init-pro.io/canary')=='true' and s['metadata'].get('labels',{}).get('init-pro.io/pipeline')=='web') <= 1" \
+    || { WHY="two canary Services: $(jget "$OUT/svcs.json" "[s['metadata']['name'] for s in d['items'] if s['metadata'].get('labels',{}).get('init-pro.io/canary')=='true']")"; return 1; }
+  jtest "$OUT/ts.json" "all(b['service'] in ('web-stable','$CAN_SVC') for b in d['spec']['backends'])" \
+    || { WHY="foreign split backend: $(weights)"; return 1; }
+  jtest "$OUT/svcs.json" "any(s['metadata']['name']=='$CAN_SVC' for s in d['items'])" || svc=0
+  if (( svc == 0 )); then
+    [[ "$TS_RV_A" == "$TS_RV_B" ]] || { TORN=$((TORN + 1)); return 0; }
+    jtest "$OUT/ts.json" "all(b['weight']==0 for b in d['spec']['backends'] if b['service']=='$CAN_SVC')" \
+      || { WHY="canary weight while the canary Service is absent (split rv $TS_RV_A unchanged across the read): $(weights)"; return 1; }
+  fi
+}
 
 # --- setup -----------------------------------------------------------------
 TMP="$(mktemp -d /tmp/delivery-e2e.XXXXXX)"
@@ -234,6 +297,12 @@ printf '%s' "{\"spec\":{\"image\":{\"tag\":\"v4\"},\"release\":{$REL_BASE,\"abor
 printf '%s' '{"spec":{"release":{"abort":true}}}' > "$TMP/abort.json"
 printf '%s' "{\"spec\":{\"image\":{\"tag\":\"v5\"},\"release\":{$REL_BASE,\"abort\":false,\"steps\":[{\"weight\":150,\"pauseSeconds\":1}]}}}" > "$TMP/rel-v5.json"
 printf '%s' "{\"spec\":{\"image\":{\"tag\":\"v6\"},\"release\":null,\"source\":{\"context\":null,\"archive\":\"$FIXTURE\"}}}" > "$TMP/rel-v6.json"
+# review-closeout r1/r2 (DL12/DL13): archive-mode fresh pipeline + the
+# parked (50/50, soak 300 s) and re-stepping (50/50 soak 2 s -> 100) plans
+printf '%s' '{"spec":{"image":{"tag":"v7"}}}' > "$TMP/tag-v7.json"
+printf '%s' "{\"spec\":{\"image\":{\"tag\":\"v8\"},\"release\":{$REL_BASE,\"abort\":false,\"steps\":[{\"weight\":50,\"pauseSeconds\":300},{\"weight\":100,\"pauseSeconds\":0}]}}}" > "$TMP/rel-v8.json"
+printf '%s' "{\"spec\":{\"image\":{\"tag\":\"v9\"},\"release\":{$REL_BASE,\"abort\":false,\"steps\":[{\"weight\":50,\"pauseSeconds\":2},{\"weight\":100,\"pauseSeconds\":0}]}}}" > "$TMP/rel-v9.json"
+sp_json v7 "{\"archive\":\"$FIXTURE\"}" > "$TMP/sp-v7.json"
 
 boot() { # DOCKER_BIN LOG -> server with registry + pipeline planes default-on
   SRV_LOG="$2"
@@ -437,17 +506,112 @@ gate_dl11() {
   NOTE="kept 10 terminal + 1 active, reclaimed $(echo $pre web-hist-00 web-hist-01 | wc -w) older terminal children"
 }
 
+# --- DL12: tag FLIP-BACK mid-soak rolls the canary back (r1, Q58) -----------
+# DL10's in-memory restart dropped Services web-entry/web-stable + the split
+# and left a pipeline whose DL11 child is in flight (unknown phase), and the
+# server still runs with INIT_PRO_DOCKER=/nonexistent/docker-fake: reset the
+# delivery objects to a known baseline (any leftover canary pair goes with
+# its owner), re-create the pair + the split, and re-POST the pipeline under
+# a NEW uid in docker-free archive mode. v7 promotes WITHOUT a release; v8
+# parks on 50/50 (soak 300 s); the operator then flips `spec.image.tag`
+# BACK to the observed v7 while Rolling. The reconciler must roll the v8
+# canary back through the committed `Promoted` status -- split drained
+# FIRST, pair recycled, neither tag rebuilt -- and the settled object must
+# take zero writes across the 2 s resync (same resourceVersion).
+reset_baseline() {
+  local p
+  for p in "$NSP/servicepipelines/web" "$DEPP/deployments/$CAN_DEP" "$SVCP/services/$CAN_SVC" \
+           "$SVCP/services/web-entry" "$SVCP/services/web-stable" "$NSP/trafficsplits/$TS_NAME"; do
+    del "$p" >/dev/null
+  done
+  for p in "$NSP/servicepipelines/web" "$DEPP/deployments/$CAN_DEP" "$SVCP/services/$CAN_SVC" \
+           "$SVCP/services/web-entry" "$SVCP/services/web-stable" "$NSP/trafficsplits/$TS_NAME"; do
+    [[ "$(code "$BASE$p")" == 404 ]] || return 1
+  done
+}
+gate_dl12() {
+  local c tags rv_sp rv_ts
+  wait_until 30 reset_baseline || { WHY="delivery objects not cleared for the flip-back baseline"; return 1; }
+  c="$(http POST "$TMP/svc-entry.json" "$SVCP/services")";  [[ "$c" == 201 ]] || { WHY="Service web-entry re-POST -> $c"; return 1; }
+  c="$(http POST "$TMP/svc-stable.json" "$SVCP/services")"; [[ "$c" == 201 ]] || { WHY="Service web-stable re-POST -> $c"; return 1; }
+  c="$(http POST "$TMP/ts.json" "$NSP/trafficsplits")";     [[ "$c" == 201 ]] || { WHY="TrafficSplit re-POST -> $c"; return 1; }
+  c="$(http POST "$TMP/sp-v7.json" "$NSP/servicepipelines")"; [[ "$c" == 201 ]] || { WHY="ServicePipeline v7 POST -> $c: $(head -c 200 "$TMP/last.out")"; return 1; }
+  wait_until 90 sp_settled v7 || { WHY="v7 never promoted: phase=$(sp_phase) observed=$(observed_tag) children=$(children_code) weights=$(weights) builds=$(builds_summary)"; return 1; }
+  [[ "$(stable_image)" == "$REF:v7" ]] || { WHY="stable image before the roll = $(stable_image)"; return 1; }
+  tags="$(owned_build_tags)"; [[ "$tags" == '["v7"]' ]] || { WHY="owned Build tags before the roll = $tags"; return 1; }
+  c="$(http PATCH "$TMP/rel-v8.json" "$NSP/servicepipelines/web")"; [[ "$c" == 200 ]] || { WHY="PATCH tag v8 (50%, soak 300 s) -> $c"; return 1; }
+  wait_until 90 soaking v8 || { WHY="v8 canary never soaked: phase=$(sp_phase) rollout=$(jget "$OUT/sp.json" "d['status'].get('rollout')") children=$(children_code) weights=$(weights)"; return 1; }
+  NOTE="v8 soaked at $(weights), stable $(stable_image)"
+  c="$(http PATCH "$TMP/tag-v7.json" "$NSP/servicepipelines/web")"; [[ "$c" == 200 ]] || { WHY="flip-back PATCH tag v7 -> $c"; return 1; }
+  wait_until 90 sp_settled v7 || { WHY="flip-back never settled: phase=$(sp_phase) observed=$(observed_tag) children=$(children_code) weights=$(weights)"; return 1; }
+  sp_get
+  jtest "$OUT/sp.json" "d['status'].get('conditions',[{}])[0].get('reason')=='Promoted' and 'flipped back to v7' in d['status'].get('conditions',[{}])[0].get('message','')" \
+    || { WHY="condition after the flip-back = $(jget "$OUT/sp.json" "d['status'].get('conditions')")"; return 1; }
+  jtest "$OUT/sp.json" "'pending' not in d['status'] and 'rollout' not in d['status']" \
+    || { WHY="transient status fields left: $(jget "$OUT/sp.json" "d['status']")"; return 1; }
+  [[ "$(stable_image)" == "$REF:v7" ]] || { WHY="stable image after the flip-back = $(stable_image)"; return 1; }
+  tags="$(owned_build_tags)"; [[ "$tags" == '["v7", "v8"]' ]] || { WHY="owned Build tags after the flip-back = $tags (one per tag, nothing rebuilt)"; return 1; }
+  # Settled = zero writes: same resourceVersion of the pipeline AND the split
+  # across >= 1 full resync (2 s) + margin; the pair stays recycled.
+  sp_get; rv_sp="$(jget "$OUT/sp.json" "d['metadata'].get('resourceVersion')")"
+  ts_get;  rv_ts="$(jget "$OUT/ts.json" "d['metadata'].get('resourceVersion')")"
+  sleep 3.5
+  sp_get; [[ "$(jget "$OUT/sp.json" "d['metadata'].get('resourceVersion')" )" == "$rv_sp" ]] \
+    || { WHY="pipeline rewritten on resync after the flip-back: rv $rv_sp -> $(jget "$OUT/sp.json" "d['metadata'].get('resourceVersion')")"; return 1; }
+  ts_get;  [[ "$(jget "$OUT/ts.json" "d['metadata'].get('resourceVersion')")" == "$rv_ts" ]] \
+    || { WHY="split rewritten on resync after the flip-back: rv $rv_ts -> $(jget "$OUT/ts.json" "d['metadata'].get('resourceVersion')")"; return 1; }
+  children_gone || { WHY="canary pair resurrected on resync: $(children_code)"; return 1; }
+  NOTE="$NOTE; flipped back to v7, Builds v7+v8 only, rv stable over 3.5 s"
+}
+
+# --- DL13: tag TRANSITION under an in-flight canary (r2, Q58) ----------------
+# The v8 canary parks on 50/50 again; then the operator moves the tag to v9
+# with a re-stepping plan (50/50 soak 2 s -> 100). `converge` must not decide
+# v9 over the Rolling status: the v8 release is wound down through the abort
+# commit point (split drained, pair recycled) and only the NEXT pass mints the
+# v9 Build and re-steps from the new revision. The move is sampled every
+# 0.5 s for the ownership invariants; the end state is Promoted v9 with the
+# retained v2 pair on v9 at weight 0 and exactly one Build per tag.
+gate_dl13() {
+  local c p w seen=" " tags deadline=$((SECONDS + 150))
+  TORN=0
+  c="$(http PATCH "$TMP/rel-v8.json" "$NSP/servicepipelines/web")"; [[ "$c" == 200 ]] || { WHY="PATCH tag v8 (50%, soak 300 s) -> $c"; return 1; }
+  wait_until 90 soaking v8 || { WHY="v8 canary never soaked: phase=$(sp_phase) rollout=$(jget "$OUT/sp.json" "d['status'].get('rollout')") children=$(children_code) weights=$(weights)"; return 1; }
+  NOTE="v8 soaked at $(weights)"
+  c="$(http PATCH "$TMP/rel-v9.json" "$NSP/servicepipelines/web")"; [[ "$c" == 200 ]] || { WHY="transition PATCH tag v9 (50% soak 2 s -> 100%) -> $c"; return 1; }
+  while (( SECONDS <= deadline )); do
+    transition_sample || { WHY="invariant broken mid-transition: $WHY (phase=$(sp_phase), weights $(weights))"; return 1; }
+    p="$(sp_phase)"; w="$(weights)"
+    [[ "$seen" == *" $p:$w "* ]] || seen="$seen$p:$w "
+    kill -0 "$SRV_PID" 2>/dev/null || { WHY="server exited during the transition"; return 1; }
+    [[ "$p" == Promoted || "$p" == Failed ]] && break
+    sleep 0.5
+  done
+  wait_until 30 promoted_v9 || { WHY="v9 never promoted: phase=$(sp_phase) observed=$(observed_tag) children=$(children_code) weights=$(weights) (seen:$seen)"; return 1; }
+  [[ "$(stable_image)" == "$REF:v9" ]] || { WHY="stable image after the transition = $(stable_image)"; return 1; }
+  [[ "$(canary_image)" == "$REF:v9" ]] || { WHY="canary Deployment image after the transition = $(canary_image)"; return 1; }
+  dep_get "$CAN_DEP"
+  jtest "$OUT/dep.json" "d['spec']['template']['metadata']['labels'].get('init-pro.io/revision') == 'v9'" \
+    || { WHY="canary revision label = $(jget "$OUT/dep.json" "d['spec']['template']['metadata']['labels']")"; return 1; }
+  sp_get
+  jtest "$OUT/sp.json" "'pending' not in d['status'] and 'rollout' not in d['status']" \
+    || { WHY="transient status fields left: $(jget "$OUT/sp.json" "d['status']")"; return 1; }
+  weights_are 100 0 || { WHY="weights after the transition: $(weights)"; return 1; }
+  tags="$(owned_build_tags)"; [[ "$tags" == '["v7", "v8", "v9"]' ]] || { WHY="owned Build tags after the transition = $tags (one per tag)"; return 1; }
+  NOTE="$NOTE; v9 re-stepped to Promoted, observed:$seen torn reads skipped: $TORN"
+}
+
 # --- run the checks ---------------------------------------------------------
 run_gate DL1 "server booted with registry (/v2/ 200) + pipeline plane; init-pro.io/v1 discovery lists servicepipelines/builds/trafficsplits; fake docker shim on INIT_PRO_DOCKER" gate_dl1
 if (( FAIL > 0 )); then
-  for n in 2 3 4 5 6 7 8 9 10 11; do skip "DL$n  not attempted (DL1 boot failed)"; done
+  for n in 2 3 4 5 6 7 8 9 10 11 12 13; do skip "DL$n  not attempted (DL1 boot failed)"; done
   summary
 fi
 run_gate DL2 "Deployment web + ServicePipeline web -> one Build child Succeeded (logTail has 'fake docker build ok'), pipeline Promoted" gate_dl2
 run_gate DL3 "registry GET /v2/$REPO/tags/list contains v1" gate_dl3
 run_gate DL4 "Deployment web container app image == $REPO:v1 at the registry host; status.observedTag == v1" gate_dl4
 if (( FAIL > 0 )); then
-  for n in 5 6 7 8 9 10 11; do skip "DL$n  not attempted (DL2-DL4 did not pass)"; done
+  for n in 5 6 7 8 9 10 11 12 13; do skip "DL$n  not attempted (DL2-DL4 did not pass)"; done
   summary
 fi
 run_gate DL5 "tag v2 -> second Succeeded Build, observedTag v2, Deployment image :v2, tags v1+v2" gate_dl5
@@ -457,4 +621,6 @@ run_gate DL8 "tag v4 soaking at 30% + abort=true -> Aborted, canary children 404
 run_gate DL9 "release weight 150 + tag v5 -> phase Failed with Ready=False/ReleaseInvalid" gate_dl9
 run_gate DL10 "source.archive + restart with INIT_PRO_DOCKER=/nonexistent/docker-fake -> Build Succeeded docker-free, Promoted v6, registry tags survived the restart" gate_dl10
 run_gate DL11 "12 terminal + 1 active Build children -> reconcile keeps the newest 10 terminal (chronological) + the active one, older children reclaimed, pipeline stays converged (owner-scoped, idempotent)" gate_dl11
+run_gate DL12 "fresh archive-mode pipeline promotes v7; tag v8 parked on 50/50 then flipped BACK to v7 mid-soak -> Promoted v7 (Ready/Promoted 'spec tag flipped back to v7'), canary children 404, weights 100/0, stable image :v7, Builds v7+v8 only, zero writes across the resync" gate_dl12
+run_gate DL13 "tag v9 while the v8 canary soaks -> v8 rolled back through the abort commit point, v9 re-steps 50/50 -> Promoted v9 (stable + canary image :v9, revision v9, weights 100/0); sampled: <= 1 owned canary pair, no weight on an absent canary Service, no foreign backend; one Build per tag v7/v8/v9" gate_dl13
 summary

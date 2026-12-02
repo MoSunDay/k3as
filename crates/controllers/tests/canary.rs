@@ -6,10 +6,19 @@
 //! `TrafficSplit` weights (50 -> soak -> 100) -> promote, then abort / GC. No
 //! kubelet: assertions read stored objects, never pods or Endpoints. Phase
 //! strings mirror `api::pipeline::PHASE_*` (`Rolling`/`Promoted`/`Aborted`).
+//!
+//! Review-closeout r1/r2 dynamic evidence (same harness, real 2 s resync):
+//! the tag FLIP-BACK to the observed tag mid-soak (`converge_stale_state`
+//! -> `canary::rollback`), the abort MID-SOAK, and the tag TRANSITION under
+//! an in-flight release (`transition_needed` -> `rollback_transition`, then
+//! the new tag re-steps from a clean slate). The unit tests prove these on
+//! the deterministic interleaving client; here the real worker's own
+//! ordering is what is asserted (one owned canary pair at a time, split
+//! drained before any delete, no orphan weight, silent resync afterwards).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use controllers::{Client, ControllerManager, ManagerConfig, PipelineConfig, Stop, StorageClient};
@@ -17,7 +26,20 @@ use serde_json::{json, Value};
 use storage::{EmbeddedStorage, Key, KeyPrefix};
 use tokio::task::JoinHandle;
 
+// Review-closeout r1/r2 dynamic evidence lives in child modules of this
+// same test binary (one harness, no duplication): `canary/release.rs` holds
+// the operator-edit / watch / identity helpers they share. `tests/canary.rs`
+// is the integration-test root, so the sibling directory needs `#[path]`
+// (a bare `mod x;` would resolve to `tests/x.rs`).
+#[path = "canary/flipback.rs"]
+mod flipback;
+#[path = "canary/release.rs"]
+mod release;
+#[path = "canary/transition.rs"]
+mod transition;
+
 /// Poll `cond` (an async block) until true, panicking with `msg` after `ms`.
+#[macro_export]
 macro_rules! eventually {
     ($ms:expr, $msg:expr, $cond:expr) => {{
         let deadline = Instant::now() + Duration::from_millis($ms);
@@ -105,13 +127,25 @@ fn write_fixture(tmp: &Path) -> PathBuf {
     path
 }
 
+/// Seconds a `slow_ref` build sleeps before succeeding (see [`boot_env_for`]).
+const SLOW_BUILD_SECS: u64 = 2;
+
 /// Fake `docker`: `build` succeeds, `save -o <tar> <ref>` copies the fixture.
-fn write_docker_shim(tmp: &Path, fixture: &Path) -> String {
+/// A non-empty `slow_ref` (a substring of the `-t` reference) makes THAT
+/// image's build sleep [`SLOW_BUILD_SECS`] first, so a test gets a
+/// deterministic window between "the previous release was recycled" and
+/// "the new revision's canary exists".
+fn write_docker_shim(tmp: &Path, fixture: &Path, slow_ref: &str) -> String {
     let script = tmp.join("docker");
+    let slow = if slow_ref.is_empty() {
+        String::new()
+    } else {
+        format!("case \"$*\" in *\"{slow_ref}\"*) sleep {SLOW_BUILD_SECS};; esac; ")
+    };
     let body = format!(
         "#!/bin/sh\n\
          case \"$1\" in\n\
-         build) echo \"fake docker build ok\"; exit 0;;\n\
+         build) {slow}echo \"fake docker build ok\"; exit 0;;\n\
          save) cp \"{}\" \"$3\"; echo \"fake docker save ok\"; exit 0;;\n\
          *) echo \"unexpected fake docker args: $*\" >&2; exit 2;;\n\
          esac\n",
@@ -125,10 +159,15 @@ fn write_docker_shim(tmp: &Path, fixture: &Path) -> String {
 
 /// Boot the manager with the pipeline plane ON, registry up, shim ready.
 async fn boot_env() -> Env {
+    boot_env_for("").await
+}
+
+/// [`boot_env`] with a docker shim whose build of `slow_ref` sleeps first.
+async fn boot_env_for(slow_ref: &str) -> Env {
     let tmp = unique_tmp_dir();
     let addr = boot_registry(&tmp).await;
     let fixture = write_fixture(&tmp);
-    let docker_bin = write_docker_shim(&tmp, &fixture);
+    let docker_bin = write_docker_shim(&tmp, &fixture, slow_ref);
     let store = Arc::new(EmbeddedStorage::new());
     let stop = Stop::new();
     let cfg = ManagerConfig {
@@ -194,13 +233,13 @@ fn stable_service() -> Value {
     })
 }
 
-/// The promoted repository carries the registry host (`<addr>/team/web:v1`).
-fn pipeline(addr: &str, context: &Path, release: Value) -> Value {
+/// The promoted repository carries the registry host (`<addr>/team/web:<tag>`).
+fn pipeline(addr: &str, context: &Path, tag: &str, release: Value) -> Value {
     json!({
         "apiVersion": "init-pro.io/v1", "kind": "ServicePipeline",
         "metadata": {"name": "web", "namespace": "default"},
         "spec": {
-            "image": {"repository": format!("{addr}/team/web"), "tag": "v1"},
+            "image": {"repository": format!("{addr}/team/web"), "tag": tag},
             "source": {"context": context.display().to_string()},
             "build": {"timeoutSeconds": 30},
             "target": {"deployment": "web", "container": "app"},
@@ -209,8 +248,14 @@ fn pipeline(addr: &str, context: &Path, release: Value) -> Value {
     })
 }
 
-/// Seed the stable pair + the entry `TrafficSplit` + the pipeline.
+/// Seed the stable pair + the entry `TrafficSplit` + the pipeline (tag v1).
 async fn seed(env: &Env, release: Value) {
+    seed_tagged(env, "v1", release).await;
+}
+
+/// [`seed`] with an explicit starting tag (the flip-back test promotes v0
+/// first so that a later flip has an observed tag to return to).
+async fn seed_tagged(env: &Env, tag: &str, release: Value) {
     let src = env.tmp.join("src");
     std::fs::create_dir_all(&src).unwrap();
     let split = json!({
@@ -224,7 +269,7 @@ async fn seed(env: &Env, release: Value) {
         (key("init-pro.io", "trafficsplits", "web"), split),
         (
             key("init-pro.io", "servicepipelines", "web"),
-            pipeline(&env.addr, &src, release),
+            pipeline(&env.addr, &src, tag, release),
         ),
     ];
     for (key, object) in objects {
