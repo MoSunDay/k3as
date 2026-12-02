@@ -19,7 +19,7 @@ Agent 边界声明)。
 |---|---|---|
 | TLC-1 | 收口提交 clean + tag + SHA256 登记 | EVIDENCE-TLC1 |
 | TLC-2 | all-gates RESULT: PASS (11 gates, fails=0) | done (r4: gates=11 / rows=33 / fails=0 / skips=0, 面 `1b4b5f6`; 详录 CHANGELOG 试用收口条) |
-| TLC-3 | 清洁 10800s soak SK1-SK7 7/7 (RSS 界内) | EVIDENCE-TLC3 |
+| TLC-3 | 清洁 10800s soak SK1-SK7 7/7 (RSS 界内) | done (PASS 7 checks/10800s @ 面 `503a37d`; SK2 8535 iters ERRS=0; SK3 68M 首 / 149M 峰 < 228M 界; 二进制指纹同 r4; 日志 /tmp/soak-full-trial.log) |
 | TLC-4 | 测试增量归因 + golden 口径 (89 ids / 97 OK lines) | done (2308 = 2305 + B1-3 的 3 个动态用例, 轨迹见 CHANGELOG B0-4; golden 89 ids / 97 OK) |
 | TLC-5 | 全库 PENDING/未提交/待补 清零 (soak PENDING 至 TLC-3 完成) | EVIDENCE-TLC5 |
 | TLC-6 | Q67/Q68 登记 + 三件套锁步 | done (decisions.md / index.md / phase-4-closure.md) |
@@ -49,7 +49,11 @@ Agent 边界声明)。
   docs-only 工作树不改变指纹; 全串见 CHANGELOG 试用收口条 EVIDENCE); gates=11
   rows=33 fails=0 skips=0; 日志 /tmp/all-gates-closure-r4.log, gate 目录
   /tmp/init-pro-all-gates.PT2kGD
-- soak 日志/指纹: EVIDENCE-SOAK
+- soak 日志/指纹: 10800 s 面 `503a37d` (二进制 SHA256 `56600e1256112ae4…0154`,
+  跑前/跑后一致); SK1-SK7 7/7 (`PASS soak-e2e (7 checks, 10800s)`), SK2 8535
+  iters ERRS=0, SK3 68M 首 / 149M 峰 / 110M 末 (界 +160M); 日志
+  /tmp/soak-full-trial.log (359 采样), 600 s smoke 同配方 PASS
+  /tmp/soak-smoke-trial.log; 详录 CHANGELOG 试用收口条
 
 ## 5. 已知缺口 (登记, 不阻断试用)
 

@@ -129,10 +129,25 @@ preflight) / R7 containerd pull leg / F7-F8 (需 FLANNEL_E2E_REMOTE_NODE)。r1 h
 根因 (util-linux 2.37.2 `unshare --fork` 子进程 SigIgn=0x5006 遗留) 由
 `env --default-signal` 配方级化解, E11 于 r2/r3/r4 三次独立通过。
 
-**证据 (清洁 10800 s soak):** PENDING —— 于本 docs 批次提交后在注册 netns 配方内
-执行 (`SOAK_SECONDS=10800 SOAK_ITER_SLEEP=1 SOAK_WATCH=1`, 外层
-`timeout --signal=TERM --kill-after=30s 11500s`; 先行 600 s 缺省剖面 smoke)。
-SK1-SK7 7/7 且 RSS 峰值界内方打 tag (红线: SK3 FAIL 不打 tag); 完成后在此登记。
+**证据 (清洁 10800 s soak):** PASS —— SK1-SK7 **7/7**, `PASS soak-e2e (7 checks,
+10800s)`。面 = `503a37d` (docs 批次提交后的 clean 工作树); 被测二进制
+`target/debug/init-pro` sha256 跑前/跑后同为
+`56600e1256112ae4d223191a6f77dbf88c6f356863e037178276a05c366b0154`
+(mtime 2026-12-03 01:47 未重建; = r4 终面同指纹)。注册 netns 配方 (systemd-run
+单元 `soak-full-trial`; unshare net/mount/pid/fork + lo + dummy0 10.99.0.1/24 +
+缺省路由 + `env --default-signal`; 外层 `timeout --signal=TERM
+--kill-after=30s 11500s`), `SOAK_SECONDS=10800 SOAK_ITER_SLEEP=1 SOAK_WATCH=1`;
+日志 `/tmp/soak-full-trial.log` (359 采样)。墙钟 10800 s (2026-12-03
+02:32–05:32 CST), 宿主无并发 cargo/docker 负载。先行 600 s 缺省剖面 smoke 同
+配方 PASS (`PASS soak-e2e (7 checks, 601s)`; rss 70M→83M 峰; 475 iters ERRS=0;
+`/tmp/soak-smoke-trial.log`)。分项: SK1 rdb:// datastore + registry /v2/ +
+ServicePipeline CRD 启动 (docker 不可达 → archive-mode builds); SK2 churn
+**8535 iters ≥ 5400** ERRS=0, bumps=569 → 10 Build children, 无单 tag 多子;
+SK3 RSS **68M 首 / 149M 峰 / 110M 末** (界 = 首+160M = 228M; 峰值出现于
+t≈10170–10230 s 的 flush 窗口, 末段回落 —— 峰值判据按设计容忍锯齿); SK4 fds
+25→27 (界 +32, <1024); SK5 threads 48→48 (界 +16); SK6 SIGTERM → exit 0 in
+0 s (界 20 s); SK7 重启持久性: keeper ConfigMap / registry 首个 bump 标签 b1
+保留 / observedTag=b8521 == last bump。红线 (SK3 FAIL 不打 tag) 未触发。
 
 **登记不修 (registered-not-fixed):** canary abort 重触发重复盖 Ready 条件
 (`semantic_eq` 于 object.rs:141 只剥离易变元数据) → 每 4.5 s 约 3 次 pipeline RV 写;
