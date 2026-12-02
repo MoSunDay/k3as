@@ -122,3 +122,22 @@ pub use volumes::{
     volume_root,
 };
 pub use watch::WatchConn;
+
+/// Shared serialization gate for the sandbox IO-pool tests: the workspace /
+/// stage dispatch pools are process-wide and capped
+/// (`MAX_WORKSPACE_IN_FLIGHT` / `MAX_STAGE_IN_FLIGHT`, Q63), so parallel
+/// test threads that park gated workers can starve an unrelated test's
+/// first dispatch into `Refused(Saturated)` (observed as a rare cargo-test
+/// flake: trial-closure r3, 2026-12-03). Every test in the sandbox IO test
+/// files holds this gate for its whole body; the pool semantics themselves
+/// are unchanged.
+#[cfg(test)]
+pub(crate) mod io_test_serial {
+    use std::sync::OnceLock;
+    use tokio::sync::Mutex;
+
+    pub(crate) fn gate() -> &'static Mutex<()> {
+        static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+        GATE.get_or_init(|| Mutex::new(()))
+    }
+}

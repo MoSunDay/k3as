@@ -13,7 +13,10 @@ use super::test_hook;
 use super::*;
 
 /// Short: the shape of the bound is under test, not its size.
-const WAIT: Duration = Duration::from_millis(60);
+/// Wide enough (2 s) to survive parallel-test CPU contention on a busy
+/// host: the budget is both the wedge-expiry timeout and the live
+/// success-path budget (trial-closure r3 flake, 2026-12-03).
+const WAIT: Duration = Duration::from_millis(2000);
 /// How long a test waits for a worker to enter its gate / release a key.
 const SETTLE: Duration = Duration::from_secs(5);
 
@@ -31,6 +34,7 @@ fn sbx_live_for_key(k: &Path) -> usize {
 
 #[tokio::test]
 async fn a_completed_step_returns_its_value_and_releases_the_key() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let k = key("done");
     let ran = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&ran);
@@ -53,6 +57,7 @@ async fn a_completed_step_returns_its_value_and_releases_the_key() {
 /// keeps working, and the key is released exactly when the worker returns.
 #[tokio::test]
 async fn a_hung_worker_is_quarantined_and_the_key_refuses_further_dispatch() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let k = key("hang");
     let other = key("other");
     let gate = test_hook::arm(&k);
@@ -140,6 +145,7 @@ async fn a_hung_worker_is_quarantined_and_the_key_refuses_further_dispatch() {
 /// lease releases.
 #[test]
 fn the_registry_bounds_each_pool_process_wide_and_independently() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let mut reg = Registry::default();
     let leases: Vec<Lease> = (0..MAX_WORKSPACE_IN_FLIGHT)
         .map(|i| {
@@ -224,6 +230,7 @@ fn the_registry_bounds_each_pool_process_wide_and_independently() {
 /// section logs and classifies through it).
 #[test]
 fn a_lease_names_its_key_and_pool() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let mut reg = Registry::default();
     let lease = reg.acquire(key("shape-lease"), IoKind::Stage).unwrap();
     assert_eq!(lease.key(), key("shape-lease"));
@@ -246,6 +253,7 @@ fn a_lease_names_its_key_and_pool() {
 /// quarantine -- and dispatches again once a worker returned.
 #[tokio::test]
 async fn a_contended_key_waits_for_a_slot_then_refuses() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let k = key("contended");
     // One gate per dispatch (FIFO): the 1st worker of the key parks on
     // `first`, the 2nd on `second` -- exactly the per-key cap in flight.
@@ -327,6 +335,7 @@ async fn a_contended_key_waits_for_a_slot_then_refuses() {
 /// A panicking worker is an error (not a hang), and its key is released.
 #[tokio::test]
 async fn a_panicking_worker_is_an_error_and_releases_its_key() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let k = key("panic");
     let out = run_isolated(
         k.clone(),
@@ -351,6 +360,7 @@ async fn a_panicking_worker_is_an_error_and_releases_its_key() {
 /// in the message, and every one of them a retryable (non-terminal) shape.
 #[test]
 fn pending_shapes_name_the_reason_and_the_key() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let k = key("shape");
     let (reason, msg) =
         IsolatedError::TimedOut(WAIT).pending(IoKind::Workspace, "policy write", &k);

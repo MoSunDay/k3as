@@ -109,6 +109,7 @@ fn assert_cleaned(dir: &Path, id: &str, socket: &Path) {
 /// die AND be reaped (no zombie), and take its socket + dirs along (H4).
 #[test]
 fn attempt_drop_kills_the_engine_and_removes_the_attempt_dirs() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let Some(child) = live_child() else {
         return;
     };
@@ -135,6 +136,7 @@ fn attempt_drop_kills_the_engine_and_removes_the_attempt_dirs() {
 /// cleaner (socket + dirs, both idempotent) and never touches a process.
 #[test]
 fn attempt_drop_without_a_child_only_cleans_up() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     let dir = temp_dir("drop-nokid");
     let attempt = attempt_in(&dir, "ag-nokid", None);
     let (socket, id) = (attempt.socket.clone(), attempt.id.clone());
@@ -238,6 +240,7 @@ async fn drop_skips_the_dirs_a_staging_worker_owns(name: &str, attempt_wait: Dur
 /// dropped -- the attempt key is leased, so the dirs must survive.
 #[tokio::test]
 async fn attempt_drop_skips_the_dirs_of_a_live_staging_worker() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     drop_skips_the_dirs_a_staging_worker_owns("drop-live-stage", SETTLE).await;
 }
 
@@ -245,6 +248,7 @@ async fn attempt_drop_skips_the_dirs_of_a_live_staging_worker() {
 /// the attempt is dropped -- `Busy`, so the dirs must survive here too.
 #[tokio::test]
 async fn attempt_drop_skips_the_dirs_of_a_quarantined_staging_worker() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     drop_skips_the_dirs_a_staging_worker_owns("drop-quar-stage", Duration::from_millis(100)).await;
 }
 
@@ -253,6 +257,7 @@ async fn attempt_drop_skips_the_dirs_of_a_quarantined_staging_worker() {
 /// teardown is bounded by the budget (never the 5s production grace).
 #[tokio::test]
 async fn teardown_without_a_session_reaps_and_cleans_within_budget() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let Some(child) = live_child() else {
         return;
     };
@@ -287,6 +292,7 @@ async fn teardown_without_a_session_reaps_and_cleans_within_budget() {
 /// process and remove the dirs. Before, the `next()` read had no deadline.
 #[tokio::test]
 async fn teardown_survives_a_wedged_engine() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let Some(child) = live_child() else {
         return;
     };
@@ -340,6 +346,7 @@ async fn teardown_survives_a_wedged_engine() {
 /// the budget -- the bound is a ceiling, not a fixed wait.
 #[tokio::test]
 async fn teardown_drains_a_closing_peer_before_the_budget() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let Some(child) = live_child() else {
         return;
     };
@@ -390,6 +397,7 @@ async fn teardown_drains_a_closing_peer_before_the_budget() {
 /// teardown never runs past ~17s + the SIGKILL.
 #[test]
 fn production_teardown_budget_is_the_documented_bound() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     assert_eq!(
         TEARDOWN_BUDGET,
         TeardownBudget {
@@ -424,6 +432,7 @@ fn view(uid: &str) -> objs::AgentView {
 /// recreated same-name Agent) = first.
 #[tokio::test]
 async fn repeat_pending_detection_follows_the_last_written_body() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let ag = view("uid-1");
     let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
     assert!(
@@ -466,6 +475,7 @@ async fn repeat_pending_detection_follows_the_last_written_body() {
 /// then only once the reason changes; repeats log at debug instead.
 #[tokio::test]
 async fn warn_first_pending_warns_once_per_reason() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let ag = view("uid-1");
     let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
     let mut warns = 0;
@@ -487,6 +497,7 @@ async fn warn_first_pending_warns_once_per_reason() {
 /// and abandons the attempt like a mid-flight cancel (`None`).
 #[tokio::test]
 async fn an_abandoned_pre_spawn_attempt_revokes_the_broker_and_removes_the_dirs() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let dir = temp_dir("prespawn-abandon");
     let id = "ag-abandon";
     let (rootfs, _scratch) = prepare_sandbox_dirs(&dir, id).unwrap();

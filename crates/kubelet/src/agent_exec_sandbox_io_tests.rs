@@ -25,8 +25,12 @@ use crate::agent_objects as objs;
 use crate::agent_sandbox_plan::workspace::isolated::{self as sbx_io, test_hook};
 use crate::agent_sandbox_plan::{attempt_dir, attempt_id};
 
-/// Short bound: the shape is under test, not its size.
-const WAIT: Duration = Duration::from_millis(300);
+/// Short bound: the shape is under test, not its size. Wide enough (2 s)
+/// to survive parallel-test CPU contention on a busy host: the budget is
+/// both the wedge-expiry timeout and the live success-path budget, and a
+/// 300 ms budget flaked as `WorkspaceIOTimeout` under load (trial-closure
+/// r3, 2026-12-03).
+const WAIT: Duration = Duration::from_millis(2000);
 /// How long a case waits for a deterministic event (a worker entering its
 /// gate, a key being released); a regression fails instead of hanging.
 const SETTLE: Duration = Duration::from_secs(5);
@@ -148,6 +152,7 @@ fn assert_nothing_started(data: &Path) {
 /// exactly when the worker returns.
 #[tokio::test]
 async fn a_hung_policy_write_is_pending_with_nothing_started_and_quarantines_the_workspace() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let h = harness("policy").await;
     let ws = ws_key(&h.data);
     let gate = test_hook::arm(&ws);
@@ -214,6 +219,7 @@ async fn a_hung_policy_write_is_pending_with_nothing_started_and_quarantines_the
 /// returns.
 #[tokio::test]
 async fn a_hung_staging_after_the_running_write_is_pending_and_releases_the_identity() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let h = harness("staging").await;
     let stage = stage_key(&h.data);
     let gate = test_hook::arm(&stage);
@@ -275,6 +281,7 @@ async fn a_hung_staging_after_the_running_write_is_pending_and_releases_the_iden
 /// never Pending) and quarantines nothing: the worker returned.
 #[tokio::test]
 async fn a_failed_policy_write_is_terminal_and_leaves_no_quarantine() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let h = harness("policy-fail").await;
     let ws = ws_key(&h.data);
     std::fs::create_dir_all(ws.join(".init-pro").join("policy.json")).unwrap(); // a planted dir
@@ -298,6 +305,7 @@ async fn a_failed_policy_write_is_terminal_and_leaves_no_quarantine() {
 /// EACCES/EROFS/ENOENT keeps the caller's terminal shape (`None`).
 #[test]
 fn post_stage_workspace_errors_split_transient_from_deterministic() {
+    let _io_serial = crate::io_test_serial::gate().blocking_lock();
     use std::io::ErrorKind;
 
     for e in [
