@@ -347,9 +347,79 @@ conformance golden gate (T0.6, Q59)** that every later TODO must keep green.
     已记 F11 (跑前停 agent + 删 bridge, 跑后复删再启动)。
     2026-11-16 复核: 停后未沉降首跑 69/4 假阴性, 沉降 1–2 min 后同树同二进制 73/0 — 规约补「停后等沉降」一条 (F11)。
 - **As-built (长稳清扫 2026-11-26, P-E)** — golden 清单进入机器登记册: 15 个
-  shard / 100 个 case id (G01–G113) 以 `runner = "golden"` 逐条登记在
+  shard / 100 个 case id (G01–G113) (当时口径; 计数订正见下方 review-closeout 条) 以
+  `runner = "golden"` 逐条登记在
   `e2e/cases.d/*.toml`; `scripts/e2e-coverage.sh` (all-gates 门禁 9) 校验
   登记册 ↔ `all-gates.sh` BATTERY ↔ index.md done-TODO 覆盖 ↔ 门禁日志里
   实际出现的 case id (`--logs`); `golden/README.md` 清单行按事实重写。
+- **As-built (review-closeout 2026-12-01b; 仅计数口径订正 + 证据, golden 清单 /
+  harness 不变, 无状态变化)** — 上条「100 个 case id (G01–G113)」为当时口径, 以
+  `e2e/cases.d/*.toml` 为 SSOT 复核: golden G id = **84** 个 shard case id (15 个
+  shard; 编号有空洞, 退役 id 不复用) + 5 个 harness gate (G01–G05, 登记在
+  `golden-conformance` 门禁套件) = **89 个 distinct G id**; 完整跑一遍打印 **97 条 OK
+  断言行 / 0 FAIL** (g24 registry pull best-effort SKIP 时; 实跑通过时 **98**, 同一 G24 id 而非新
+  case, id 数仍 89; 2026-12-01c review-fix r2 订正口径; 多腿 case 如 G25/G26/G30 每腿一条 verdict,
+  断言行 ≠ id 数)。
+  登记册全体 = **46 suites / 319 cases** (11 个 cases.d 文件; battery 22 ==
+  runner=battery); registry-wide **96 个 G 前缀 id** 仅在计入 `agent-exec-e2e` 的 7 个
+  单位数 `G1`–`G7` 时成立 (独立命名空间, 非 golden case, 不得混算)。G60–G63 登记在
+  `golden:workloads`, G64–G66 登记在 `golden:cronworkflows` (workloads.sh 的 400 行
+  溢出 shard, 与之共用同一 server+agent 对、随其 SKIP, 该 SKIP 行点名 G60–G66)。
+  证据 (本卡对本轮 all-gates 的唯一一次引用): review-closeout all-gates r1
+  (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 +08, rc=0,
+  `RESULT: PASS`, gates=11 rows=33 fails=0 skips=0): 门禁 7 golden-conformance
+  **97 passed / 0 failed** (唯一 best-effort `SKIP g24 sandbox smoke`), 门禁 9
+  e2e-coverage PASS (`46 suites from 11 files`; 46 suites / 319 cases / layers L0-L9,
+  done TODOs covered=35 weak=2 exempt=6, checks failed=0; 35 套件日志核对, 0 skipped
+  suite —— 第 9 道 `--logs` 只核对 battery / golden 行: 15 个 golden shard 对同一份门禁 7 日志并集
+  核对 + 22 battery 各对自己的 `e2e-<script>.sh.log` − 2, gate / ci / manual / tool 行 (含 G01–G05)
+  不核对, `cases = []` 不计入 (2026-12-01c review-fix r2 订正口径)); workspace **2198/0/0**,
+  clippy -D warnings PASS, battery 22/22, parity 32/0;
+  源码指纹前后 `c2087720…e7fa7` 一致 (仅描述测试窗口内被测代码); 宿主监控 49 窗口
+  `external_heavy_io=none`。**定性**: 正确性 + 该窗口清洁证据; 11-30 的 1984 测试
+  all-gates 与 2026-12-01 清洁 r4 10800 s soak PASS 均为本轮修改前代码面的历史证据;
+  该 r1 代码面 (同一二进制; 自 2026-12-01c review-fix r2 起为旧代码面历史, r2 all-gates PENDING)
+  的清洁 10800 s soak 见下条 **PASS 7/7**; 代码未提交。全文: index.md 2026-12-01b 条目 /
+  phase-4-closure §19。
+- **As-built (2026-12-01, review-closeout r1 代码面清洁 10800 s 常速 soak PASS 7/7; 自
+  2026-12-01c review-fix r2 起为**旧代码面历史证据** —— r2 代码面的清洁 soak PENDING, 本条不
+  宣称任何 r2 PASS; 全文只在本条, 其他卡仅指针 + 关键结果; 仅证据, 无代码/脚本改动, 无状态
+  变化)** — 被测 = 上条 all-gates r1 的同一未提交工作树 (T0.6 口径: 关闭**该 r1 代码面**的清洁
+  SK3/RSS 验收阻塞, 不翻 TODO 状态; r2 实现与证据状态见 index.md 2026-12-01c 条目)。配置:
+  `scripts/soak-e2e.sh` (`script=da0da2a` = HEAD 未改, 脚本 sha256 `41e14bdd…76f9`),
+  `SOAK_SECONDS=10800 SOAK_ITER_SLEEP=1 SOAK_WATCH=1` (pacing 1 s), 默认
+  allocator (`allocator=default`, `MALLOC_ARENA_MAX=unset`), `SOAK_RSS_BOUND_MB=160`, 30 s
+  采样, 完整 net/mount/PID ns + 双信号复位 (`unshare --net --mount --pid --fork
+  --mount-proc`, lo + dummy0), 非宿主网络; 日志
+  `/tmp/soak-review-closeout-clean-10800-r1.log` (rc 文件 `…r1.rc` = 0), 2026-12-01
+  07:56:46 → 10:56:46 (+08:00), rc=0, **`PASS soak-e2e (7 checks, 10800s)`**。
+  **溯源 (二进制)**: 独立二进制 `/tmp/init-pro-soak-review-closeout-clean-10800-r1` sha256
+  `ec9cd211e7b1c18b903cf3890e71c40f12dc07ba5362ea6808b355875efacfac` ==
+  `target/debug/init-pro`, 跑前/跑后两对均相等; 该 sha 正是上条 all-gates r1 门禁 2
+  `cargo build` 的**跑后**二进制 (`…r1.binary-after.sha256`; 跑前 `3f2aea2f…` 为更早构建)
+  —— soak 跑的就是 all-gates r1 测过的同一二进制。**溯源 (源码指纹, 两个指纹不得混用)**:
+  soak 冻结指纹 `1351559784cfbb9ba42b2d63d75f645c704d41b6565e9ef19ac4f7decef0d9ae`
+  跑前 = 跑后; 它与 all-gates r1 的 `c2087720…e7fa7` 不同 —— 两者同为全树内容指纹
+  (`git ls-files` 含 plans/CHANGELOG docs), 差异只来自 all-gates 结束 (07:20:13) 与 soak
+  启动 (07:56:39) 之间的 **docs 锁步登记** (post-docs-lockstep; 两次 git-status 对比,
+  新增修改仅 `features/kubelet.md` / `plan/00-foundation.md` / `plan/04-node.md` 等 docs,
+  非 Rust 代码改动)。`c2087720…` 只描述 all-gates 测试窗口, `13515597…` 只描述 soak 窗口
+  冻结的树; 本条登记本身 (纯 docs) 又会使树离开 `13515597…`, 不影响上述证据。
+  **观测 (7/7)**: SK1 boot rdb:// + registry /v2/ + servicepipelines CRD; **SK2 8516 轮
+  (界 5400) ERRS=0, 568 次 bump → 10 个 Build children, 无同 tag 多 child, last = observed =
+  b8506** (与 r4 的 574 → 10 同一 newest-N 有界形态); **SK3 RSS 49M 首 / 136M 峰 / 115M 末
+  (359 样本, 界 首+160 = 209M, 峰值在界内)**; SK4 fds 26 → 28 (界 +32); SK5 threads
+  52 → 52 (界 +16); SK6 SIGTERM → exit 0 in 0 s (界 20 s); SK7 重启后 soak-keeper 保留 +
+  registry newest-10 标签 (`b8371 … b8506`) + keep-tag `b1`, `observedTag=b8506` == last bump。
+  **清洁性**: 独立宿主监控 359 窗口全部 `external_heavy_io=none` (0 seen), 无污染/ABORT;
+  server 日志 2 次优雅 drain (SK6 + SK7 重启), 0 ERROR / 0 WARN; 跑后宿主 cni0 / 默认路由
+  不变, iptables 仅 iptables-save 时间戳差异, 无残留进程/挂载。**定性**: 关闭**该 r1 代码面** (自
+  2026-12-01c review-fix r2 起为旧代码面历史; r2 清洁 soak PENDING) 的清洁 10800 s SK3/RSS
+  验收阻塞 —— 仅为验收证据, **不是** heap 根因修复或对未来代码面的
+  保证 (慢增长机制仍未做 heap profile: 峰 136M vs 首 49M); **不构成**真硬件 / 多节点 /
+  canary 翻回动态证据 (单节点 dummy0, soak 不翻 tag 回旧值)。历史 `/tmp/soak10800.log` 6/7、
+  11-28 r1/r2 中止、r3 污染 FAIL, 以及 11-30→12-01 r4 (旧代码面: 指纹 `1d07225b…`, 二进制
+  `48cbc523…`; 其 PASS 只对该旧代码面成立) 记录原样保留。指针: 01 卡 T1.2 / 03 卡 T3.1 /
+  04 卡 T4.2 / 07 卡 T7.7 / 08 卡 T8.3+T8.5 的 review-closeout 2026-12-01b 条。
 
 - **依赖 / Depends on** — T0.1

@@ -1,15 +1,25 @@
-//! REST per-item handlers: get / replace / delete / patch (T1.2b + T1.2c)
+//! REST per-item handlers: get / replace / patch (T1.2b + T1.2c)
 //! — the shared `do_*` logic the axum wrappers in [`crate::item_http`]
-//! delegate to (split in **S52-D0**, file-size cap).
+//! delegate to (split in **S52-D0**, file-size cap). The DELETE route lives
+//! in [`crate::item_delete`] (finalizer-gated soft delete; it reads
+//! [`has_finalizers`] here) and the Orphan propagation marker plumbing in
+//! [`crate::item_orphan`]; the finalizer-completion sweep this module's
+//! PUT/PATCH write path triggers is [`finalize_if_complete`] below.
 //!
 //! Subroutes (core group `""` + grouped):
 //!  - `GET    /<collection>/<name>` -> read one object
 //!  - `PUT    /<collection>/<name>` -> replace (honours `metadata.resourceVersion` CAS)
 //!    or server-side apply when Content-Type: application/apply-patch+yaml
-//!  - `DELETE /<collection>/<name>` -> delete (honours `?resourceVersion=` CAS);
-//!    finalizer-gated soft delete + `propagationPolicy=Orphan` (T3.1b, Q20)
+//!  - `DELETE /<collection>/<name>` -> see [`crate::item_delete`]
 //!  - `PATCH  /<collection>/<name>` -> strategic-merge / merge / json-patch
 //!    or server-side apply when Content-Type: application/apply-patch+yaml
+//!    (a patch without a caller `metadata.resourceVersion` precondition
+//!    replays on the newest object after a CAS conflict, bounded — see
+//!    [`crate::patch_conflict`]; an explicit RV keeps the immediate 409).
+//!    Review fix: the patch target carries the GET-projected RV
+//!    (`mod_revision`), a JSON-Patch `test /metadata/resourceVersion` is
+//!    checked against it (stale -> 409, zero writes), and the wire-only RV
+//!    is stripped before the raw storage write (no stale RV in the blob).
 //!
 //! **S52-D0** (T4.3 Scope C follow-up / Q44): `do_replace` / `do_patch`
 //! run the Service write-path admission (`service_ip::validate_on_write`,
@@ -19,34 +29,31 @@
 //! `api::validate::admit` on the FINAL merged object — the same
 //! cross-resource admission as create/replace, closing the patch-side
 //! bypass of the supported-subset gates (e.g. SCTP NetworkPolicy ports).
+//!
+//! **Third-round review (P2)**: both write paths enforce the request
+//! identity (`state::check_type_meta` / `check_url_name` /
+//! `normalize_metadata_shape` / `reconcile_namespace`): a body or patched
+//! result naming another kind / apiVersion, another object name, a foreign
+//! namespace, or carrying a non-object `metadata` is a `400` with zero
+//! writes (a PUT body WITHOUT a name still takes the URL name); the FINAL
+//! object must pass the identity fence (`require_final_identity`, `422`)
+//! and `admit` again before the CAS write.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
 use serde_json::Value;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{storage_error, ApiError};
+use crate::item_delete::forget_node_tunnel;
 use crate::pod_workspace;
 use crate::service;
 use crate::service_ip;
 use crate::state::{
-    item_key, resolve, resource_revision, set_namespace, set_resource_version, set_type_meta,
-    AppState, Loc,
+    check_type_meta, check_url_name, item_key, normalize_metadata_shape, reconcile_namespace,
+    require_final_identity, resolve, resource_revision, set_object_name, set_resource_version,
+    set_type_meta, strip_resource_version, AppState, Loc,
 };
-
-/// `DELETE /<item>?resourceVersion=&propagationPolicy=&dryRun=`.
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct DeleteParams {
-    #[serde(default, rename = "resourceVersion")]
-    pub resource_version: Option<String>,
-    /// Deletion propagation policy (T3.1b, Q20): `Orphan` strips
-    /// ownerReferences instead of cascading; `Background` (and `Foreground`,
-    /// treated as Background in v1) is the default hard delete.
-    #[serde(default, rename = "propagationPolicy")]
-    pub propagation_policy: Option<String>,
-}
 
 // ---------------------------------------------------------------------------
 // Shared logic (do_*)
@@ -85,7 +92,52 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
         return ApiError::NotFoundResource.into_response();
     }
     let key = item_key(loc, &res, name);
-    let if_revision = resource_revision(&body);
+    // A PUT body must be a JSON object: a scalar/array body used to fall
+    // through `set_type_meta`/admission as a no-op and replace the stored
+    // object with a non-object blob (the same admission bypass the PATCH
+    // side closed in `apply_patch`).
+    if !body.is_object() {
+        return ApiError::BadRequest("the request body must be a JSON object".into())
+            .into_response();
+    }
+    // Third-round review (P2): the body must name the resource served by
+    // the URL and the object on it -- a Service body PUT to a ConfigMap URL
+    // used to be silently retyped, and a body carrying no (or a different)
+    // `metadata.name` was persisted as such (nameless objects break every
+    // `ns/name`-keyed informer). A missing / empty name takes the URL name;
+    // everything else is a `400` before any read/write. `metadata: null`
+    // is the zero value (removed), any other non-object a `400`.
+    if let Err(message) = check_type_meta(&body, &res.api_version, &res.kind) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    if let Err(message) = normalize_metadata_shape(&mut body) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    if let Err(message) = check_url_name(&body, name) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    if crate::state::object_name(&body)
+        .as_deref()
+        .unwrap_or("")
+        .is_empty()
+    {
+        set_object_name(&mut body, name);
+    }
+    // Strict RV wire typing (review fix): `null` / `""` mean "no
+    // precondition", but a malformed value must be a `400 Invalid` BEFORE
+    // any read/write -- never a silent unconditional write (the old
+    // `.parse().ok()` degraded it to `None`).
+    let if_revision = match resource_revision(&body) {
+        Ok(revision) => revision,
+        Err(message) => {
+            return ApiError::InvalidValue {
+                kind: res.kind.clone(),
+                name: name.to_string(),
+                message,
+            }
+            .into_response();
+        }
+    };
     set_type_meta(&mut body, &res.api_version, &res.kind);
     // Upstream parity: a replace on a namespaced path owns the namespace.
     // Default it from the URI when the body omits it (kubectl replace/apply
@@ -94,17 +146,8 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
     // `metadata.namespace`, which desynced every informer cache keyed
     // `ns/name` (the G18 golden hang: Deployment status never rewritten).
     if let Some(ns) = &loc.namespace {
-        let body_ns = body
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if body_ns.is_empty() {
-            set_namespace(&mut body, ns);
-        } else if body_ns != ns {
-            return ApiError::BadRequest(format!(
-                "metadata.namespace: Invalid value: {body_ns}: must match the request namespace {ns}"
-            ))
-            .into_response();
+        if let Err(message) = reconcile_namespace(&mut body, ns) {
+            return ApiError::BadRequest(message).into_response();
         }
     }
     // T7.5b (Q43, post-review): PUT replace runs the same Pod anyhome
@@ -131,37 +174,101 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
             .into_response();
         }
     }
+    // Second-round review (P1): every PUT now reads the live object first --
+    // the server-owned deletion state (`deletionTimestamp` / `finalizers`)
+    // and the uid fence are compared against it, and an explicit caller RV is
+    // enforced before any admission (a stale replace is the exact storage
+    // `Conflict` with zero writes, and the 409 wins over the Service 422 --
+    // golden parity `put-n`). A missing object is the same 404 storage would
+    // have produced.
+    let stored = match st.store.get(&key).await {
+        Ok(Some(cur)) => cur,
+        Ok(None) => {
+            return ApiError::NotFound {
+                kind: res.kind.clone(),
+                name: name.to_string(),
+            }
+            .into_response()
+        }
+        Err(e) => return storage_error(e, &res.kind, name).into_response(),
+    };
+    if let Some(expected) = if_revision {
+        if expected != stored.mod_revision {
+            return storage_error(
+                storage::StorageError::Conflict {
+                    key: key.as_path(),
+                    expected: Some(expected),
+                    have: Some(stored.mod_revision),
+                },
+                &res.kind,
+                name,
+            )
+            .into_response();
+        }
+    }
+    // `metadata.deletionTimestamp` / `metadata.finalizers` are server-owned:
+    // a replace may not add a stamp to a live object, alter or clear a
+    // terminating object's stamp (an omitted/null stamp restores the stored
+    // one), add a finalizer to a terminating object, or persist a malformed
+    // finalizer list. `metadata.uid` is immutable (a stale full-body replace
+    // for a recreated object must not overwrite the new incarnation).
+    if let Err(violation) = crate::deletion::guard_finalizers(Some(&stored.value), &body) {
+        return crate::deletion::finalizer_violation(violation, &res.kind, name).into_response();
+    }
+    match crate::deletion::guard_timestamp(&stored.value, &body) {
+        Ok(None) => {}
+        Ok(Some(stored_ts)) => {
+            // Malformed metadata is a client error (400), never an internal
+            // one (review fix: a non-object `metadata` used to answer 500).
+            if let Err(message) = crate::deletion::set_stamp(&mut body, &stored_ts) {
+                return ApiError::BadRequest(message).into_response();
+            }
+        }
+        Err(violation) => {
+            return crate::deletion::timestamp_violation(violation, &res.kind, name).into_response()
+        }
+    }
+    if crate::deletion::uid_mismatch(&stored.value, &body) {
+        return ApiError::Conflict {
+            kind: res.kind.clone(),
+            name: name.to_string(),
+        }
+        .into_response();
+    }
+    // The other half of the fence: a body WITHOUT a uid (a hand-written
+    // manifest) is "no opinion" -- the stored, server-assigned uid is
+    // carried into the persisted body instead of being blanked.
+    if let Err(message) = crate::deletion::preserve_uid(&stored.value, &mut body) {
+        return ApiError::BadRequest(message).into_response();
+    }
+    // Third-round review (P2): the final body must carry its identity -- the
+    // URL name and a uid (carried from the stored object above; a legacy
+    // stored object without one gets it assigned here). `422`, zero writes.
+    crate::state::ensure_object_uid(&mut body);
+    if let Err(message) = require_final_identity(&body, name) {
+        return ApiError::Invalid {
+            kind: res.kind.clone(),
+            message,
+        }
+        .into_response();
+    }
+    // The Orphan propagation marker is server-owned (Q20): a full-body
+    // replace that drops it from a terminating object would make the
+    // finalizer-completion DELETE event lose its Orphan propagation (the GC
+    // would cascade instead of orphaning). A stored marker is restored into
+    // the persisted body; a client-introduced one is rejected.
+    if let Err(message) = crate::item_orphan::guard_orphan_marker(Some(&stored.value), &mut body) {
+        return ApiError::BadRequest(message).into_response();
+    }
     // S52-D0 (T4.3 Scope C follow-up / Q44): Service write-path admission —
     // the FINAL replace body is validated against the stored object BEFORE
     // the write: a set clusterIP/nodePort is immutable (change or drop ->
     // 422), otherwise the create-path judgment (validate-or-allocate) runs.
     if res.kind == "Service" {
-        let stored = match st.store.get(&key).await {
-            Ok(cur) => cur,
-            Err(e) => return storage_error(e, &res.kind, name).into_response(),
-        };
-        // Golden parity (`put-n`): an optimistic-concurrency conflict (409)
-        // wins over write-path admission (422) — a stale replace fails with
-        // the exact storage `Conflict` it produced before this hook existed;
-        // validation never sees a superseded body.
-        if let (Some(expected), Some(cur)) = (if_revision, stored.as_ref()) {
-            if expected != cur.mod_revision {
-                return storage_error(
-                    storage::StorageError::Conflict {
-                        key: key.as_path(),
-                        expected: Some(expected),
-                        have: Some(cur.mod_revision),
-                    },
-                    &res.kind,
-                    name,
-                )
-                .into_response();
-            }
-        }
         if let Err(service::ServiceError::Invalid(message)) = service_ip::validate_on_write(
             &st.store,
             &key,
-            stored.as_ref().map(|e| &e.value),
+            Some(&stored.value),
             &mut body,
             &st.service_cidr,
         )
@@ -174,195 +281,30 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
             .into_response();
         }
     }
-    match st.store.update(&key, body, if_revision).await {
-        Ok(entry) => {
-            let entry = if res.kind == "Service" {
-                // The create-path CAS self-heal precedent (collection.rs):
-                // a write race that re-took our values is repaired, never
-                // failed here.
-                let entry = service::heal_nodeport_collision(&st.store, &key, entry).await;
-                service_ip::heal_clusterip_collision(&st.store, &key, entry, &st.service_cidr).await
-            } else {
-                entry
-            };
-            finalize_if_complete(st, &key, &entry).await;
-            let mut v = entry.value;
-            set_resource_version(&mut v, entry.mod_revision);
-            (StatusCode::OK, Json(v)).into_response()
+    // Third-round review (P2): admission runs again on the FINAL body (after
+    // the server-owned restorations above) so the persisted object is
+    // exactly what was validated -- `422 Invalid`, zero writes.
+    if let Err(message) = api::validate::admit(&loc.group, &res.kind, &body) {
+        return ApiError::Invalid {
+            kind: res.kind.clone(),
+            message,
         }
-        Err(e) => storage_error(e, &res.kind, name).into_response(),
+        .into_response();
     }
-}
-
-/// Finalizer-gated DELETE (TODO **T3.1b**, decision **Q20**):
-///
-/// 1. read-first: the live body decides the delete mode (absent -> `404`);
-/// 2. `metadata.finalizers` non-empty -> soft delete: stamp
-///    `metadata.deletionTimestamp` (idempotent: already-stamped objects are
-///    returned unchanged); the object stays until a writer empties the
-///    finalizers (see [`finalize_if_complete`]);
-/// 3. `propagationPolicy=Orphan` -> CAS-update the
-///    `init-pro.io/deletion-propagation` annotation in, then hard delete so
-///    the emitted DELETE event carries the marker the GC reads;
-/// 4. otherwise -> hard delete (`Background`; `Foreground` is simplified to
-///    `Background` in v1 -- foreground finalizers are not modeled, Q20).
-///
-/// For finalizer-less objects the wire behavior is byte-identical to the
-/// pre-T3.1b path (golden G10/G11).
-pub(crate) async fn do_delete(
-    st: &AppState,
-    loc: &Loc,
-    name: &str,
-    params: &DeleteParams,
-) -> Response {
-    let res = match resolve(&st.registry, &loc.group, &loc.version, &loc.resource) {
-        Some(r) => r,
-        None => return ApiError::NotFoundResource.into_response(),
-    };
-    if res.scope.is_namespaced() != loc.namespace.is_some() {
-        return ApiError::NotFoundResource.into_response();
-    }
-    let key = item_key(loc, &res, name);
-    let cas_revision = params
-        .resource_version
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok());
-    let current = match st.store.get(&key).await {
-        Ok(Some(entry)) => entry,
-        Ok(None) => {
-            return ApiError::NotFound {
-                kind: res.kind,
-                name: name.to_string(),
-            }
-            .into_response()
-        }
-        Err(e) => return storage_error(e, &res.kind, name).into_response(),
-    };
-    if has_finalizers(&current.value) {
-        let response = soft_delete(st, &res, &key, current, cas_revision, name).await;
-        forget_node_tunnel(st, &res, name);
-        return response;
-    }
-    if params.propagation_policy.as_deref() == Some("Orphan") {
-        let response = orphan_delete(st, &res, &key, current, name).await;
-        forget_node_tunnel(st, &res, name);
-        return response;
-    }
-    match st.store.delete(&key, cas_revision).await {
-        Ok(Some(entry)) => {
-            forget_node_tunnel(st, &res, name);
-            OkDeleted {
-                value: entry.value,
-                mod_revision: entry.mod_revision,
-                api_version: &res.api_version,
-                kind: &res.kind,
-            }
-            .response()
-        }
-        Ok(None) => ApiError::NotFound {
-            kind: res.kind,
-            name: name.to_string(),
-        }
-        .into_response(),
-        Err(e) => storage_error(e, &res.kind, name).into_response(),
-    }
-}
-
-/// A8 (T4.5 / Q65): a Node that leaves the API takes its reverse-relay
-/// tunnel state with it -- `parkToken` and generation die with the object,
-/// so a decommissioned node can neither re-park with a stale credential nor
-/// keep an entry alive for the life of the process.
-fn forget_node_tunnel(st: &AppState, res: &crate::state::Resolved, name: &str) {
-    if res.kind == "Node" {
-        st.tunnels.forget(name);
-    }
-}
-
-/// Shorthand for the hard-delete 200 body: the removed object with fresh
-/// `resourceVersion` + type meta projected (Q10 wire shape).
-struct OkDeleted<'a> {
-    value: Value,
-    mod_revision: u64,
-    api_version: &'a str,
-    kind: &'a str,
-}
-
-impl OkDeleted<'_> {
-    fn response(self) -> Response {
-        let mut v = self.value;
-        set_resource_version(&mut v, self.mod_revision);
-        set_type_meta(&mut v, self.api_version, self.kind);
-        (StatusCode::OK, Json(v)).into_response()
-    }
-}
-
-/// Soft delete: stamp `deletionTimestamp` (first DELETE only; repeat DELETEs
-/// return the stored body unchanged -- idempotent, upstream parity).
-async fn soft_delete(
-    st: &AppState,
-    res: &crate::state::Resolved,
-    key: &storage::Key,
-    current: storage::StoredEntry,
-    cas_revision: Option<u64>,
-    name: &str,
-) -> Response {
-    if current
-        .value
-        .pointer("/metadata/deletionTimestamp")
-        .is_some()
-    {
-        return OkDeleted {
-            value: current.value,
-            mod_revision: current.mod_revision,
-            api_version: &res.api_version,
-            kind: &res.kind,
-        }
-        .response();
-    }
-    let mut body = current.value;
-    set_deletion_timestamp(&mut body, &deletion_now());
-    // Prefer the request's resourceVersion CAS when present, else pin the
-    // revision we just read (both lose the race identically -> 409).
-    let if_revision = cas_revision.or(Some(current.mod_revision));
-    match st.store.update(key, body, if_revision).await {
-        Ok(entry) => OkDeleted {
-            value: entry.value,
-            mod_revision: entry.mod_revision,
-            api_version: &res.api_version,
-            kind: &res.kind,
-        }
-        .response(),
-        Err(e) => storage_error(e, &res.kind, name).into_response(),
-    }
-}
-
-/// Orphan delete: write the propagation marker, then hard delete with the
-/// fresh revision so the DELETE event (what the GC consumes) carries it.
-async fn orphan_delete(
-    st: &AppState,
-    res: &crate::state::Resolved,
-    key: &storage::Key,
-    current: storage::StoredEntry,
-    name: &str,
-) -> Response {
-    let mut body = current.value;
-    merge_annotation(&mut body, "init-pro.io/deletion-propagation", "Orphan");
-    match st.store.update(key, body, Some(current.mod_revision)).await {
-        Ok(entry) => match st.store.delete(key, Some(entry.mod_revision)).await {
-            Ok(Some(deleted)) => OkDeleted {
-                value: deleted.value,
-                mod_revision: deleted.mod_revision,
-                api_version: &res.api_version,
-                kind: &res.kind,
-            }
-            .response(),
-            Ok(None) => ApiError::NotFound {
-                kind: res.kind.clone(),
-                name: name.to_string(),
-            }
-            .into_response(),
-            Err(e) => storage_error(e, &res.kind, name).into_response(),
-        },
+    // The RV is wire-only (Q10): the raw storage blob must not persist the
+    // caller's precondition or the GET projection (the PATCH path strips it
+    // too, review fix).
+    strip_resource_version(&mut body);
+    // ALWAYS a CAS (review fix): an explicit caller RV is enforced above and
+    // is the storage CAS revision; WITHOUT one the revision of the read that
+    // passed every guard above is used -- never `None`. `update(key, .., None)`
+    // was a blind write that could overwrite a concurrent DELETE's stamp, a
+    // concurrent delete+recreate (new uid!) or any newer revision between the
+    // read and the write. A lost race is the exact storage `409 Conflict`
+    // with zero writes.
+    let cas_revision = Some(if_revision.unwrap_or(stored.mod_revision));
+    match st.store.update(&key, body, cas_revision).await {
+        Ok(entry) => patch_written(st, &res, &key, name, entry).await,
         Err(e) => storage_error(e, &res.kind, name).into_response(),
     }
 }
@@ -382,71 +324,160 @@ pub(crate) async fn do_patch(
         return ApiError::NotFoundResource.into_response();
     }
     let key = item_key(loc, &res, name);
-    let current = match st.store.get(&key).await {
-        Ok(Some(e)) => e,
-        Ok(None) => {
-            return ApiError::NotFound {
-                kind: res.kind,
-                name: name.to_string(),
+    // T1.2c follow-up (the "merge-patch 并发 409" defect in
+    // plans/init-pro/plan/01-api.md): a PATCH without a caller
+    // `metadata.resourceVersion` precondition replays on the newest object
+    // after a CAS conflict, bounded by `MAX_PATCH_CONFLICT_RETRIES`; an
+    // explicit RV precondition keeps the immediate 409 (upstream apiserver
+    // semantics). Each attempt starts from a freshly read JSON object, so
+    // concurrent field updates are never lost. The read / project / test /
+    // CAS / replay state machine lives in `patch_conflict::replay_patch`
+    // (shared with the `nodes/status` subresource); the closure below owns
+    // the main-resource "apply the patch + run admission" step.
+    let written = crate::patch_conflict::replay_patch(
+        st,
+        &key,
+        &res.kind,
+        name,
+        content_type,
+        patch,
+        |mut merged, current| {
+            // `prepare` is `FnMut` (one future per replay attempt), so the
+            // `async move` block must only take ownership of `Copy` values:
+            // re-borrow the request-scoped `res` / `key` here and let each
+            // attempt move the `&` (shared references are `Copy`), keeping
+            // the owned values available to the caller after the replay.
+            let (res, key) = (&res, &key);
+            async move {
+                if let Err(e) = apply_patch(&mut merged, content_type, patch) {
+                    return Err(e.into_response());
+                }
+                // Third-round review (P2): a patch may not RETYPE the object
+                // (a `kind` / `apiVersion` the URL does not serve is a `400`
+                // -- the generic PUT/apply rule, which the patch side used to
+                // bypass by overwriting the type meta unconditionally).
+                if let Err(message) = check_type_meta(&merged, &res.api_version, &res.kind) {
+                    return Err(ApiError::BadRequest(message).into_response());
+                }
+                set_type_meta(&mut merged, &res.api_version, &res.kind);
+                // Nor may it leave a non-object `metadata` (JSON-Patch
+                // `replace /metadata`), RENAME the object (a merge /
+                // JSON-Patch `metadata.name` edit would desync every
+                // `ns/name`-keyed informer: upstream `checkName`), or MOVE it
+                // to another namespace -- all `400` before any write.
+                if let Err(message) = normalize_metadata_shape(&mut merged) {
+                    return Err(ApiError::BadRequest(message).into_response());
+                }
+                if let Err(message) = check_url_name(&merged, name) {
+                    return Err(ApiError::BadRequest(message).into_response());
+                }
+                if let Some(ns) = &loc.namespace {
+                    if let Err(message) = reconcile_namespace(&mut merged, ns) {
+                        return Err(ApiError::BadRequest(message).into_response());
+                    }
+                }
+                // Second-round review (P1): the server-owned deletion state
+                // is guarded on the FINAL merged object against the raw live
+                // entry -- a patch may not add / clear / alter a stamp, add a
+                // finalizer to a terminating object, persist a malformed
+                // finalizer list, or rewrite `metadata.uid`.
+                if let Err(violation) =
+                    crate::deletion::guard_finalizers(Some(&current.value), &merged)
+                {
+                    return Err(
+                        crate::deletion::finalizer_violation(violation, &res.kind, name)
+                            .into_response(),
+                    );
+                }
+                match crate::deletion::guard_timestamp(&current.value, &merged) {
+                    Ok(None) => {}
+                    Ok(Some(stored_ts)) => {
+                        if let Err(message) = crate::deletion::set_stamp(&mut merged, &stored_ts) {
+                            return Err(ApiError::BadRequest(message).into_response());
+                        }
+                    }
+                    Err(violation) => {
+                        return Err(crate::deletion::timestamp_violation(
+                            violation, &res.kind, name,
+                        )
+                        .into_response())
+                    }
+                }
+                if crate::deletion::uid_mismatch(&current.value, &merged) {
+                    return Err(ApiError::Conflict {
+                        kind: res.kind.clone(),
+                        name: name.to_string(),
+                    }
+                    .into_response());
+                }
+                // A patch that dropped / blanked `metadata.uid` (e.g. a
+                // JSON-Patch `remove`) keeps the stored identity.
+                if let Err(message) = crate::deletion::preserve_uid(&current.value, &mut merged) {
+                    return Err(ApiError::BadRequest(message).into_response());
+                }
+                // Third-round review (P2): the FINAL merged object must carry
+                // its identity -- URL name + uid (a legacy stored object
+                // without one gets it assigned here). `422`, zero writes.
+                crate::state::ensure_object_uid(&mut merged);
+                if let Err(message) = require_final_identity(&merged, name) {
+                    return Err(ApiError::Invalid {
+                        kind: res.kind.clone(),
+                        message,
+                    }
+                    .into_response());
+                }
+                // Server-owned Orphan marker (Q20): restored from the live
+                // object, never dropped by a patch (same rule as PUT/apply).
+                if let Err(message) =
+                    crate::item_orphan::guard_orphan_marker(Some(&current.value), &mut merged)
+                {
+                    return Err(ApiError::BadRequest(message).into_response());
+                }
+                // S53 (Q64 review P1-①): PATCH runs the same cross-resource
+                // admission as create/replace — the FINAL merged object is checked
+                // before the CAS write (a patch/apply could previously smuggle an
+                // out-of-subset spec past the create-path gate, e.g. SCTP
+                // NetworkPolicy ports).
+                if let Err(message) = api::validate::admit(&loc.group, &res.kind, &merged) {
+                    return Err(ApiError::Invalid {
+                        kind: res.kind.clone(),
+                        message,
+                    }
+                    .into_response());
+                }
+                // S52-D0 (T4.3 Scope C, Q44): Service write-path admission —
+                // the FINAL merged object (post-patch) is validated
+                // against the stored object BEFORE the CAS write: a set
+                // clusterIP/nodePort is immutable (change or drop -> 422),
+                // otherwise the create-path judgment (validate-or-allocate) runs.
+                if res.kind == "Service" {
+                    if let Err(service::ServiceError::Invalid(message)) =
+                        service_ip::validate_on_write(
+                            &st.store,
+                            key,
+                            Some(&current.value),
+                            &mut merged,
+                            &st.service_cidr,
+                        )
+                        .await
+                    {
+                        return Err(ApiError::Invalid {
+                            kind: res.kind.clone(),
+                            message,
+                        }
+                        .into_response());
+                    }
+                }
+                Ok(merged)
             }
-            .into_response()
-        }
-        Err(e) => return storage_error(e, &res.kind, name).into_response(),
-    };
-    let if_revision = Some(current.mod_revision);
-    let mut merged = current.value.clone();
-    if let Err(e) = apply_patch(&mut merged, content_type, patch) {
-        return e.into_response();
-    }
-    set_type_meta(&mut merged, &res.api_version, &res.kind);
-    // S53 (Q64 review P1-①): PATCH runs the same cross-resource admission
-    // as create/replace — the FINAL merged object is checked before the CAS
-    // write (a patch/apply could previously smuggle an out-of-subset spec
-    // past the create-path gate, e.g. SCTP NetworkPolicy ports).
-    if let Err(message) = api::validate::admit(&loc.group, &res.kind, &merged) {
-        return ApiError::Invalid {
-            kind: res.kind.clone(),
-            message,
-        }
-        .into_response();
-    }
-    // S52-D0 (T4.3 Scope C follow-up / Q44): Service write-path admission —
-    // the FINAL merged object (post-patch) is validated against the stored
-    // object BEFORE the CAS write: a set clusterIP/nodePort is immutable
-    // (change or drop -> 422), otherwise the create-path judgment
-    // (validate-or-allocate) runs.
-    if res.kind == "Service" {
-        if let Err(service::ServiceError::Invalid(message)) = service_ip::validate_on_write(
-            &st.store,
-            &key,
-            Some(&current.value),
-            &mut merged,
-            &st.service_cidr,
-        )
-        .await
-        {
-            return ApiError::Invalid {
-                kind: res.kind.clone(),
-                message,
-            }
-            .into_response();
-        }
-    }
-    match st.store.update(&key, merged, if_revision).await {
-        Ok(entry) => {
-            let entry = if res.kind == "Service" {
-                // The create-path CAS self-heal precedent (collection.rs).
-                let entry = service::heal_nodeport_collision(&st.store, &key, entry).await;
-                service_ip::heal_clusterip_collision(&st.store, &key, entry, &st.service_cidr).await
-            } else {
-                entry
-            };
-            finalize_if_complete(st, &key, &entry).await;
-            let mut v = entry.value;
-            set_resource_version(&mut v, entry.mod_revision);
-            (StatusCode::OK, Json(v)).into_response()
-        }
-        Err(e) => storage_error(e, &res.kind, name).into_response(),
+        },
+    )
+    .await;
+    match written {
+        Ok(entry) => patch_written(st, &res, &key, name, entry).await,
+        // `replay_patch` boxes its error (clippy::result_large_err): the
+        // boxed `Response` is the finished wire answer, unbox and return it.
+        Err(response) => *response,
     }
 }
 
@@ -457,6 +488,14 @@ pub(crate) async fn do_patch(
 ///  - `application/json-patch+json`            -> RFC 6902
 ///
 /// Unknown content-type falls back to strategic merge (kubectl default).
+///
+/// **Unified object validation** (review fix): the patched value must stay
+/// a JSON object. `strategic_merge` REPLACES the whole target for a
+/// top-level scalar/array patch and `{"$patch":"delete"}` nulls it, and
+/// `admit` reads the object by pointer -- so a non-object result used to
+/// skip every admission rule (SCTP NetworkPolicy ports, Agent sandbox
+/// policy, ...) and persist a non-object blob. Both are `400 BadRequest`
+/// before any storage write.
 pub(crate) fn apply_patch(
     target: &mut Value,
     content_type: &str,
@@ -467,7 +506,7 @@ pub(crate) fn apply_patch(
             serde_json::from_slice(patch).map_err(|e| ApiError::BadRequest(e.to_string()))?;
         api::patch::apply_json_patch(target, &p)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-        return Ok(());
+        return require_object(target);
     }
     let patch_value: Value =
         serde_json::from_slice(patch).map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -478,24 +517,80 @@ pub(crate) fn apply_patch(
     };
     api::patch::strategic_merge(target, &patch_value, &strategy)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    Ok(())
+    require_object(target)
+}
+
+/// Shared success projection of a PATCH / PUT write: Service collision
+/// self-heal, finalizer-completion sweep, and the fresh `resourceVersion`
+/// (projected from the write's `mod_revision`, Q10).
+async fn patch_written(
+    st: &AppState,
+    res: &crate::state::Resolved,
+    key: &storage::Key,
+    name: &str,
+    entry: storage::StoredEntry,
+) -> Response {
+    let entry = if res.kind == "Service" {
+        // The create-path CAS self-heal precedent (collection.rs): a write
+        // race that re-took our values is repaired, never failed here.
+        let entry = service::heal_nodeport_collision(&st.store, key, entry).await;
+        service_ip::heal_clusterip_collision(&st.store, key, entry, &st.service_cidr).await
+    } else {
+        entry
+    };
+    // Finalizer completion IS a hard delete (the object left the API): a
+    // Node takes its tunnel state with it exactly as on the DELETE route
+    // (A8 / Q65) -- but only once the storage delete confirmed it gone.
+    if finalize_if_complete(st, key, &entry).await {
+        forget_node_tunnel(st, res, name);
+    }
+    let mut v = entry.value;
+    set_resource_version(&mut v, entry.mod_revision);
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+/// The patched value must remain a JSON object (see [`apply_patch`]).
+fn require_object(target: &Value) -> Result<(), ApiError> {
+    if target.is_object() {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(
+            "the patched object must be a JSON object: a patch may not replace the whole \
+             object with a non-object value"
+                .into(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Finalizer helpers (T3.1b, Q20)
 // ---------------------------------------------------------------------------
 
-/// True when `metadata.finalizers` is a non-empty array (delete is gated).
-fn has_finalizers(v: &Value) -> bool {
-    v.pointer("/metadata/finalizers")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
+/// Bounded CAS attempts for the finalizer-completion terminal delete
+/// (one initial attempt + retries after a concurrent write).
+const MAX_FINALIZE_DELETE_RETRIES: usize = 3;
+
+/// True when `metadata.finalizers` gates a delete. Fail-closed: a non-null
+/// value that is not an array (malformed) counts as "finalizers present" so
+/// the completion sweep and the plain-delete path can never hard-delete an
+/// object whose finalizer the caller believes is set (review fix).
+pub(crate) fn has_finalizers(v: &Value) -> bool {
+    match v.pointer("/metadata/finalizers") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    }
 }
 
-/// True when the stored body completed a soft delete: `deletionTimestamp`
-/// set AND finalizers empty/absent (upstream: the object must be removed).
+/// True when the stored body completed a soft delete: a real (non-null)
+/// `deletionTimestamp` AND finalizers empty/absent (upstream: the object
+/// must be removed). `deletionTimestamp: null` is the zero value and is
+/// NOT a stamp (review fix: it used to read as `is_some()` and hard-delete).
 fn deletion_finalized(v: &Value) -> bool {
-    v.pointer("/metadata/deletionTimestamp").is_some() && !has_finalizers(v)
+    matches!(
+        crate::deletion::stamp_of(v),
+        crate::deletion::Stamp::Stamped(_)
+    ) && !has_finalizers(v)
 }
 
 /// Best-effort terminal delete after a successful PUT/PATCH: an object whose
@@ -503,47 +598,72 @@ fn deletion_finalized(v: &Value) -> bool {
 /// (upstream apiserver behavior). In-process controllers bypass the
 /// apiserver (Q19) -- the namespace controller performs its own terminal
 /// delete; this rule covers kubectl-driven PUT/PATCH flows.
-async fn finalize_if_complete(st: &AppState, key: &storage::Key, entry: &storage::StoredEntry) {
+///
+/// The terminal delete is a CAS on the revision of the write that emptied
+/// the finalizers -- NEVER `None`: an unconditional delete could remove a
+/// NEWER revision a concurrent writer just produced (e.g. it re-added a
+/// finalizer, which must keep the object alive). On conflict the object is
+/// re-read and re-evaluated (`deletionTimestamp` set + finalizers still
+/// empty), then the delete is retried on the fresh revision, bounded.
+///
+/// Returns `true` ONLY when the object is confirmed gone from storage (the
+/// delete removed it, or it was already absent) -- the caller drops Node
+/// tunnel state on exactly that outcome (A8 / Q65). An abort, a failed
+/// delete or an exhausted budget keeps the object (and its credential).
+pub(crate) async fn finalize_if_complete(
+    st: &AppState,
+    key: &storage::Key,
+    entry: &storage::StoredEntry,
+) -> bool {
     if !deletion_finalized(&entry.value) {
-        return;
+        return false;
     }
-    if let Err(e) = st.store.delete(key, None).await {
-        // A concurrent delete winning the race is fine; anything else is
-        // surfaced but must not fail the just-successful write.
-        tracing::debug!(key = %key.as_path(), error = %e, "finalizer-completion delete failed");
+    let mut revision = entry.mod_revision;
+    for attempt in 0..=MAX_FINALIZE_DELETE_RETRIES {
+        match st.store.delete(key, Some(revision)).await {
+            // Removed by this call, or already absent: gone either way.
+            Ok(_) => return true,
+            Err(e @ storage::StorageError::Conflict { .. }) => {
+                if attempt == MAX_FINALIZE_DELETE_RETRIES {
+                    tracing::debug!(
+                        key = %key.as_path(),
+                        error = %e,
+                        "finalizer-completion delete retry budget exhausted"
+                    );
+                    return false;
+                }
+                // Re-reconcile: a concurrent write may have re-added a
+                // finalizer (object must stay) or merely bumped the
+                // revision (still finalized -> retry on the fresh RV).
+                let current = match st.store.get(key).await {
+                    Ok(Some(cur)) => cur,
+                    // Vanished under us: the object is gone.
+                    Ok(None) => return true,
+                    Err(err) => {
+                        tracing::debug!(
+                            key = %key.as_path(),
+                            error = %err,
+                            "finalizer-completion re-read failed"
+                        );
+                        return false;
+                    }
+                };
+                if !deletion_finalized(&current.value) {
+                    tracing::debug!(
+                        key = %key.as_path(),
+                        "finalizer-completion delete aborted: object is no longer finalized"
+                    );
+                    return false;
+                }
+                revision = current.mod_revision;
+            }
+            Err(e) => {
+                // A concurrent delete winning the race is fine; anything else is
+                // surfaced but must not fail the just-successful write.
+                tracing::debug!(key = %key.as_path(), error = %e, "finalizer-completion delete failed");
+                return false;
+            }
+        }
     }
-}
-
-/// Set `metadata.deletionTimestamp` (soft-delete stamp).
-fn set_deletion_timestamp(v: &mut Value, ts: &str) {
-    if let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) {
-        meta.insert("deletionTimestamp".into(), Value::String(ts.to_string()));
-    }
-}
-
-/// Merge one entry into `metadata.annotations` (existing map preserved).
-fn merge_annotation(v: &mut Value, key: &str, val: &str) {
-    let Some(obj) = v.as_object_mut() else { return };
-    let meta = obj
-        .entry("metadata")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let annotations = meta
-        .as_object_mut()
-        .map(|m| {
-            m.entry("annotations")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()))
-        })
-        .and_then(Value::as_object_mut);
-    if let Some(a) = annotations {
-        a.insert(key.to_string(), Value::String(val.to_string()));
-    }
-}
-
-/// Current wall clock in RFC3339 (`common::time`, shared with controllers).
-fn deletion_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    common::time::now_rfc3339(secs)
+    false
 }

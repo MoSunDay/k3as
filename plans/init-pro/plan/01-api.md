@@ -106,6 +106,192 @@ complete Kubernetes API coverage.
   并行负载仍 411/15986 次 409 → 409 加速由写速率/revision 数驱动。证据:
   CHANGELOG 同日「10800 s 决定性跑登记」+ (g)。
 
+- **对照证据 (最终代码 1200 s 高强度 soak, 2026-11-28 20:05; 不关 RSS)** —
+  最终工作树二进制, `SOAK_SECONDS=1200 SOAK_ITER_SLEEP=0.02 SOAK_WATCH=1`
+  (与 v4 同款 net/mount/pid 隔离; 日志 `/tmp/soak-final-code-1200.log`,
+  `script=da0da2a`): **PASS 7/7, 1203 s** —— RSS 67M 首 / 140M 峰 / 140M 末
+  (界 首+160M), 40 样本单调抬升、30 s 采样未见 flush 谷; 3761 轮 ERRS=0;
+  fd 26→26, threads 52→52; SIGTERM 0 s exit 0; 重启存活 (observedTag=b3751)。
+  这是 0.02 s pacing 高强度**诊断档** (吞吐 ≈3.1 轮/s, 受 `SOAK_WATCH=1` 的
+  watch drain 限制, 与历史 `SOAK_WATCH=0` hammer 跑不可比), **不是** 10800 s
+  常速证据: **RSS OPEN 不变**, 仍需 10800 s 常速复验 + heap profile (全文:
+  CHANGELOG 同日条目 / phase-4-closure §14)。**代码面前缀**: 本条与上一条
+  (v4 / 1200 s) 登记的都是 2026-11-29 追加审阅修复**前**的代码面。
+
+- **As-built (post-review 2026-11-29, 10800 s 常速 r3: 受污染 FAIL, 仅诊断)** —
+  修复后二进制 (sha256 `b06e29e9…`, 源码指纹前后 `eeb5636e…`; 2026-11-29 批修复后、
+  **R1/G61 轮修改前**代码面), `SOAK_SECONDS=10800
+  SOAK_ITER_SLEEP=1 SOAK_WATCH=1`, 默认 allocator, RSS bound 160,
+  `script=da0da2a`; 日志 `/tmp/soak-post-review-10800-r3.log`, 10:05:43 → 13:06:45,
+  `FAIL soak-e2e (7 checks, 10861s)`, rc=1。宿主外部编译首个/末个记录窗口
+  10:06:43/13:06:38 (中间有清洁窗口); env-monitor 327 窗口 139 个有 cargo/rustc;
+  结束 load 84.50/117.74/167.02; r1/r2 观测到外部编译即主动 ABORT)。与本卡相关的观测:
+  **SK2 FAIL** 6369 轮 / ERRS=208 —— 全部 api error 自 t≈7900 s 起, 208 = 112 个
+  `-> 000` (curl 未得到 HTTP 响应: 首例 `delete soak-cm-5985 -> 000`; 112 =
+  create 48 / replicas=N 44 / delete 10 / patch 6 / bump 4) + 96 个 `-> 404`
+  (紧随 create 000 之后对同一对象的 patch/delete, 级联; 无其它状态码)。形态与外部编译抢占下的客户端
+  超时一致, 但**不在污染下归因** (既未证明是服务端缺陷, 也未证明不是;
+  2026-11-28 已落地的 PATCH 有界重放在该跑中未单独计量)。
+  SK3 PASS 49M/113M/88M (360 样本, 回落 96→80M @2529 s、113→54M @5342 s) 但
+  **不关闭 RSS**: 历史清洁 `/tmp/soak10800.log` 仍 6/7、SK3 FAIL 53/217/200M。
+  SK6 FAIL `exit=-1 after 21s` (首实例 13:06:04 SIGTERM 后 server.log 未见
+  drain 完成行) —— 首次观测到 drain 预算超时, 同样仅在污染下, 不作结论。
+  **RSS OPEN 不变; 清洁 10800 s 验收当时仍阻塞** (当时口径; 下方 2026-12-01b soak r1 PASS 条自
+  2026-12-01c review-fix r2 起亦为旧代码面历史, r2 代码面的清洁 soak PENDING, 见下方 review-fix r2
+  条; 2026-12-01 清洁 r4 条为旧代码面历史) (全文: CHANGELOG 同日条目 / phase-4-closure §15)。
+
+- **As-built (2026-12-01, 清洁 10800 s 常速 soak r4 PASS 7/7; 历史 SK3/RSS 验收阻塞
+  在该代码面关闭; 仅证据, 无代码改动)** — 2026-11-30 再评审修复 III 代码面 (未提交
+  工作树), `scripts/soak-e2e.sh` (`script=da0da2a` = HEAD 未改), `SOAK_SECONDS=10800
+  SOAK_ITER_SLEEP=1 SOAK_WATCH=1`, 默认 allocator, `SOAK_RSS_BOUND_MB=160`, 30 s
+  采样, 完整 net/mount/PID ns + 双信号复位 (`env --default-signal` + `unshare
+  --net --mount --pid --fork --mount-proc`, lo + dummy0), 非宿主网络; 日志
+  `/tmp/soak-review-fixes-clean-10800-r4.log`, 2026-11-30T23:53:40+08:00 →
+  2026-12-01T02:53:55+08:00, rc=0, **`PASS soak-e2e (7 checks, 10801s)`**。溯源:
+  独立二进制 `/tmp/init-pro-soak-review-fixes-clean-10800-r4` sha256
+  `48cbc52390f749172afc2b10654389ab2a8c14cd5f8d4024c68c4fd88dd7e968` 与
+  `target/debug/init-pro` 前后相等; 源码指纹前后 `1d07225b…` 一致 (仅描述测试窗口内
+  的被测代码)。与本卡相关的观测: **SK2 8606 轮 (界 5400) ERRS=0** —— 清洁常速下
+  客户端侧全程零 api error (与 2026-11-28 清洁跑 8595 轮 0 错同量级; 常速下本就不
+  触发 409, 不构成 PATCH 有界重放被触发或 hammer 级 409 的压力证据);
+  **SK3 RSS 50M 首 / 136M 峰 / 102M 末** (359 样本, 界 首+160 = 210M, 峰值在界内) ——
+  对比 2026-11-28 清洁跑 53/217/200M (超界): 本代码面 10800 s 常速下未见超界, 但
+  2026-11-28 观测到的慢增长结构**机制未做 heap profile**, 本 PASS 是验收证据,
+  **不是** heap 根因修复或对未来代码面的保证; SK4 fds 26→28; SK5 threads 50→50;
+  SK6 SIGTERM → exit 0 in 1 s (r3 的 `exit=-1 after 21s` drain 超时在清洁窗口下未复现,
+  仍不作根因结论); SK7 重启存活 (`observedTag=b8596`, keeper 保留)。清洁性: 独立
+  宿主监控 360 窗口零 cargo/rustc/sqlite/libsql/fio/dd/rsync 命中, 无污染/ABORT;
+  跑后宿主 cni0/默认路由/iptables 不变, 无残留进程/挂载。历史 `/tmp/soak10800.log`
+  6/7、r1/r2 中止、r3 污染 FAIL 记录原样保留。全文: phase-4-closure §18 / index
+  2026-12-01 条目 / decisions Q33 注记。
+
+- **As-built (follow-up 2026-11-28, PATCH 冲突重放)** — merge-patch 并发 409
+  的「待裁决是否补有界重试」已落地: `crates/apiserver/src/patch_conflict.rs`
+  把 PATCH 分成两类 —— (a) **无显式 `metadata.resourceVersion` 前置条件且可
+  安全重放** (merge / strategic / 无 RV 的 json-patch): CAS Conflict 后重读
+  最新对象并把同一 patch 重放, 最多 `MAX_PATCH_CONFLICT_RETRIES = 5` 次, 耗尽
+  仍返回原 409; 每趟都从新读的 JSON 开始, 并发写入者的字段不会被覆盖或复活。
+  (b) **显式 RV / SSA (`apply-patch+yaml`) / 不可重放语义**: CAS Conflict 时
+  直接返回 409、不自动重放 (前置条件匹配则正常写入, 并非任何情况下都 409), 绝不
+  重放。JSON-Patch `test /metadata/resourceVersion` 针对 **GET 投影后的
+  `current.mod_revision`** 判定 (stale → 409, 零写入), 而非原始 blob 里缺失/
+  过期的嵌入 RV; wire-only RV 在落盘前剥离。非法 RV (非字符串、负数、浮点、
+  bool、数组、对象、`"abc"`) → **400 Invalid** 且在任何读写之前, 绝不当作
+  「无前置条件」。`NotFound`/后端错误不是冲突, 保留各自状态码。回归:
+  `tests/patch_conflict_retry.rs` (重放保住并发字段 / 持续冲突有界 6 GET+6
+  write 后 409 / 显式 RV 不重试 / 删除竞态 404 / json-patch 重放) +
+  `tests/patch_rv_precondition.rs` (新鲜 RV test 成功 / 陈旧 RV test 409 零写
+  / PUT 后 stale 嵌入 RV 不作判据 / wire-only RV 剥离 / 非法 RV 400) +
+  `patch_conflict_support/`; 已入 workspace 总门禁 (v4: 1859 passed / 0 failed)。
+- **既存残留 (登记 2026-11-29 R1/G61 轮复核; 该轮未修、无代码改动; **已于 2026-11-30
+  再评审轮闭环, 见下条**)** — 上述有界
+  重放只接在通用 `item::do_patch` 路径上; `node_status.rs` 的
+  `PUT|PATCH /api/v1/nodes/{name}/status` 是**单次 CAS 专用路由** (自读
+  `mod_revision` → `item::apply_patch` 到 scratch 副本 → 只回写 `.status` →
+  `store.update(.., cas_rev)` 一次, 冲突即 409, 不经 `do_patch`), 因此**不覆盖**在
+  重放之内; kubelet 心跳撞上并发写仍会拿到一次 409 (客户端 GET-modify-PUT 重试
+  兜底)。属 Q59 线行为差异, 待裁决是否补同样的有界重放, 勿据 R1/G61 条目宣称
+  已修。R1/G61 轮终版 all-gates
+  (`/tmp/all-gates-r1-g61-final-20261129.log`, RESULT PASS, workspace 1878/0/0,
+  clippy -D warnings PASS, 该轮代码面) 是回归证据, 但门禁内**没有**针对
+  `node_status.rs` 并发 PUT/PATCH 冲突重放的用例 —— 它**不证明**该专用路由的冲突
+  重放, 一次 409 的行为与上述残留在该代码面原样不变。
+- **As-built (再评审 2026-11-30, Node `/status` PATCH 有界重放 + DELETE RV 严格解析;
+  上一条残留闭环)** — (1) `node_status.rs` 的 `PATCH /api/v1/nodes/{name}/status`
+  不再是单次 CAS 专用路由, 与通用 `item::do_patch` 共用**同一个**
+  `patch_conflict::replay_patch` 状态机: 无调用方 `metadata.resourceVersion` 前置
+  条件 → CAS 冲突在 fresh 重读对象上重放 (每轮 re-GET), 上限
+  `MAX_PATCH_CONFLICT_RETRIES = 5`, 耗尽仍返回原 409; 显式 RV 前置条件 → 单次尝试
+  (stale RV 立即 409, 零成功写入), 调用方 RV 即存储 CAS 版本; JSON-Patch
+  `test /metadata.resourceVersion` 对 GET 投影后的 live `mod_revision` 判定 (非原始
+  blob 里被剥离/过期的嵌入 RV); 非字符串/畸形 RV → `400 Invalid` 且先于任何读写;
+  仍只写回 `.status` (metadata/spec/typeMeta 改动丢弃), admission 对最终落盘对象
+  执行。**PUT** `/status` 语义不变。回归 `tests/node_status_patch_conflict.rs`
+  (10 项, 驱动**真实 axum handler**: 进程内 oneshot + `patch_conflict_support/`
+  故障注入 backend, 冲突确定性; 覆盖 stale/fresh merge RV、live/stale json-patch
+  test、无前置条件冲突在新基座重放、重放中被删 404、预算耗尽 409、非字符串 RV
+  400、缺失节点 404; `seed_node` 走 status 路径、读取走 item 路径 —— status 子资源
+  无 GET) + `tests/node_status.rs` 补 generic-route 对照 (错误路由会静默测错契约)。
+  (2) **DELETE `?resourceVersion=` 严格解析** (`item.rs::delete_cas_revision`): 旧
+  实现 `.ok()` 吞掉畸形值 → **静默无条件删除**; 现在与 PUT/PATCH 的
+  `metadata.resourceVersion` 同一规则 —— 畸形值 (`"abc"`/负数/浮点/指数/bool/溢出/
+  带空白) → `400 Invalid` 且**先于存在性查找** (缺失对象亦 400 而非 404), 对象
+  字节不变; 省略或空串仍是既有无条件删除 (`Preconditions.ResourceVersion == ""`)
+  —— **当时口径; 自 2026-12-01 review-closeout 起改为 fresh-read 有界 CAS, 不再有任何
+  无条件删除, 见下方 review-closeout 条**;
+  匹配 RV → 删除 (200 + 后续 404); stale RV → `409` 零写 (硬删与 finalizer 软删
+  两路, 不盖 deletionTimestamp); `?resourceVersion=0` 维持既有 409 契约 (已登记、
+  刻意不编码的上游分歧, 本修复不改)。回归 `tests/delete_rv_precondition.rs`。
+  证据: 再评审终版 all-gates (`/tmp/all-gates-review-fixes-final-20261130.log`, gate
+  目录 `/tmp/init-pro-all-gates.SYUHyp`, 22:52:55 → 23:16:20 rc=0, RESULT PASS,
+  gates=11 rows=33 fails=0 skips=0): workspace **1984/0/0** (apiserver lib 126/0 +
+  上述集成套件), clippy -D warnings PASS, golden 97/0; 源码指纹前后 `57a3462e…`
+  一致 (仅描述测试窗口内的被测代码)。宿主监控记到外部 sqlite 条目 + 1 个外部编译器
+  窗口 → **正确性证据, 非清洁性能/长稳证据** (all-gates 口径不变; 同一代码面的清洁
+  10800 s 常速 soak r4 见上方 2026-12-01 条); 代码未提交。
+- **As-built (review-closeout 2026-12-01b; supported-API 写路径的 CAS / 所有权 / dryRun
+  线补齐, Q59 子集内不改上游 status/error 语义; 实现落盘, 无状态变化)** —
+  (1) **DELETE 一律 CAS** (`item_delete.rs`): 上一条「省略或空串仍是无条件删除」自本轮起
+  **不再成立** —— 无调用方 RV 的 DELETE 不再发无条件 `delete(key, None)`, 每次尝试从 fresh
+  读开始, 以该读的 revision 作 CAS (软删戳 / 剥 marker / 硬删同一条规则), 丢 CAS (并发
+  finalizer 写、陈旧 marker 竞态) 则重读并在最新对象上**重判删除模式**, 有界
+  `MAX_DELETE_RETRIES = 3`, 耗尽 → 409 Conflict; 显式 RV 保持严格 (畸形 → 400 先于任何
+  读写, 缺失对象亦 400; stale → 409 零写; 其后任何丢 CAS 直接 409, 不在调用方没见过的
+  revision 上重放; `rv=0` 仍 409)。finalizer 完成后的硬删 (`item::finalize_if_complete`)
+  同样以读 revision CAS。(2) **`v1.DeleteOptions` body** (`item_delete_options.rs`):
+  `preconditions.uid` / `preconditions.resourceVersion` / `propagationPolicy` / `dryRun`
+  与 query 合并 (`kubectl delete --cascade=orphan` / client-go 形态); 空 body / `{}` /
+  `null` 完全兼容; 畸形 body → 400 先于任何读写; **同一选项 query 与 body 取值不同 →
+  400** (不做静默选择); uid 对刚读对象不匹配 → 409 零写。(3) **`deletionTimestamp` /
+  finalizers 服务端拥有** (`deletion.rs`, POST / PUT / PATCH / SSA / status 子资源 /
+  `pods/binding` 共用纯函数): 非终止对象加戳 → 400; 终止对象清/改戳 → 409 (省略或
+  `null` = 无意见, 恢复存储戳); 终止中新增 finalizer → 409; 畸形 `metadata.finalizers`
+  → 400; POST 带 `deletionTimestamp` → 400 (刻意登记的子集差异)。(4) **Orphan marker
+  服务端拥有** (`item_orphan.rs`): client 写植入 marker → 400、剥离 → 恢复存储 marker;
+  finalizer 门控对象的 marker 与软删戳**一起持久化** (后续任何写者的完成删除都携带它);
+  硬删失败则 marker 按读 revision CAS 回滚 (有界 `MAX_MARKER_ROLLBACK_ATTEMPTS = 3`);
+  body 无法承载 marker → 422 而非静默无 marker 删除 (fail-closed); 写后校验。(5) **UID/RV
+  围栏含无 RV PUT** (`deletion::uid_mismatch` + `item.rs` PUT / PATCH / SSA +
+  `node_status.rs` / `pod_status.rs` status): 无 RV 的 PUT 也是 fresh 读 + CAS (此前
+  `if_revision = None` 盲写, 覆盖读后落地的并发写); uid 不匹配 → 409 零写, 空 uid =
+  无意见 (kubelet 心跳不受影响)。(6) **dryRun** (`dry_run.rs`): 非 DELETE 写路由的
+  `?dryRun=All` → **400 Unsupported** 先于任何读写 (此前静默忽略并执行**真写**); 非 `All`
+  值 / 重复 key → 400; DELETE 路由保持真投影 (`dry_run_response`, 零写、不动隧道状态)。
+  (7) SSA create 的 `metadata.resourceVersion` 必须为空 (`apply.rs`, 400)。回归 (真实 axum
+  handler + 进程内 `EmbeddedStorage` / 故障注入 backend): `tests/delete_cas_retries.rs` 11 /
+  `delete_options_body.rs` 8 / `delete_rv_precondition.rs` 7 / `delete_marker_persistence.rs`
+  6 / `deletion_timestamp_apply.rs` 4 / `deletion_timestamp_create.rs` 2 /
+  `deletion_timestamp_guard.rs` 8 / `finalizer_completion.rs` 5 / `orphan_marker_preserve.rs`
+  4 / `orphan_marker_rollback.rs` 6 / `patch_rv_precondition.rs` 7 / `put_rv_precondition.rs`
+  7 / `put_cas_interleave.rs` 5 / `uid_fence.rs` 4 / `dry_run_writes.rs` 4 /
+  `dry_run_subresources.rs` 1。证据 (本卡对本轮 all-gates 的唯一一次引用): review-closeout
+  all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 +08,
+  rc=0, `RESULT: PASS`, gates=11 rows=33 fails=0 skips=0): workspace **2198/0/0** (apiserver
+  lib 144/0 + 上述集成套件), clippy -D warnings PASS, golden **97/0**; 源码指纹前后
+  `c2087720…e7fa7` 一致 (仅描述测试窗口内被测代码); 宿主监控 49 窗口
+  `external_heavy_io=none` → **正确性 + 该窗口清洁证据, 非 10800 s 长稳证据** (上方
+  2026-12-01 清洁 r4 PASS 与 11-30 的 1984 all-gates 均为本轮修改前代码面; 本代码面的清洁
+  10800 s 常速 soak 已 **PASS 7/7** — review-closeout r1 (`/tmp/soak-review-closeout-clean-10800-r1.log`,
+  2026-12-01 07:56:46 → 10:56:46 +08, rc=0; 与 all-gates r1 同一二进制 `ec9cd21…`; 本卡相关:
+  SK2 8516 轮 ERRS=0, SK3 RSS 49/136/115M 首/峰/末 界 209M, fds 26→28 / threads 52→52,
+  SIGTERM exit 0; 非 heap 根因结论; 全文见 00 卡 T0.6 review-closeout soak 条)); 代码未提交。
+  全文: decisions Q59 注记 / phase-4-closure §19。
+- **As-built (review-fix r2 2026-12-01c; SSA 子资源身份 (T1.2c); Q59 子集内不改上游语义; 实现落盘,
+  无状态变化)** — `api/apply/mod.rs`: `ManagedFieldEntry` 增可选线上字段 `subresource`
+  (`skip_serializing_if` none; 缺省 / 空串 = 主资源, 主资源条目**不出现**该字段); 归属 / 冲突 /
+  prune 按上游 `(manager, operation, subresource)` 三元组键控 —— 同一 field manager 在主资源与
+  `status` 子资源上各自独立持有 fieldsV1, 互不冲突也互不 prune。修前: kubelet 以同一 manager 名
+  main → `nodes/status` → main 时, status apply 会用 `f:status` **替换**其主资源 Apply 条目, 下一次
+  main apply 随即 prune 掉 status 与其不再「拥有」的主字段 —— 数据丢失序列。调用面: `nodes/status`
+  的 PATCH apply 路由传 `ApplyOptions::subresource = Some("status")` (`apiserver/node_status.rs`);
+  主资源 apply (`apiserver/apply.rs`) 恒为 `None`; `pods/status` 目前只有 PUT、无 apply 路由 (api
+  crate 文档以它举例, 不构成路由承诺); 主资源 apply 带 `.status` 仍登记 `f:status` 的既有收窄不变。
+  回归: `api/tests/apply.rs` +3 → 11 (`subresource` 可选线上字段 / main→status→main 保留双归属 /
+  冲突 · force · prune 限定在子资源内), `apiserver/tests/node_status_apply_ownership.rs` 2 (真实
+  路由 main→status→main)。**证据状态**: r2 实现落盘, **all-gates r2 与新清洁 10800 s soak 均
+  PENDING**; 上条 r1 all-gates / soak r1 证据为**旧代码面历史** (subresource 身份之前), 不迁移到
+  r2。代码未提交。全文: decisions Q59 注记 / phase-4-closure §19。
+
 - **依赖 / Depends on** — T1.1, T2.2
 
 ---

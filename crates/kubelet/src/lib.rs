@@ -73,13 +73,18 @@ pub mod nfs_mount;
 pub mod node;
 pub(crate) mod node_status;
 pub mod objects;
+pub mod probe_events; // G62: ProbeInvalid Warning events for unusable probes
 pub mod probes;
+#[cfg(test)] // G62 readiness/incarnation regressions
+mod readiness_tests;
 pub mod resources;
 pub mod runner;
 pub mod server;
 #[cfg(test)] // pure-helper cases split out of server.rs (file size limit)
 mod server_tests;
 pub mod status;
+#[cfg(test)] // G62 status-dedupe regressions
+mod status_dedupe_tests;
 pub mod sync;
 pub mod volumes;
 pub mod watch;
@@ -103,7 +108,10 @@ pub use http::{HttpError, HttpJson};
 pub use objects::{
     node_object, pod_view, ContainerSpec, PodView, VolumeKind, VolumeMount, VolumeSpec,
 };
-pub use probes::{HttpGetSpec, PodProbeState, ProbeHandler, ProbeSpec};
+pub use probe_events::{invalid_probe_event, invalid_probes, PROBE_INVALID_REASON};
+pub use probes::{
+    pod_identity, ready_sandbox, HttpGetSpec, PodProbeState, ProbeDecl, ProbeHandler, ProbeSpec,
+};
 pub use resources::{linux_resources, parse_requirements, qos_class, QoS, ResourceRequirements};
 pub use runner::{default_node_name, spawn};
 pub use server::serve;

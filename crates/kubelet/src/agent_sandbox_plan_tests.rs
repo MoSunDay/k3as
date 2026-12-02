@@ -2,6 +2,7 @@
 //! dir sweep of `agent_sandbox.rs` (file size limit; the `gpu_tests.rs`
 //! precedent). Temp dirs are pid-scoped and removed at the end.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -189,4 +190,75 @@ fn pending_reason_reads_only_pending_ready_bodies() {
         pending_reason(&json!({"status": {"phase": "Pending"}})),
         None
     );
+}
+
+/// Q63 runner staging copies ONLY the runner file (the ELF loader /
+/// `DT_NEEDED` closure is separate), never the override's whole parent
+/// dir: an override pointing into `/usr/local/bin` or `target/debug` must
+/// not drag unrelated files/subdirs into the sandbox.
+#[test]
+fn runner_staging_copies_only_the_runner_file() {
+    let src = temp_dir("runner-src");
+    std::fs::create_dir_all(src.join("debug")).unwrap();
+    std::fs::copy("/bin/true", src.join("agent-runner")).unwrap();
+    std::fs::write(src.join("unrelated.txt"), b"must not ride along").unwrap();
+    std::fs::write(src.join("debug/other"), b"nested junk").unwrap();
+    let rootfs = temp_dir("runner-rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+
+    stage_runner_into_rootfs(&rootfs, &src.join("agent-runner")).unwrap();
+
+    let runner = rootfs.join("runner/agent-runner");
+    assert!(runner.is_file(), "the runner file itself is staged");
+    assert_eq!(
+        std::fs::read(&runner).unwrap(),
+        std::fs::read(src.join("agent-runner")).unwrap()
+    );
+    assert!(
+        !rootfs.join("runner/unrelated.txt").exists(),
+        "sibling files must not be copied"
+    );
+    assert!(
+        !rootfs.join("runner/debug").exists(),
+        "sibling dirs must not be copied"
+    );
+    // Root-owned, read+exec, never writable by the sandbox uid.
+    let mode = std::fs::metadata(&runner).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o555);
+    // Idempotent: a second stage neither fails nor adds siblings.
+    stage_runner_into_rootfs(&rootfs, &src.join("agent-runner")).unwrap();
+    assert!(runner.is_file());
+    assert!(!rootfs.join("runner/unrelated.txt").exists());
+    assert!(!rootfs.join("runner/debug").exists());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&rootfs);
+}
+
+/// Q63: a symlink planted at the staging destination is unlinked, never
+/// followed — `fs::copy` would otherwise overwrite the host target.
+#[test]
+fn runner_staging_replaces_a_planted_destination_symlink() {
+    let src = temp_dir("runner-sym-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy("/bin/true", src.join("agent-runner")).unwrap();
+    let rootfs = temp_dir("runner-sym-rootfs");
+    std::fs::create_dir_all(rootfs.join("runner")).unwrap();
+    let canary_dir = temp_dir("runner-canary");
+    std::fs::create_dir_all(&canary_dir).unwrap();
+    let host_file = canary_dir.join("host.txt");
+    std::fs::write(&host_file, b"host-canary").unwrap();
+    std::os::unix::fs::symlink(&host_file, rootfs.join("runner/agent-runner")).unwrap();
+
+    stage_runner_into_rootfs(&rootfs, &src.join("agent-runner")).unwrap();
+
+    assert_eq!(
+        std::fs::read(&host_file).unwrap(),
+        b"host-canary",
+        "the host target was overwritten"
+    );
+    let meta = std::fs::symlink_metadata(rootfs.join("runner/agent-runner")).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&rootfs);
+    let _ = std::fs::remove_dir_all(&canary_dir);
 }

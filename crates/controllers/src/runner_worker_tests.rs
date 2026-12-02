@@ -55,6 +55,9 @@ impl Client for PanicOnceClient {
     async fn delete(&self, key: &Key) -> Result<(), ControllerError> {
         self.inner.delete(key).await
     }
+    async fn delete_if_revision(&self, key: &Key, rv: u64) -> Result<(), ControllerError> {
+        self.inner.delete_if_revision(key, rv).await
+    }
     async fn watch(
         &self,
         prefix: &KeyPrefix,

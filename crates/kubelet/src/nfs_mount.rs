@@ -31,8 +31,25 @@ pub(crate) const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// NFSv3 over TCP, no lock manager (anyhome serves none), same port for
 /// the mount and NFS services when the server carries an explicit port.
 pub async fn mount_nfs(bin: &Path, server: &str, path: &str, dir: &Path) -> Result<(), String> {
+    mount_nfs_within(bin, server, path, dir, MOUNT_TIMEOUT).await
+}
+
+/// [`mount_nfs`] with an explicit per-helper budget: the unit-test seam
+/// that keeps the workspace stage's timeout classifier pinned to the REAL
+/// failure line a killed helper produces ([`spawn_error`] over
+/// [`run_within`]) -- a wording drift cannot silently stop the root
+/// quarantine (`agent_exec_workspace`).
+pub(crate) async fn mount_nfs_within(
+    bin: &Path,
+    server: &str,
+    path: &str,
+    dir: &Path,
+    budget: Duration,
+) -> Result<(), String> {
     let args = mount_args(server, path, dir);
-    let output = run(bin, &args).await.map_err(|e| spawn_error(bin, e))?;
+    let output = run_within(bin, &args, budget)
+        .await
+        .map_err(|e| spawn_error(bin, e))?;
     if output.status.success() {
         return Ok(());
     }
@@ -76,6 +93,25 @@ pub fn is_mountpoint(mounts_text: &str, dir: &Path) -> bool {
         .any(|mp| mp == &dir.to_path_buf())
 }
 
+/// The mount SOURCE (field 1, octal-unescaped: `host:/path` for an NFS
+/// mount) of the TOP mount at `dir`; `None` when `dir` is not a mountpoint.
+/// A stacked mountpoint has several lines and path lookups hit the last, so
+/// the LAST matching line decides. The workspace stage compares it with the
+/// source its own `mount.nfs` call produces ([`mount_source`]): a pinned
+/// root mounted from anything else is never reused -- never another server
+/// -- whatever its path alone says (`is_mountpoint`).
+pub fn mount_source_at(mounts_text: &str, dir: &Path) -> Option<String> {
+    mounts_text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let source = fields.next()?;
+            let path = fields.next()?;
+            (PathBuf::from(unescape_mnt(path)) == dir).then(|| unescape_mnt(source))
+        })
+        .next_back()
+}
+
 /// CLI shape for `mount.nfs`: `-o <opts> <host:path> <dir>`.
 fn mount_args(server: &str, path: &str, dir: &Path) -> Vec<String> {
     vec![
@@ -92,7 +128,13 @@ fn mount_args(server: &str, path: &str, dir: &Path) -> Vec<String> {
 /// mountd resolves the junk component `port:` and answers MNT3ERR_NOENT
 /// (observed on the wire: dirpath `43141:/agent`). The port travels only
 /// through `port=`/`mountport=` options (see [`mount_options`]).
-fn mount_source(server: &str, path: &str) -> String {
+///
+/// Crate-visible: it is also the source the kernel reports for the mount
+/// (`/proc/self/mounts` field 1), so the workspace stage derives the
+/// EXPECTED source of a pinned root from the very same function
+/// (`nfs_mount::mount_source_at` is the found side) -- one definition, no
+/// drift between what is mounted and what reuse requires.
+pub(crate) fn mount_source(server: &str, path: &str) -> String {
     match nfs_port(server) {
         Some(_) => {
             let (host, _) = server.rsplit_once(':').unwrap_or((server, ""));
@@ -228,15 +270,31 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// The scratch-dir name: pid + tag + per-process sequence. A recycled
+    /// pid from an earlier run can still see its old tree, so the name must
+    /// be CLAIMED with `create_dir`, never adopted with `create_dir_all`.
+    fn scratch_dir(tag: &str, seq: u64) -> PathBuf {
+        std::env::temp_dir().join(format!("nfs-mount-{}-{}-{}", std::process::id(), tag, seq))
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nfs-mount-{}-{}-{}",
-            std::process::id(),
-            tag,
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        temp_dir_with_seq(tag, || SEQ.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Claim a fresh scratch dir atomically: `create_dir` is the exclusive
+    /// test-and-set. A name left behind by a previous run (same pid, tag
+    /// and seq) is skipped, not reused -- a reused dir would let a fake
+    /// recorder's `>>` append to the stale run's lines and double the
+    /// expected unmount sequence.
+    fn temp_dir_with_seq(tag: &str, mut next_seq: impl FnMut() -> u64) -> PathBuf {
+        loop {
+            let dir = scratch_dir(tag, next_seq());
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("create temp dir {}: {e}", dir.display()),
+            }
+        }
     }
 
     /// A fake executable: `body` is a shell fragment run with "$@" set;
@@ -310,6 +368,29 @@ mod tests {
         assert!(is_mountpoint(mounts, Path::new("/")));
         assert!(is_mountpoint(mounts, Path::new("/tmp/a b")));
         assert!(!is_mountpoint(mounts, Path::new("/tmp/a")));
+    }
+
+    /// The found side of the workspace stage's reuse check: the unescaped
+    /// source of the TOP mount at `dir` (a stacked mountpoint reports its
+    /// last line), `None` when `dir` is not a mountpoint at all.
+    #[test]
+    fn mount_source_at_reports_the_top_mount_unescaped() {
+        let mounts = "/dev/sda1 / ext4 rw\nsrv:/wf /tmp/a\\040b nfs3 rw\n10.0.0.1:/agent /d/agent-ws/nfs-h nfs rw\nother:/x /d/agent-ws/nfs-h nfs rw\n";
+        assert_eq!(
+            mount_source_at(mounts, Path::new("/")),
+            Some("/dev/sda1".to_string())
+        );
+        assert_eq!(
+            mount_source_at(mounts, Path::new("/tmp/a b")),
+            Some("srv:/wf".to_string())
+        );
+        assert_eq!(
+            mount_source_at(mounts, Path::new("/d/agent-ws/nfs-h")),
+            Some("other:/x".to_string()),
+            "the stacked top mount is what lookups hit"
+        );
+        assert_eq!(mount_source_at(mounts, Path::new("/tmp/a")), None);
+        assert_eq!(mount_source_at(mounts, Path::new("/d/agent-ws")), None);
     }
 
     #[test]
@@ -410,6 +491,51 @@ mod tests {
             std::io::Error::from(ErrorKind::NotFound),
         );
         assert!(spawn.starts_with("spawn mount.nfs: "), "{spawn}");
+    }
+
+    /// D: `temp_dir` must skip -- never adopt -- a candidate that already
+    /// exists. The seeded tree carries a stale recorder; adopting it would
+    /// let a fake's `>>` append to the previous run's lines and double the
+    /// recorded unmount sequence. Only the dirs this test created itself
+    /// are removed; a foreign tree is left untouched.
+    #[test]
+    fn temp_dir_skips_a_preexisting_candidate() {
+        let tag = "tmp-seeded";
+        // Reserve a seq whose candidate name is free, so the stale tree
+        // below is provably ours to remove.
+        let (seq, seeded) = loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = scratch_dir(tag, seq);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break (seq, dir),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("seed {}: {e}", dir.display()),
+            }
+        };
+        let stale = seeded.join("stale.args");
+        std::fs::write(&stale, "stale\n").expect("write stale recorder");
+
+        // A local sequence replaying the same seq: the first claim hits the
+        // seeded dir and must roll over to the next candidate.
+        let mut local = seq;
+        let returned = temp_dir_with_seq(tag, || {
+            let at = local;
+            local += 1;
+            at
+        });
+        assert_ne!(returned, seeded, "a preexisting dir was reused");
+        assert!(
+            local >= seq + 2,
+            "the seeded candidate was never attempted: local={local} seq={seq}"
+        );
+        assert!(
+            !returned.join("stale.args").exists(),
+            "stale recorder leaked into the returned dir"
+        );
+        assert!(stale.exists(), "the seeded tree was not left alone");
+
+        std::fs::remove_dir_all(&returned).expect("remove returned dir");
+        std::fs::remove_dir_all(&seeded).expect("remove seeded dir");
     }
 
     #[test]

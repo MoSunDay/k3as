@@ -16,6 +16,20 @@
 //! Modes: normal (LLM session, session id = `--attempt`, exit 0/7) and
 //! `--probe` (NO LLM, NO session: one gated tool dispatch or a
 //! `--probe-list` advertisement dump; exit 0/1/4/5/6).
+//!
+//! T7.7 **D8** (Q63) provider path: inside the sandbox the env names the
+//! per-attempt broker socket (`INIT_PRO_AGENT_BROKER=/broker/provider.sock`)
+//! and the session rides `agent::broker_client::BrokerChatClient` — the
+//! sandbox holds no credential and opens no network connection; the
+//! node-side broker (`kubelet::agent_broker`) injects the credential on the
+//! loopback upstream leg only. This binary is HARDENED-ONLY: without that
+//! env NORMAL mode FAILS CLOSED (exit 7, secret-free reason) BEFORE the
+//! workspace config is read — no direct `ChatClient`, no `api_key`/
+//! `base_url` lookup and no provider connection under any circumstance
+//! (Q63; the Q37 legacy direct path is the separate opencoder CLI, never
+//! this binary). `--probe`/`--probe-list` need no broker (no LLM). The
+//! final assistant text is mirrored to `<workdir>/.init-pro/reply.md` (the
+//! sandbox persists no runner stderr).
 
 #![forbid(unsafe_code)]
 
@@ -25,11 +39,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use opencoder_core::{effective_default_agent, resolve_agent, Config, ToolContext, ToolFilter};
-use opencoder_llm::{ChatClient, ChatStream};
+use opencoder_core::{
+    effective_default_agent, resolve_agent, Config, Message, ToolContext, ToolFilter,
+};
+use opencoder_llm::ChatStream;
 use opencoder_session::runner::run_with_registry;
 use opencoder_session::{tools, SessionState};
 
+use agent::broker_client::{broker_socket_from_env, BrokerChatClient, ENV_BROKER_SOCKET};
 use agent::runner_gate::{advertised_tools, wrap_registry, ALL_TOOL_NAMES};
 use api::agent_policy::{EffectivePolicy, SANDBOX_AUDIT_FILE, SANDBOX_POLICY_FILE};
 
@@ -197,9 +214,18 @@ async fn run_session(args: Args, eff: EffectivePolicy) -> ExitCode {
 
 async fn run_session_inner(args: &Args, eff: &EffectivePolicy) -> Result<String> {
     let workdir = &args.workdir;
+    // Q63 FAIL-CLOSED provider selection (D8): the per-attempt broker socket
+    // named by INIT_PRO_AGENT_BROKER (the closed env allowlist of
+    // agent_sandbox) is the ONLY provider path of this hardened runner.
+    // Without it normal mode stops HERE — before the workspace config is
+    // read (no api_key/base_url lookup), before any session or network I/O
+    // — and `run_session` maps the error to exit 7. There is no direct
+    // ChatClient fallback: the Q37 legacy direct path is the separate
+    // opencoder CLI, never this binary.
+    let broker_socket = broker_socket_from_env(std::env::var(ENV_BROKER_SOCKET).ok().as_deref())?;
     let mut config = Config::load(workdir)?;
     // --model override: the simple direct set (upstream apply_model_override
-    // pattern; a malformed value still surfaces via resolve_endpoint).
+    // pattern; a malformed value still surfaces through the session).
     if let Some(m) = &args.model {
         config.model = m.clone();
     }
@@ -209,14 +235,11 @@ async fn run_session_inner(args: &Args, eff: &EffectivePolicy) -> Result<String>
     // OVERRIDE RESISTANCE (Q63): the advertisement filter is forced AFTER
     // resolution — neither config nor --agent can expand the tool surface.
     agent.tools = ToolFilter::Allow(advertised_tools(&ALL_TOOL_NAMES, eff));
-    let ep = config.resolve_endpoint()?;
-    let client: Arc<dyn ChatStream> = Arc::new(ChatClient::new_with_read_timeout(
-        &ep.base_url,
-        &ep.api_key,
-        &ep.headers,
-        config.stream_idle_timeout(),
-        config.network.proxy.as_deref(),
-    )?);
+    // On the broker backend the session holds NO credential and opens NO
+    // network connection: `Config::resolve_endpoint` (which demands an API
+    // key) is never consulted; the broker client gates every op against the
+    // SAME policy file before the frame leaves the sandbox.
+    let client: Arc<dyn ChatStream> = Arc::new(BrokerChatClient::new(broker_socket, eff));
     let mut session = SessionState::new(
         args.attempt.clone(),
         agent,
@@ -236,5 +259,35 @@ async fn run_session_inner(args: &Args, eff: &EffectivePolicy) -> Result<String>
         eprintln!("{ev:?}")
     })
     .await?;
+    write_reply_file(workdir, &session.messages);
     Ok(args.attempt.clone())
+}
+
+/// Where the final assistant text is mirrored for the node/operator (T7.7
+/// D8): `<workdir>/.init-pro/reply.md`, next to the policy/audit files.
+const REPLY_FILE: &str = ".init-pro/reply.md";
+
+/// Best-effort reply mirror: the text of the LAST assistant message of the
+/// session (empty when the model produced none). Runner stderr is not
+/// persisted by the sandbox (`log_path: None`), so this file is the one
+/// provider-reached observation surface of a normal-mode run. Failures are
+/// reported on stderr only — a reply that cannot be mirrored never turns a
+/// finished session into a failure.
+fn write_reply_file(workdir: &std::path::Path, messages: &[Message]) {
+    let text = messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, opencoder_core::Role::Assistant))
+        .map(Message::text)
+        .unwrap_or_default();
+    let write = || -> std::io::Result<()> {
+        let path = workdir.join(REPLY_FILE);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text)
+    };
+    if let Err(e) = write() {
+        eprintln!("agent-runner: reply mirror not written: {e}");
+    }
 }

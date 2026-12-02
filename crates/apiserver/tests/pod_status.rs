@@ -214,3 +214,123 @@ async fn status_put_succeeds_after_stale_embedded_rv() {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(body["status"]["phase"], "Running");
 }
+
+// ---------------------------------------------------------------------------
+// Review P3: the Node-status request-identity guards + RV precondition
+// ---------------------------------------------------------------------------
+
+/// The raw stored status phase (proves zero writes).
+async fn stored_phase(store: &EmbeddedStorage, name: &str) -> Value {
+    store
+        .get(&storage::Key::new("", "pods", "default", name))
+        .await
+        .unwrap()
+        .unwrap()
+        .value["status"]["phase"]
+        .clone()
+}
+
+#[tokio::test]
+async fn status_put_rejects_a_foreign_identity_before_any_read() {
+    let store = Arc::new(EmbeddedStorage::new());
+    post("/api/v1/namespaces/default/pods", pod("p6"), store.clone()).await;
+    let (code, _) = put(
+        "/api/v1/namespaces/default/pods/p6/status",
+        json!({"status": {"phase": "Running"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({"kind": "Node", "status": {"phase": "x"}}), "kind"),
+        (
+            json!({"apiVersion": "v2", "status": {"phase": "x"}}),
+            "apiVersion",
+        ),
+        (
+            json!({"metadata": {"name": "other"}, "status": {"phase": "x"}}),
+            "name",
+        ),
+        (
+            json!({"metadata": "x", "status": {"phase": "x"}}),
+            "metadata",
+        ),
+    ];
+    for (body, what) in cases {
+        let (code, resp) = put(
+            "/api/v1/namespaces/default/pods/p6/status",
+            body,
+            store.clone(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{what}: {resp}");
+        assert_eq!(resp["reason"], "BadRequest", "{what}: {resp}");
+    }
+    assert_eq!(stored_phase(&store, "p6").await, "Running", "zero writes");
+
+    // `metadata: null` is the zero value (no opinion): the write proceeds
+    // and the stored identity is preserved.
+    let (code, resp) = put(
+        "/api/v1/namespaces/default/pods/p6/status",
+        json!({"metadata": null, "status": {"phase": "Succeeded"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["phase"], "Succeeded");
+    assert_eq!(resp["metadata"]["name"], "p6");
+}
+
+#[tokio::test]
+async fn status_put_honours_the_caller_rv_precondition() {
+    let store = Arc::new(EmbeddedStorage::new());
+    post("/api/v1/namespaces/default/pods", pod("p7"), store.clone()).await;
+    let (code, live) = put(
+        "/api/v1/namespaces/default/pods/p7/status",
+        json!({"status": {"phase": "Running"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let rv = live["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Malformed RV: 400 Invalid, zero writes.
+    let mut body = pod("p7");
+    body["status"] = json!({"phase": "Failed"});
+    body["metadata"]["resourceVersion"] = json!("not-a-number");
+    let (code, resp) = put(
+        "/api/v1/namespaces/default/pods/p7/status",
+        body,
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["reason"], "Invalid");
+    assert_eq!(stored_phase(&store, "p7").await, "Running");
+
+    // Stale RV: the exact storage 409, zero writes.
+    let mut body = pod("p7");
+    body["status"] = json!({"phase": "Failed"});
+    body["metadata"]["resourceVersion"] = json!("1");
+    let (code, resp) = put(
+        "/api/v1/namespaces/default/pods/p7/status",
+        body,
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["reason"], "Conflict");
+    assert_eq!(stored_phase(&store, "p7").await, "Running");
+
+    // Fresh RV: the precondition matches and the write lands.
+    let mut body = pod("p7");
+    body["status"] = json!({"phase": "Succeeded"});
+    body["metadata"]["resourceVersion"] = json!(rv);
+    let (code, resp) = put("/api/v1/namespaces/default/pods/p7/status", body, store).await;
+    assert_eq!(code, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["phase"], "Succeeded");
+}

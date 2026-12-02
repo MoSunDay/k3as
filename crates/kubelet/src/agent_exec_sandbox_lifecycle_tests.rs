@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,15 +19,33 @@ use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 
 use super::*;
+use crate::agent_sandbox_plan::workspace::isolated::{self as sbx_io, test_hook, IoKind};
 
-/// A fast budget: the production one is 5s/1s/5s (far too slow for a unit
-/// test). The SHAPE of the bound is what is under test, not its size.
+/// A fast budget: the production one is 5s/1s/5s/5s (far too slow for a
+/// unit test). The SHAPE of the bound is what is under test, not its size.
+/// `io` stays generous (a ceiling, never a wait): the isolated release
+/// spawns a thread, so a loaded CI box may take a few hundred ms for it.
 fn fast_budget() -> TeardownBudget {
     TeardownBudget {
         drain: Duration::from_millis(150),
         bye: Duration::from_millis(150),
         reap: Duration::from_millis(150),
+        io: Duration::from_secs(2),
     }
+}
+
+/// L3: the `Drop` backstop releases the paths on a DETACHED thread, so the
+/// cleaner's effect is observed by a bounded wait, never inline. `false`
+/// on timeout (a regression fails instead of hanging).
+fn wait_cleaned(dir: &Path, id: &str, socket: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while socket.exists() || crate::agent_sandbox_plan::attempt_dir(dir, id).exists() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Isolated per-test data dir (tests share one pid, so the name carries
@@ -97,9 +116,18 @@ fn attempt_drop_kills_the_engine_and_removes_the_attempt_dirs() {
     let attempt = attempt_in(&dir, "ag-drop", Some(child));
     let pid = attempt.child.as_ref().unwrap().id();
     let (socket, id) = (attempt.socket.clone(), attempt.id.clone());
+    let started = Instant::now();
     drop(attempt);
     assert!(!pid_alive(pid), "the stand-in engine is gone and reaped");
-    assert_cleaned(&dir, &id, &socket);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the drop itself never waits on the filesystem (L3): {:?}",
+        started.elapsed()
+    );
+    assert!(
+        wait_cleaned(&dir, &id, &socket),
+        "the detached cleaner released socket + dirs (H4/L3)"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -111,8 +139,113 @@ fn attempt_drop_without_a_child_only_cleans_up() {
     let attempt = attempt_in(&dir, "ag-nokid", None);
     let (socket, id) = (attempt.socket.clone(), attempt.id.clone());
     drop(attempt);
-    assert_cleaned(&dir, &id, &socket);
+    assert!(
+        wait_cleaned(&dir, &id, &socket),
+        "the detached cleaner released socket + dirs (L3)"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How long a case waits for a deterministic event (a worker entering its
+/// op, a quarantined key being released); a regression fails, not hangs.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// Third-round review (L3): the shared body of the two live-worker cases.
+/// A staging op HAS STARTED and parks (a wedged local step); `attempt_wait`
+/// decides whether its async side stays inside its budget (the worker is
+/// merely ALIVE) or times out (the key is QUARANTINED). In both shapes the
+/// staging worker owns the attempt dir, so `Attempt::drop` must refuse the
+/// attempt key and skip the removal -- there is no lease-less
+/// `remove_dir_all` racing the live worker. Once the worker returns and
+/// the key is released, the SAME drop path takes the exclusive lease and
+/// cleans the dirs.
+async fn drop_skips_the_dirs_a_staging_worker_owns(name: &str, attempt_wait: Duration) {
+    let dir = temp_dir(name);
+    let id = "ag-livestage";
+    let attempt = attempt_in(&dir, id, None);
+    let (socket, data_dir) = (attempt.socket.clone(), attempt.data_dir.clone());
+    let key = crate::agent_sandbox_plan::attempt_dir(&data_dir, id);
+    assert!(
+        key.is_dir() && socket.exists(),
+        "the attempt dirs are staged"
+    );
+
+    // The staging op has entered and parks until the test releases it.
+    let started = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let op_started = Arc::clone(&started);
+    let parked_key = key.clone();
+    let staging = tokio::spawn(async move {
+        sbx_io::run_isolated(parked_key, IoKind::Stage, attempt_wait, move || {
+            op_started.store(true, Ordering::SeqCst);
+            let _ = rx.recv(); // the op is alive but not returning
+            7
+        })
+        .await
+    });
+    assert!(
+        test_hook::wait_until(SETTLE, || started.load(Ordering::SeqCst)).await,
+        "the staging worker entered its op"
+    );
+
+    // Drop while the worker owns the key: the cleaner must be refused.
+    drop(attempt);
+    tokio::time::sleep(Duration::from_millis(200)).await; // a lease-less cleaner would have run
+    assert!(
+        key.is_dir(),
+        "the live worker's dirs survive the drop (L3: same-key lease)"
+    );
+    assert!(socket.exists(), "its socket survives the drop too");
+
+    // The worker returns -> the key is released ...
+    if attempt_wait < SETTLE {
+        // The async side already timed out; the op is STILL parked, so the
+        // key must read quarantined before the test releases the worker.
+        let outcome = staging.await.unwrap();
+        assert!(outcome.is_err(), "the async side timed out (quarantine)");
+        assert!(
+            sbx_io::refusal_for(&key).is_some(),
+            "the key was quarantined"
+        );
+        tx.send(()).unwrap();
+        assert!(
+            test_hook::wait_until(SETTLE, || sbx_io::refusal_for(&key).is_none()).await,
+            "the returned worker releases the key"
+        );
+    } else {
+        tx.send(()).unwrap();
+        let outcome = staging.await.unwrap();
+        assert_eq!(outcome.unwrap(), 7, "the op returned inside its budget");
+    }
+
+    // ... and the same drop path now takes the exclusive lease + cleans.
+    let cleaner = Attempt {
+        id: id.to_string(),
+        socket: socket.clone(),
+        data_dir: data_dir.clone(),
+        child: None,
+        broker: None,
+    };
+    drop(cleaner);
+    assert!(
+        wait_cleaned(&dir, id, &socket),
+        "a free key is cleaned by the drop path (H4/L3)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// L3: the staging worker is ALIVE inside its budget when the attempt is
+/// dropped -- the attempt key is leased, so the dirs must survive.
+#[tokio::test]
+async fn attempt_drop_skips_the_dirs_of_a_live_staging_worker() {
+    drop_skips_the_dirs_a_staging_worker_owns("drop-live-stage", SETTLE).await;
+}
+
+/// L3: the staging worker is QUARANTINED (its async side timed out) when
+/// the attempt is dropped -- `Busy`, so the dirs must survive here too.
+#[tokio::test]
+async fn attempt_drop_skips_the_dirs_of_a_quarantined_staging_worker() {
+    drop_skips_the_dirs_a_staging_worker_owns("drop-quar-stage", Duration::from_millis(100)).await;
 }
 
 /// H1 (C5): the `spawn_failed` shape -- no session was ever established.
@@ -188,9 +321,9 @@ async fn teardown_survives_a_wedged_engine() {
     );
     assert!(report.reaped, "the reap SIGKILL is the backstop");
     assert!(report.dirs_removed, "H4");
-    // drain + bye (connect) + bye (reply) + reap + slack -- not the 11s the
-    // production budget would take, which proves each wait is budgeted.
-    let bound = budget.drain + budget.bye * 2 + budget.reap + Duration::from_secs(3);
+    // drain + bye (connect) + bye (reply) + reap + io + slack -- not the 16s
+    // the production budget would take, which proves each wait is budgeted.
+    let bound = budget.drain + budget.bye * 2 + budget.reap + budget.io + Duration::from_secs(3);
     assert!(
         started.elapsed() < bound,
         "teardown outlived its budget: {:?}",
@@ -252,8 +385,9 @@ async fn teardown_drains_a_closing_peer_before_the_budget() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// H1 (C5): the production bound is the documented one -- drain 5s + two
-/// Byes 1s + reap 5s, so a teardown never runs past ~12s + the SIGKILL.
+/// H1 (C5) + L3: the production bound is the documented one -- drain 5s +
+/// two Byes 1s + reap 5s + the isolated socket/dir release 5s, so a
+/// teardown never runs past ~17s + the SIGKILL.
 #[test]
 fn production_teardown_budget_is_the_documented_bound() {
     assert_eq!(
@@ -261,11 +395,13 @@ fn production_teardown_budget_is_the_documented_bound() {
         TeardownBudget {
             drain: DRAIN_GRACE,
             bye: BYE_GRACE,
-            reap: REAP_GRACE
+            reap: REAP_GRACE,
+            io: TEARDOWN_IO_GRACE,
         }
     );
-    let total = TEARDOWN_BUDGET.drain + TEARDOWN_BUDGET.bye * 2 + TEARDOWN_BUDGET.reap;
-    assert!(total <= Duration::from_secs(12), "{total:?}");
+    let total =
+        TEARDOWN_BUDGET.drain + TEARDOWN_BUDGET.bye * 2 + TEARDOWN_BUDGET.reap + TEARDOWN_BUDGET.io;
+    assert!(total <= Duration::from_secs(17), "{total:?}");
 }
 
 fn view(uid: &str) -> objs::AgentView {
@@ -343,4 +479,57 @@ async fn warn_first_pending_warns_once_per_reason() {
     assert_eq!(warns, 1, "a repeat only logs at debug");
     warn_first_pending(&written, &ag, "SandboxRequired", || warns += 1).await;
     assert_eq!(warns, 2, "a new reason is actionable again");
+}
+
+/// T7.7 no-overlap review: the pre-spawn cancel exit ([`abandoned`]) runs
+/// the SHARED teardown with nothing running yet -- the broker (credentials)
+/// is revoked, its socket gone, the per-attempt dirs removed (H4/AS4) --
+/// and abandons the attempt like a mid-flight cancel (`None`).
+#[tokio::test]
+async fn an_abandoned_pre_spawn_attempt_revokes_the_broker_and_removes_the_dirs() {
+    let dir = temp_dir("prespawn-abandon");
+    let id = "ag-abandon";
+    let (rootfs, _scratch) = prepare_sandbox_dirs(&dir, id).unwrap();
+    std::fs::write(rootfs.join("runner"), b"staged runner stand-in").unwrap();
+    let broker = spawn_broker(
+        crate::agent_broker::BrokerConfig {
+            upstream_url: "http://127.0.0.1:9/v1".to_string(),
+            credential_header: "Authorization".to_string(),
+            credential_value: "Bearer canary-SECRET".to_string(),
+            allowed_operations: Vec::new(),
+        },
+        &dir,
+        "default/ag-1",
+        id,
+    )
+    .await
+    .unwrap();
+    let socket = broker.socket_path.clone();
+    assert!(
+        tokio::net::UnixStream::connect(&socket).await.is_ok(),
+        "the broker is live before the cancel"
+    );
+    let mut attempt = Attempt {
+        id: id.to_string(),
+        socket: socket_of(&dir, id),
+        data_dir: dir.clone(),
+        child: None, // the engine was not spawned yet
+        broker: Some(broker),
+    };
+
+    assert!(
+        abandoned(&mut attempt).await.is_none(),
+        "abandoned, nothing to patch"
+    );
+
+    assert!(
+        tokio::net::UnixStream::connect(&socket).await.is_err(),
+        "the broker socket is revoked (no credential-owning accept task)"
+    );
+    assert!(!socket.exists());
+    assert!(
+        !crate::agent_sandbox_plan::attempt_dir(&dir, id).exists(),
+        "attempt dir removed (H4)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

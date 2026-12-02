@@ -483,7 +483,12 @@ fn liveness_failure_restarts_running_container() {
         containers: vec![container(&pod, "c0", "c1", "sb1", "CONTAINER_RUNNING", 0)],
     };
     // Liveness tracker folded to Failure (as the runner's probe pass does).
+    // Review P2: the pass first scopes the pod to its uid and notes the
+    // observed incarnation -- the planner's liveness fence requires the
+    // Failure to describe an incarnation still seen here under THIS uid.
     let mut probes = PodProbeState::new();
+    probes.note_pod_uid(&pod.key, "u1");
+    probes.note_incarnation(&pod.key, "c0", "c1", 0);
     let spec = ProbeSpec {
         handler: ProbeHandler::HttpGet(HttpGetSpec {
             path: "/".into(),

@@ -2,30 +2,60 @@
 //! startup/readiness/liveness probes with upstream threshold semantics.
 //! [`Tracker`] is a pure state machine (consecutive counters);
 //! [`PodProbeState`] feeds the restart planner (`liveness_failed`) and
-//! status writer (`is_ready`).
+//! status writer (`is_ready`). Everything here is pure state and parsing;
+//! execution lives in [`run`] (the handler runners) and [`dispatch`] (the
+//! bounded, concurrent dispatcher the runner's probe pass drives).
 //!
 //! T4.8 completes the handler set: `httpGet` (Sprint 20) plus
 //! `tcpSocket` (connect-then-close, numeric port) and `exec` (argv
 //! verbatim, rc==0 == healthy) — upstream `pkg/kubelet/prober` parity.
 //! Startup failure does NOT restart — it only gates readiness/liveness.
+//!
+//! Readiness is SPEC-declared (G61 readiness fix): [`ProbeDecl`] tells
+//! `is_ready` which gating probes `spec.containers[]` declares, because
+//! tracker presence is not proof of declaration — the runner allocates
+//! trackers only for READY sandboxes WITH an IP and a RUNNING container
+//! match, so a declared readiness/startup probe with no Success tracker
+//! (never tracked, or pending/Unknown) reads NotReady; probe-less and
+//! liveness-only containers keep the plain RUNNING semantics.
+//!
+//! Probe declarations are TRI-STATE (G62 readiness fix): a probe that is
+//! declared but malformed or unsupported is neither "undeclared" nor a
+//! usable spec — it parses to [`ProbeHandler::Invalid`] with the reason,
+//! never runs, and keeps its container NotReady (the runner reports a
+//! Warning event). A NAMED `httpGet`/`tcpSocket` port is invalid instead
+//! of silently falling back to 80, and so is every other declaration the
+//! prober cannot execute faithfully (HTTPS scheme, a non-empty `host` on
+//! either socket handler, custom `httpHeaders`, several handlers at once,
+//! malformed knobs). `terminationGracePeriodSeconds` is a recognized
+//! knob: validated as a POSITIVE integer (`>= 1`; `0` is a malformed
+//! declaration -- the prober bounds an exec probe by `timeoutSeconds` and
+//! never kills/drains it, so a zero kill-grace would describe a kill that
+//! never happens) and otherwise ignored, never reported as an unknown
+//! handler.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::http::HttpJson;
+#[path = "probe_run.rs"]
+pub(crate) mod run; // the handler executions (file size limit)
+
+#[path = "probe_dispatch.rs"]
+pub(crate) mod dispatch; // bounded concurrent dispatch behind `runner::probe_pass`
+
+pub use run::{exec_probe_healthy, run_http_probe, run_tcp_probe};
 
 /// Which probe kind a tracker belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProbeKind {
     Startup,
     Readiness,
     Liveness,
 }
 
-/// `httpGet` action: port is a NUMBER in S1 (IntOrString deferred),
-/// missing port defaults to 80.
+/// `httpGet` action: port is a NUMBER (a NAMED port is invalid, G62 —
+/// never a silent fallback to 80); a missing port defaults to 80.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpGetSpec {
     pub path: String,
@@ -33,7 +63,7 @@ pub struct HttpGetSpec {
 }
 
 /// `tcpSocket` action (T4.8): numeric port only — named ports
-/// (IntOrString) are **Deferred** with the httpGet port, upstream
+/// (IntOrString) are invalid (G62), upstream
 /// `pkg/kubelet/prober/prober.go` TCP semantics: success is "connect
 /// established", then close immediately (no data exchange).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +80,17 @@ pub struct ExecSpec {
 }
 
 /// The probe handler: exactly one of `httpGet` / `tcpSocket` / `exec`.
+/// [`ProbeHandler::Invalid`] is the third state of a DECLARED probe
+/// (G62): the declaration is malformed or uses something the prober
+/// cannot execute faithfully, so it never runs and gates readiness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeHandler {
     HttpGet(HttpGetSpec),
     TcpSocket(TcpSocketSpec),
     Exec(ExecSpec),
+    /// Declared but malformed/unsupported; carries the operator-facing
+    /// reason (surfaced in the `ProbeInvalid` Warning event).
+    Invalid(String),
 }
 
 /// One probe definition, upstream defaults applied at parse time (period
@@ -71,68 +107,303 @@ pub struct ProbeSpec {
 
 impl ProbeSpec {
     /// Parse one probe object (`startupProbe`/`readinessProbe`/
-    /// `livenessProbe`); `None` without a recognized, well-formed
-    /// handler (httpGet / tcpSocket / exec, T4.8). The four period/threshold
-    /// knobs are clamped into `1..=u32::MAX` (D: upstream requires >= 1 --
-    /// a 0 period or threshold would spin the tracker); only
-    /// `initialDelaySeconds` keeps 0 as legal.
-    pub fn from_json(v: &Value) -> Option<ProbeSpec> {
-        let handler = parse_handler(v)?;
-        let num = |k: &str, d: u32, floor: u64| {
-            v.get(k)
-                .and_then(Value::as_u64)
-                .map(|x| x.clamp(floor, u64::from(u32::MAX)) as u32)
-                .unwrap_or(d)
+    /// `livenessProbe`) that the container DECLARES. Tri-state (G62): a
+    /// well-formed, supported declaration parses to a usable handler;
+    /// a malformed or unsupported one parses to [`ProbeHandler::Invalid`]
+    /// with the reason instead of vanishing (which used to read as
+    /// "undeclared" and fail the container open to Ready).
+    pub fn from_json(v: &Value) -> ProbeSpec {
+        let defaults = ProbeSpec {
+            handler: ProbeHandler::Invalid(String::new()),
+            initial_delay_seconds: 0,
+            period_seconds: 10,
+            timeout_seconds: 1,
+            failure_threshold: 3,
+            success_threshold: 1,
         };
-        Some(ProbeSpec {
-            handler,
-            initial_delay_seconds: num("initialDelaySeconds", 0, 0),
-            period_seconds: num("periodSeconds", 10, 1),
-            timeout_seconds: num("timeoutSeconds", 1, 1),
-            failure_threshold: num("failureThreshold", 3, 1),
-            success_threshold: num("successThreshold", 1, 1),
-        })
+        match (parse_handler(v), parse_knobs(v)) {
+            (Ok(handler), Ok(knobs)) => ProbeSpec {
+                handler,
+                initial_delay_seconds: knobs.initial_delay_seconds,
+                period_seconds: knobs.period_seconds,
+                timeout_seconds: knobs.timeout_seconds,
+                failure_threshold: knobs.failure_threshold,
+                success_threshold: knobs.success_threshold,
+            },
+            (Err(reason), _) | (Ok(_), Err(reason)) => ProbeSpec {
+                handler: ProbeHandler::Invalid(reason),
+                ..defaults
+            },
+        }
+    }
+
+    /// Tri-state declaration reader over an optional JSON value:
+    /// `None`/JSON `null` = undeclared (`None`), anything else = declared
+    /// and parsed by [`ProbeSpec::from_json`] (supported or `Invalid`).
+    pub fn parse_declared(v: Option<&Value>) -> Option<ProbeSpec> {
+        match v {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(ProbeSpec::from_json(v)),
+        }
+    }
+
+    /// True when the declaration is malformed/unsupported (G62): the
+    /// probe never runs and its container stays NotReady.
+    pub fn is_invalid(&self) -> bool {
+        matches!(self.handler, ProbeHandler::Invalid(_))
+    }
+
+    /// The reason of an invalid declaration, if it is one.
+    pub fn invalid_reason(&self) -> Option<&str> {
+        match &self.handler {
+            ProbeHandler::Invalid(reason) => Some(reason.as_str()),
+            _ => None,
+        }
     }
 }
 
-/// Recognized handler keys, first match wins (`httpGet` keeps S1
-/// precedence when several are present — upstream validates exactly
-/// one via API schema; we are lenient readers).
-fn parse_handler(v: &Value) -> Option<ProbeHandler> {
-    if let Some(get) = v.get("httpGet").and_then(Value::as_object) {
-        let port = get
-            .get("port")
-            .and_then(Value::as_u64)
-            .map(|p| p.min(u64::from(u16::MAX)) as u16)
-            .unwrap_or(80);
-        let path = get
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or("/")
-            .to_string();
-        return Some(ProbeHandler::HttpGet(HttpGetSpec { path, port }));
-    }
-    if let Some(tcp) = v.get("tcpSocket").and_then(Value::as_object) {
-        // Numeric port only; a NAMED port (string) is Deferred with
-        // IntOrString -> unrecognized handler -> None (T4.8 scope note).
-        let port = tcp.get("port").and_then(Value::as_u64)?;
-        return Some(ProbeHandler::TcpSocket(TcpSocketSpec {
-            port: port.min(u64::from(u16::MAX)) as u16,
-        }));
-    }
-    if let Some(ex) = v.get("exec").and_then(Value::as_object) {
-        let command = ex
-            .get("command")?
-            .as_array()?
-            .iter()
-            .map(|w| w.as_str().map(str::to_string))
-            .collect::<Option<Vec<String>>>()?;
-        if command.is_empty() {
-            return None; // upstream requires a non-empty argv
+/// The four period/threshold knobs plus the initial delay, upstream
+/// defaults applied; every knob must be an integer (at least 1 for the
+/// four, at least 0 for the delay) and fit `u32` — anything else is a
+/// malformed declaration (G62), never silently rewritten.
+fn parse_knobs(v: &Value) -> Result<ProbeKnobs, String> {
+    parse_ignored_knobs(v)?;
+    let knob = |key: &str, default: u32, min: u64| -> Result<u32, String> {
+        let Some(raw) = v.get(key) else {
+            return Ok(default);
+        };
+        let Some(n) = raw.as_u64() else {
+            return Err(format!("{key} must be a non-negative integer, got {raw}"));
+        };
+        if n < min {
+            return Err(format!("{key} must be >= {min}, got {n}"));
         }
-        return Some(ProbeHandler::Exec(ExecSpec { command }));
+        u32::try_from(n).map_err(|_| format!("{key} does not fit in u32, got {n}"))
+    };
+    Ok(ProbeKnobs {
+        initial_delay_seconds: knob("initialDelaySeconds", 0, 0)?,
+        period_seconds: knob("periodSeconds", 10, 1)?,
+        timeout_seconds: knob("timeoutSeconds", 1, 1)?,
+        failure_threshold: knob("failureThreshold", 3, 1)?,
+        success_threshold: knob("successThreshold", 1, 1)?,
+    })
+}
+
+/// Parsed knob values (named record so `..knobs` composes into
+/// [`ProbeSpec`]).
+struct ProbeKnobs {
+    initial_delay_seconds: u32,
+    period_seconds: u32,
+    timeout_seconds: u32,
+    failure_threshold: u32,
+    success_threshold: u32,
+}
+
+/// Recognized handler keys; upstream validates exactly one, and so do we
+/// (G62): several at once is a malformed declaration, not a precedence
+/// game.
+const HANDLER_KEYS: [&str; 3] = ["httpGet", "tcpSocket", "exec"];
+
+/// Knob keys (excluded when listing unknown handler keys).
+const KNOB_KEYS: [&str; 5] = [
+    "initialDelaySeconds",
+    "periodSeconds",
+    "timeoutSeconds",
+    "failureThreshold",
+    "successThreshold",
+];
+
+/// Recognized-but-unused keys: `terminationGracePeriodSeconds` is a legal
+/// upstream Probe field (how long a stuck exec probe may take to exit) —
+/// the prober bounds every exec by `timeoutSeconds` and never kills or
+/// drains a lingering probe process, so the value is validated and
+/// otherwise ignored. Third-round review: it must be a POSITIVE integer
+/// (`>= 1`); `0` is rejected as a malformed declaration because that zero
+/// kill-grace is never exercised -- silently accepting it would describe
+/// behavior the kubelet does not have. It is NOT an "unsupported handler":
+/// a spec that only adds `terminationGracePeriodSeconds: 30` keeps probing.
+const IGNORED_KNOB_KEYS: [&str; 1] = ["terminationGracePeriodSeconds"];
+
+/// Validate the recognized-but-unused knobs: each must be a POSITIVE
+/// integer when present (`null`/absent = default); `0` is invalid (see
+/// [`IGNORED_KNOB_KEYS`]) instead of being silently ignored.
+fn parse_ignored_knobs(v: &Value) -> Result<(), String> {
+    for key in IGNORED_KNOB_KEYS {
+        match v.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Number(n)) if n.as_u64().is_some_and(|n| n >= 1) => {}
+            Some(other) => {
+                return Err(format!(
+                    "{key} must be a positive integer (>= 1), got {other}"
+                ))
+            }
+        }
     }
-    None
+    Ok(())
+}
+
+fn parse_handler(v: &Value) -> Result<ProbeHandler, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("probe must be an object, got {v}"))?;
+    let present: Vec<&str> = HANDLER_KEYS
+        .into_iter()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    if present.len() > 1 {
+        return Err(format!(
+            "exactly one of {} must be set, got {}",
+            HANDLER_KEYS.join("/"),
+            present.join("+")
+        ));
+    }
+    if let Some(get) = obj.get("httpGet") {
+        return parse_http_get(get);
+    }
+    if let Some(tcp) = obj.get("tcpSocket") {
+        return parse_tcp_socket(tcp);
+    }
+    if let Some(ex) = obj.get("exec") {
+        return parse_exec(ex);
+    }
+    let unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !KNOB_KEYS.contains(k) && !IGNORED_KNOB_KEYS.contains(k))
+        .collect();
+    if unknown.is_empty() {
+        Err(format!(
+            "no probe handler declared (one of {})",
+            HANDLER_KEYS.join("/")
+        ))
+    } else {
+        Err(format!(
+            "unsupported probe handler(s): {}",
+            unknown.join(", ")
+        ))
+    }
+}
+
+/// `httpGet`: `port` defaults to 80 when absent; a NAMED (string) port
+/// is invalid — never a silent fallback to 80 (G62) — as are
+/// out-of-range/non-numeric ports, an `HTTPS` scheme, a non-empty `host`
+/// (the prober always targets the pod IP) and non-empty `httpHeaders`
+/// (the prober sends none): the request would differ from the one the
+/// spec describes, so the probe must not run "successfully".
+fn parse_http_get(v: &Value) -> Result<ProbeHandler, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("httpGet must be an object, got {v}"))?;
+    let path = match obj.get("path") {
+        None => "/".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => return Err(format!("httpGet.path must be a string, got {other}")),
+    };
+    let port = match obj.get("port") {
+        None => 80,
+        Some(Value::Number(n)) => {
+            let p = n
+                .as_u64()
+                .filter(|p| (1..=u64::from(u16::MAX)).contains(p))
+                .ok_or_else(|| format!("httpGet.port must be an integer in 1..=65535, got {n}"))?;
+            p as u16
+        }
+        Some(Value::String(s)) => {
+            return Err(format!(
+                "httpGet.port {s:?} is a named port; only numeric ports are supported"
+            ))
+        }
+        Some(other) => return Err(format!("httpGet.port must be an integer, got {other}")),
+    };
+    match obj.get("scheme") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s == "HTTP" => {}
+        Some(Value::String(s)) if s == "HTTPS" => {
+            return Err("httpGet.scheme HTTPS is unsupported (probes speak plain HTTP)".into())
+        }
+        Some(other) => return Err(format!("httpGet.scheme must be HTTP or HTTPS, got {other}")),
+    }
+    match obj.get("host") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.is_empty() => {}
+        Some(other) => {
+            return Err(format!(
+                "httpGet.host is unsupported (probes always target the pod IP), got {other}"
+            ))
+        }
+    }
+    match obj.get("httpHeaders") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.is_empty() => {}
+        Some(other) => {
+            return Err(format!(
+                "httpGet.httpHeaders is unsupported (probes send no custom headers), got {other}"
+            ))
+        }
+    }
+    Ok(ProbeHandler::HttpGet(HttpGetSpec { path, port }))
+}
+
+/// `tcpSocket`: a numeric port in 1..=65535 is REQUIRED — no default, and
+/// a NAMED (string) port is invalid (G62), not a silent skip. A non-empty
+/// `host` is invalid for the same reason as on `httpGet` (second-round
+/// review): the prober dials the pod IP, so a probe aimed at another host
+/// would not be the probe the spec describes.
+fn parse_tcp_socket(v: &Value) -> Result<ProbeHandler, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("tcpSocket must be an object, got {v}"))?;
+    match obj.get("host") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.is_empty() => {}
+        Some(other) => {
+            return Err(format!(
+                "tcpSocket.host is unsupported (probes always target the pod IP), got {other}"
+            ))
+        }
+    }
+    let port = match obj.get("port") {
+        Some(Value::Number(n)) => {
+            let p = n
+                .as_u64()
+                .filter(|p| (1..=u64::from(u16::MAX)).contains(p))
+                .ok_or_else(|| {
+                    format!("tcpSocket.port must be an integer in 1..=65535, got {n}")
+                })?;
+            p as u16
+        }
+        Some(Value::String(s)) => {
+            return Err(format!(
+                "tcpSocket.port {s:?} is a named port; only numeric ports are supported"
+            ))
+        }
+        Some(other) => return Err(format!("tcpSocket.port must be an integer, got {other}")),
+        None => return Err("tcpSocket.port is required".into()),
+    };
+    Ok(ProbeHandler::TcpSocket(TcpSocketSpec { port }))
+}
+
+/// `exec`: a non-empty array of plain strings, passed verbatim.
+fn parse_exec(v: &Value) -> Result<ProbeHandler, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("exec must be an object, got {v}"))?;
+    let command = obj
+        .get("command")
+        .ok_or_else(|| "exec.command is required".to_string())?
+        .as_array()
+        .ok_or_else(|| "exec.command must be an array of strings".to_string())?
+        .iter()
+        .map(|w| {
+            w.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("exec.command must contain only strings, got {w}"))
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    if command.is_empty() {
+        return Err("exec.command must not be empty".into()); // upstream requires a non-empty argv
+    }
+    Ok(ProbeHandler::Exec(ExecSpec { command }))
 }
 
 /// Outcome of one probe: unknown until thresholds are crossed.
@@ -214,6 +485,60 @@ impl Default for Tracker {
     }
 }
 
+/// Which gating probes the container SPEC declares — the status writer's
+/// view of `spec.containers[].startupProbe` / `.readinessProbe` (liveness
+/// never gates readiness, so it is not modelled). The runner allocates
+/// trackers only when it can actually probe (READY sandbox WITH an IP and
+/// a RUNNING container match), so "a tracker exists" is not evidence that
+/// a probe was declared, and "no tracker exists" is not evidence that none
+/// was: the declaration comes from the spec, the result from the tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProbeDecl {
+    /// `startupProbe` is declared: readiness needs its Success first.
+    pub startup: bool,
+    /// `readinessProbe` is declared: readiness needs its Success.
+    pub readiness: bool,
+    /// At least one DECLARED probe is malformed/unsupported (G62): it can
+    /// never produce a Success, so the container stays NotReady.
+    pub invalid: bool,
+}
+
+impl ProbeDecl {
+    /// Probe-less or liveness-only container: readiness is not probe-gated.
+    pub const NONE: Self = Self {
+        startup: false,
+        readiness: false,
+        invalid: false,
+    };
+
+    pub const fn new(startup: bool, readiness: bool) -> Self {
+        Self {
+            startup,
+            readiness,
+            invalid: false,
+        }
+    }
+
+    /// Build from the three declarations of a container: the gating flags
+    /// plus `invalid` when ANY declared probe (liveness included) is
+    /// malformed/unsupported — upstream would have rejected the pod at
+    /// admission, so the kubelet must not fail it open to Ready.
+    pub fn from_probes(
+        startup: Option<&ProbeSpec>,
+        readiness: Option<&ProbeSpec>,
+        liveness: Option<&ProbeSpec>,
+    ) -> Self {
+        Self {
+            startup: startup.is_some(),
+            readiness: readiness.is_some(),
+            invalid: [startup, readiness, liveness]
+                .into_iter()
+                .flatten()
+                .any(ProbeSpec::is_invalid),
+        }
+    }
+}
+
 /// The three trackers of one (pod, container) pair; trackers exist only
 /// for probe kinds the spec declares (None = no probe of that kind).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -234,36 +559,77 @@ impl ContainerProbeState {
         slot.get_or_insert_with(Tracker::new)
     }
 
-    /// Startup gates the other two: true when there is no startup probe or
-    /// it succeeded.
-    pub fn is_startup_ok(&self) -> bool {
-        self.startup.as_ref().is_none_or(Tracker::is_success)
+    /// Startup gate under the spec (G61 fix): an undeclared startup probe
+    /// is ok; a DECLARED one needs an actual Success tracker — no tracker
+    /// at all (the runner never got to probe) is "no result", not ok.
+    pub fn is_startup_ok(&self, startup_declared: bool) -> bool {
+        !startup_declared || self.startup.as_ref().is_some_and(Tracker::is_success)
     }
 
     /// Probe-side readiness (the status writer ANDs this with the CRI
-    /// RUNNING state): no readiness probe or Success, and startup ok.
-    pub fn is_ready(&self) -> bool {
-        self.readiness.as_ref().is_none_or(Tracker::is_success) && self.is_startup_ok()
+    /// RUNNING state) under the spec's declarations: a declared readiness
+    /// probe needs an actual Success tracker and a declared startup probe
+    /// its Success first; undeclared kinds are not gated, so probe-less and
+    /// liveness-only containers keep the plain RUNNING semantics. A
+    /// malformed/unsupported declaration (`decl.invalid`, G62) never runs
+    /// and therefore never reads Ready.
+    pub fn is_ready(&self, decl: ProbeDecl) -> bool {
+        if decl.invalid {
+            return false;
+        }
+        let readiness_ok =
+            !decl.readiness || self.readiness.as_ref().is_some_and(Tracker::is_success);
+        readiness_ok && self.is_startup_ok(decl.startup)
     }
 
     /// Restart trigger: liveness Failure AND startup passed (startup
-    /// failure does NOT restart in S1, only gates the others).
+    /// failure does NOT restart in S1, only gates the others). Startup is
+    /// read from the trackers here: a liveness tracker only exists once
+    /// the runner probes the container, and the same pass allocates the
+    /// declared startup tracker alongside it.
     pub fn liveness_failed(&self) -> bool {
         let failed = self
             .liveness
             .as_ref()
             .is_some_and(|t| t.status == ProbeStatus::Failure);
-        failed && self.is_startup_ok()
+        let startup_ok = self.startup.as_ref().is_none_or(Tracker::is_success);
+        failed && startup_ok
     }
 }
 
-/// All probe trackers across desired pods, keyed by (pod_key,
-/// container_name); a new incarnation (id/attempt changed) resets the
-/// pair so restarts re-arm initialDelaySeconds instead of stale Failure.
+/// All probe trackers across desired pods, keyed internally by (pod
+/// IDENTITY, container_name) where the identity is `"ns/name#uid:<uid>"`
+/// once the pod's UID has been noted; a new incarnation (id/attempt
+/// changed) resets the pair so restarts re-arm initialDelaySeconds
+/// instead of stale Failure. Public methods keep taking the plain
+/// `"ns/name"` pod key (the restart planner's shape) and resolve the live
+/// identity from the recorded UID map — a same-name pod with a NEW UID
+/// never inherits the previous incarnation's trackers (G62).
 #[derive(Debug, Clone, Default)]
 pub struct PodProbeState {
     per_container: BTreeMap<(String, String), ContainerProbeState>,
     seen: BTreeMap<(String, String), (String, u32)>,
+    /// Live UID per pod key; `note_pod_uid` retires every tracker of the
+    /// key when it changes.
+    uids: BTreeMap<String, String>,
+}
+
+/// The tracker-map identity of one pod incarnation: `"ns/name"` until its
+/// UID is known, `"ns/name#uid:<uid>"` afterwards.
+pub fn pod_identity(pod_key: &str, uid: &str) -> String {
+    if uid.is_empty() {
+        pod_key.to_string()
+    } else {
+        format!("{pod_key}#uid:{uid}")
+    }
+}
+
+/// Inverse of [`pod_identity`]: the `"ns/name"` part of an identity.
+fn identity_pod_key(identity: &str) -> &str {
+    identity
+        .split_once("#uid:")
+        .map(|(key, _)| key)
+        .unwrap_or(identity)
 }
 
 impl PodProbeState {
@@ -271,21 +637,46 @@ impl PodProbeState {
         Self::default()
     }
 
+    /// The identity the plain `pod_key` currently resolves to.
+    fn id(&self, pod_key: &str) -> String {
+        match self.uids.get(pod_key) {
+            Some(uid) => pod_identity(pod_key, uid),
+            None => pod_key.to_string(),
+        }
+    }
+
+    /// Note the live UID of a pod (G62): a CHANGED uid drops every
+    /// tracker of that pod key first, so a same-name new Pod starts from
+    /// scratch — no inherited probe Success/Failure, no inherited restart
+    /// trigger. Idempotent for the same uid.
+    pub fn note_pod_uid(&mut self, pod_key: &str, uid: &str) {
+        if self.uids.get(pod_key).map(String::as_str) == Some(uid) {
+            return;
+        }
+        self.per_container
+            .retain(|(id, _), _| identity_pod_key(id) != pod_key);
+        self.seen
+            .retain(|(id, _), _| identity_pod_key(id) != pod_key);
+        self.uids.insert(pod_key.to_string(), uid.to_string());
+    }
+
     /// Mutable access to one (pod, container) pair (created on demand).
     pub fn entry(&mut self, pod_key: &str, container: &str) -> &mut ContainerProbeState {
+        let id = self.id(pod_key);
         self.per_container
-            .entry((pod_key.to_string(), container.to_string()))
+            .entry((id, container.to_string()))
             .or_default()
     }
 
     fn get(&self, pod_key: &str, container: &str) -> Option<&ContainerProbeState> {
-        self.per_container
-            .get(&(pod_key.to_string(), container.to_string()))
+        let id = self.id(pod_key);
+        self.per_container.get(&(id, container.to_string()))
     }
 
     /// Note the observed incarnation; trackers reset when it changed.
     pub fn note_incarnation(&mut self, pod_key: &str, container: &str, id: &str, attempt: u32) {
-        let key = (pod_key.to_string(), container.to_string());
+        let id_key = self.id(pod_key);
+        let key = (id_key, container.to_string());
         if self.seen.get(&key) == Some(&(id.to_string(), attempt)) {
             return;
         }
@@ -294,16 +685,54 @@ impl PodProbeState {
             .insert(key, ContainerProbeState::default());
     }
 
-    /// Startup passed for the container (true when no startup probe).
-    pub fn is_startup_ok(&self, pod_key: &str, container: &str) -> bool {
-        self.get(pod_key, container)
-            .is_none_or(ContainerProbeState::is_startup_ok)
+    /// True when `(uid, container, id, attempt)` is the pod incarnation the
+    /// trackers currently describe (second-round review): the fence a probe
+    /// result folded by a LATER pass must pass, so a result probed against
+    /// a restarted container or a recreated pod never touches the new
+    /// incarnation's trackers.
+    pub fn tracks_incarnation(
+        &self,
+        pod_key: &str,
+        uid: &str,
+        container: &str,
+        id: &str,
+        attempt: u32,
+    ) -> bool {
+        self.uids.get(pod_key).map(String::as_str) == Some(uid)
+            && self.seen.get(&(self.id(pod_key), container.to_string()))
+                == Some(&(id.to_string(), attempt))
     }
 
-    /// Probe-side readiness for the container (true when no probes).
-    pub fn is_ready(&self, pod_key: &str, container: &str) -> bool {
-        self.get(pod_key, container)
-            .is_none_or(ContainerProbeState::is_ready)
+    /// Startup gate under the spec: no trackers at all means "no result",
+    /// so a DECLARED startup probe without a tracker is not ok (G61 fix).
+    pub fn is_startup_ok(&self, pod_key: &str, container: &str, startup_declared: bool) -> bool {
+        match self.get(pod_key, container) {
+            Some(state) => state.is_startup_ok(startup_declared),
+            None => !startup_declared,
+        }
+    }
+
+    /// Probe-side readiness under the spec's declarations (G61 fix). A
+    /// DECLARED readiness/startup probe requires an actual Success tracker:
+    /// no tracker at all (the runner never got to probe — no sandbox IP, no
+    /// RUNNING match) or a pending/Unknown one both read NotReady. With
+    /// nothing declared (probe-less / liveness-only) the container keeps
+    /// its plain RUNNING semantics whatever the tracker map holds.
+    pub fn is_ready(&self, pod_key: &str, container: &str, decl: ProbeDecl) -> bool {
+        match self.get(pod_key, container) {
+            Some(state) => state.is_ready(decl),
+            None => !decl.readiness && !decl.startup && !decl.invalid,
+        }
+    }
+
+    /// True when the container has a tracker of `kind` (allocated by the
+    /// runner or a test). Test/inspection seam for the incarnation rules.
+    pub fn has_tracker(&self, pod_key: &str, container: &str, kind: ProbeKind) -> bool {
+        self.get(pod_key, container).is_some_and(|s| match kind {
+            ProbeKind::Startup => s.startup.is_some(),
+            ProbeKind::Readiness => s.readiness.is_some(),
+            ProbeKind::Liveness => s.liveness.is_some(),
+        })
     }
 
     /// Liveness Failure AND startup passed -> the planner restarts the
@@ -327,363 +756,38 @@ impl PodProbeState {
         })
     }
 
-    /// Drop trackers of pods no longer desired (teardown/prune).
+    /// Drop trackers of pods no longer desired (teardown/prune). Takes the
+    /// plain pod keys, matching the public method shape; the UID map is
+    /// pruned with them.
     pub fn prune(&mut self, pod_keys: &BTreeSet<String>) {
-        self.per_container.retain(|(k, _), _| pod_keys.contains(k));
-        self.seen.retain(|(k, _), _| pod_keys.contains(k));
+        self.per_container
+            .retain(|(id, _), _| pod_keys.contains(identity_pod_key(id)));
+        self.seen
+            .retain(|(id, _), _| pod_keys.contains(identity_pod_key(id)));
+        self.uids.retain(|k, _| pod_keys.contains(k));
     }
 }
 
-/// Run one HTTP probe against `host:port_override` (Success = 2xx/3xx;
-/// anything else, connect errors, and timeouts are failures as values).
-/// Bounded by `timeout` (upstream `timeoutSeconds`, default 1s).
-pub async fn run_http_probe(
-    spec: &HttpGetSpec,
-    host: &str,
-    port_override: u16,
-    timeout: Duration,
-) -> Result<(), String> {
-    let client = HttpJson::parse_url(&format!("http://{host}:{port_override}"))
-        .map_err(|e| format!("probe target http://{host}:{port_override}: {e}"))?;
-    let path = match spec.path.as_str() {
-        "" => "/".to_string(),
-        p if p.starts_with('/') => p.to_string(),
-        p => format!("/{p}"),
-    };
-    match tokio::time::timeout(timeout, client.request("GET", &path, None)).await {
-        Err(_) => Err(format!("probe GET {path} timed out after {timeout:?}")),
-        Ok(Err(e)) => Err(format!("probe GET {path} failed: {e}")),
-        Ok(Ok((code, _))) if (200..400).contains(&code) => Ok(()),
-        Ok(Ok((code, _))) => Err(format!("probe GET {path} returned status {code}")),
-    }
-}
-
-/// Run one TCP probe (T4.8): connect to `host:port` bounded by `timeout`
-/// (upstream `timeoutSeconds`, default 1s). Success = connect
-/// established, then the socket drops — "connect then close", upstream
-/// `pkg/kubelet/prober` TCP semantics (no data exchanged).
-pub async fn run_tcp_probe(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
-        Err(_) => Err(format!(
-            "probe TCP {host}:{port} timed out after {timeout:?}"
-        )),
-        Ok(Err(e)) => Err(format!("probe TCP {host}:{port} failed: {e}")),
-        Ok(Ok(_stream)) => Ok(()), // connected: healthy; stream drops -> close
-    }
-}
-
-/// Exec probe verdict (T4.8): healthy IFF the container process exited
-/// 0 — upstream `pkg/kubelet/prober` exec semantics. Pure seam so the
-/// verdict is unit-testable independent of the CRI exec transport (the
-/// transport itself is e2e-covered, `scripts/probe-e2e.sh` P3/P4).
-pub fn exec_probe_healthy(exit_code: i32) -> bool {
-    exit_code == 0
+/// The READY sandbox of one pod incarnation, selected by pod UID — never
+/// by `namespace/name` alone (G62): a same-name new Pod must probe its own
+/// sandbox, not the previous incarnation's.
+pub fn ready_sandbox<'a>(
+    sandboxes: &'a [crate::cri_backend::SandboxView],
+    uid: &str,
+) -> Option<&'a crate::cri_backend::SandboxView> {
+    sandboxes
+        .iter()
+        .find(|sb| sb.uid == uid && sb.state == "SANDBOX_READY")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+#[path = "probes_readiness_tests.rs"] // G61 readiness-fix cases (file size limit)
+mod readiness_tests;
 
-    fn spec() -> ProbeSpec {
-        ProbeSpec {
-            handler: ProbeHandler::HttpGet(HttpGetSpec {
-                path: "/readyz".into(),
-                port: 8080,
-            }),
-            initial_delay_seconds: 0,
-            period_seconds: 1,
-            timeout_seconds: 1,
-            failure_threshold: 3,
-            success_threshold: 1,
-        }
-    }
+#[cfg(test)]
+#[path = "probes_parse_tests.rs"] // declaration parsing cases (file size limit)
+mod parse_tests;
 
-    #[test]
-    fn parse_applies_upstream_defaults() {
-        let p = ProbeSpec::from_json(&json!({"httpGet": {"path": "/z"}})).unwrap();
-        assert_eq!(
-            p.handler,
-            ProbeHandler::HttpGet(HttpGetSpec {
-                path: "/z".into(),
-                port: 80
-            })
-        );
-        assert_eq!(
-            (p.initial_delay_seconds, p.period_seconds, p.timeout_seconds),
-            (0, 10, 1)
-        );
-        assert_eq!((p.failure_threshold, p.success_threshold), (3, 1));
-        let p = ProbeSpec::from_json(&json!({"httpGet": {"port": 9}})).unwrap();
-        assert_eq!(
-            p.handler,
-            ProbeHandler::HttpGet(HttpGetSpec {
-                path: "/".into(),
-                port: 9
-            })
-        );
-    }
-
-    /// D: a 0 period/timeout/threshold is clamped to 1 (upstream
-    /// requires >= 1); the initial delay keeps 0, and an out-of-range
-    /// value saturates at u32::MAX instead of wrapping.
-    #[test]
-    fn parse_clamps_zero_period_and_thresholds_to_one() {
-        let p = ProbeSpec::from_json(&json!({
-            "httpGet": {"path": "/z"},
-            "periodSeconds": 0,
-            "timeoutSeconds": 0,
-            "failureThreshold": 0,
-            "successThreshold": 0
-        }))
-        .unwrap();
-        assert_eq!(p.period_seconds, 1);
-        assert_eq!(p.timeout_seconds, 1);
-        assert_eq!(p.failure_threshold, 1);
-        assert_eq!(p.success_threshold, 1);
-        assert_eq!(p.initial_delay_seconds, 0, "a zero delay is legal");
-        let p = ProbeSpec::from_json(&json!({"httpGet": {}, "periodSeconds": u64::MAX})).unwrap();
-        assert_eq!(p.period_seconds, u32::MAX);
-    }
-
-    #[test]
-    fn parse_tcp_socket_numeric_port() {
-        let p = ProbeSpec::from_json(&json!({"tcpSocket": {"port": 8080}})).unwrap();
-        assert_eq!(
-            p.handler,
-            ProbeHandler::TcpSocket(TcpSocketSpec { port: 8080 })
-        );
-        assert_eq!(
-            (p.period_seconds, p.timeout_seconds, p.failure_threshold),
-            (10, 1, 3),
-            "upstream defaults apply to every handler kind (T4.8)"
-        );
-        // Overrides still apply.
-        let p = ProbeSpec::from_json(
-            &json!({"tcpSocket": {"port": 9999}, "periodSeconds": 2, "failureThreshold": 2}),
-        )
-        .unwrap();
-        assert_eq!(
-            p.handler,
-            ProbeHandler::TcpSocket(TcpSocketSpec { port: 9999 })
-        );
-        assert_eq!((p.period_seconds, p.failure_threshold), (2, 2));
-    }
-
-    #[test]
-    fn parse_exec_command_verbatim() {
-        let p = ProbeSpec::from_json(&json!({"exec": {"command": ["/bin/wfstep", "probe-ok"]}}))
-            .unwrap();
-        assert_eq!(
-            p.handler,
-            ProbeHandler::Exec(ExecSpec {
-                command: vec!["/bin/wfstep".to_string(), "probe-ok".to_string()]
-            })
-        );
-        // argv is taken verbatim: shell metacharacters stay data words.
-        let p = ProbeSpec::from_json(&json!({"exec": {"command": ["a b", "|rm -rf"]}})).unwrap();
-        match p.handler {
-            ProbeHandler::Exec(ExecSpec { command }) => {
-                assert_eq!(command, vec!["a b".to_string(), "|rm -rf".to_string()])
-            }
-            other => panic!("expected exec handler, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_rejects_malformed_handlers() {
-        for v in [
-            json!({}),
-            json!({"httpGet": null}),
-            json!({"grpc": {"port": 1}}),
-            json!(42),
-            // Named (string) tcp port: IntOrString Deferred -> not parsed.
-            json!({"tcpSocket": {"port": "http"}}),
-            json!({"tcpSocket": {}}),
-            // exec needs a non-empty array of plain strings.
-            json!({"exec": {}}),
-            json!({"exec": {"command": []}}),
-            json!({"exec": {"command": [42]}}),
-            json!({"exec": {"command": "not-an-array"}}),
-        ] {
-            assert!(
-                ProbeSpec::from_json(&v).is_none(),
-                "unrecognized/malformed handler -> none: {v}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_http_get_wins_when_handlers_overlap() {
-        // Lenient-reader precedence (S1 holdover): httpGet first.
-        let p = ProbeSpec::from_json(
-            &json!({"httpGet": {"port": 1}, "tcpSocket": {"port": 2}, "exec": {"command": ["x"]}}),
-        )
-        .unwrap();
-        assert!(matches!(p.handler, ProbeHandler::HttpGet(_)));
-        let p =
-            ProbeSpec::from_json(&json!({"tcpSocket": {"port": 2}, "exec": {"command": ["x"]}}))
-                .unwrap();
-        assert!(matches!(p.handler, ProbeHandler::TcpSocket(_)));
-    }
-
-    #[test]
-    fn exec_verdict_is_exit_code_zero_only() {
-        assert!(exec_probe_healthy(0));
-        assert!(!exec_probe_healthy(1));
-        assert!(!exec_probe_healthy(127));
-        assert!(!exec_probe_healthy(-1));
-    }
-
-    #[tokio::test]
-    async fn tcp_probe_succeeds_on_open_listener() {
-        // Bind an ephemeral loopback listener (the "container" side) and
-        // accept in the background so the connect completes.
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        let acceptor = tokio::spawn(async move {
-            // "connect then close": the prober drops immediately; accept
-            // errors (prober-side reset) are fine, just keep accepting.
-            while listener.accept().await.is_ok() {}
-        });
-        assert!(
-            run_tcp_probe("127.0.0.1", addr.port(), Duration::from_secs(1))
-                .await
-                .is_ok()
-        );
-        acceptor.abort();
-    }
-
-    #[tokio::test]
-    async fn tcp_probe_fails_on_closed_port() {
-        // A freshly-freed ephemeral port can be SNIPED: tokio tests run in
-        // parallel, and a sibling bind((127.0.0.1, 0)) can land on the exact
-        // port this test just dropped, turning the refused-connect into a
-        // false success. Retry with fresh ports; only fail the assertion
-        // once every attempt got answered (probability ~0 in practice).
-        for _ in 0..8 {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-            match run_tcp_probe("127.0.0.1", addr.port(), Duration::from_secs(1)).await {
-                Err(_) => return,   // refused, as a closed port must be
-                Ok(()) => continue, // sniped between drop and connect
-            }
-        }
-        panic!("closed port must fail: connect answered on 8 fresh ports");
-    }
-
-    #[tokio::test]
-    async fn tcp_probe_timeout_is_a_failure() {
-        // A bound-but-unaccepted socket still completes the TCP handshake
-        // (kernel backlog), so a true timeout needs a black hole: probe an
-        // unroutable TEST-NET address with a tiny budget -> timeout branch.
-        let res = run_tcp_probe("192.0.2.1", 9999, Duration::from_millis(150)).await;
-        assert!(res.is_err(), "unreachable target must fail: {res:?}");
-    }
-
-    #[test]
-    fn thresholds_need_consecutive_outcomes() {
-        let mut t = Tracker::new();
-        for i in 1..=3 {
-            t.observe(false, i, &spec());
-            assert_eq!(
-                t.status,
-                if i < 3 {
-                    ProbeStatus::Unknown
-                } else {
-                    ProbeStatus::Failure
-                }
-            );
-        }
-        t.observe(true, 4, &spec());
-        assert_eq!(
-            (t.status, t.consecutive_failures),
-            (ProbeStatus::Success, 0)
-        );
-        let mut s = spec();
-        s.success_threshold = 2;
-        let mut t = Tracker::new();
-        t.observe(true, 1, &s);
-        assert_eq!(t.status, ProbeStatus::Unknown);
-        t.observe(true, 2, &s);
-        assert_eq!(t.status, ProbeStatus::Success);
-        t.observe(false, 3, &s);
-        assert_eq!(t.status, ProbeStatus::Unknown, "a failure resets successes");
-        assert_eq!(t.consecutive_successes, 0);
-    }
-
-    #[test]
-    fn startup_gates_ready_and_liveness() {
-        let mut state = ContainerProbeState::default();
-        assert!(state.is_startup_ok() && state.is_ready() && !state.liveness_failed());
-        // failureThreshold 3: one failure -> Unknown (not ok / no restart).
-        state.tracker(ProbeKind::Startup).observe(false, 1, &spec());
-        state
-            .tracker(ProbeKind::Liveness)
-            .observe(false, 2, &spec());
-        assert!(!state.is_startup_ok() && !state.liveness_failed());
-        state.tracker(ProbeKind::Startup).observe(true, 3, &spec());
-        assert!(state.is_startup_ok());
-        // Fold liveness to Failure (3 consecutive) while startup is ok.
-        (4..=6).for_each(|i| {
-            state
-                .tracker(ProbeKind::Liveness)
-                .observe(false, i, &spec())
-        });
-        assert!(state.liveness_failed(), "startup passed + liveness failed");
-        // One readiness failure (below failureThreshold) drops ready already.
-        state
-            .tracker(ProbeKind::Readiness)
-            .observe(false, 7, &spec());
-        assert!(!state.is_ready(), "readiness failure gates ready");
-        state
-            .tracker(ProbeKind::Readiness)
-            .observe(true, 8, &spec());
-        assert!(state.is_ready());
-    }
-
-    #[test]
-    fn scheduling_arms_initial_delay_then_period() {
-        let mut t = Tracker::new();
-        let mut s = spec();
-        s.initial_delay_seconds = 5;
-        t.arm(100, &s);
-        assert!(!t.due(104) && t.due(105), "first probe after initial delay");
-        t.observe(true, 105, &s); // period 1
-        assert!(t.due(106) && !t.due(105), "next probe a period later");
-        t.arm(1000, &s);
-        assert!(t.due(106), "arm must not move an armed tracker");
-    }
-
-    #[test]
-    fn incarnation_change_resets_and_prune_drops() {
-        let mut probes = PodProbeState::new();
-        probes.note_incarnation("ns/p", "c0", "id1", 0);
-        let t = probes.entry("ns/p", "c0").tracker(ProbeKind::Liveness);
-        (1..=3).for_each(|i| t.observe(false, i, &spec()));
-        assert!(probes.liveness_failed("ns/p", "c0"));
-        probes.note_incarnation("ns/p", "c0", "id1", 0);
-        assert!(
-            probes.liveness_failed("ns/p", "c0"),
-            "same incarnation keeps failure"
-        );
-        probes.note_incarnation("ns/p", "c0", "id2", 1);
-        assert!(
-            !probes.liveness_failed("ns/p", "c0")
-                && !probes.next_probe_due("ns/p", "c0", 1_000_000),
-            "new incarnation resets failure + re-arms"
-        );
-        probes.prune(&["ns/p"].iter().map(|s| s.to_string()).collect());
-        assert!(probes.is_ready("ns/p", "c0"), "kept pod's trackers survive");
-        probes.prune(&BTreeSet::new());
-        assert!(
-            !probes.next_probe_due("ns/p", "c0", 0),
-            "pruned pod drops trackers"
-        );
-    }
-}
+#[cfg(test)]
+#[path = "probes_tracker_tests.rs"] // handler + tracker cases (file size limit)
+mod tracker_tests;

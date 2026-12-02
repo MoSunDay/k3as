@@ -148,6 +148,11 @@ pub struct ServerCmd {
     pub registry_keep_tag: Vec<String>,
 
     /// Disable the embedded CI/CD pipeline controller (T8.3, Q56).
+    /// Existing `ServicePipeline` objects and their Build / canary children
+    /// are left untouched: with the plane off there is no pipeline informer,
+    /// so the garbage collector treats the `ServicePipeline` owner view as
+    /// non-authoritative and never reaps those dependents (every other
+    /// owner kind keeps collecting normally).
     /// env `INIT_PRO_DISABLE_PIPELINE`: clap v4 reads the env value through
     /// the bool value parser (`true`/`false` only); an unset env + no flag
     /// leaves the pipeline plane enabled.

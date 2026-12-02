@@ -141,28 +141,75 @@ fn owned_build_needs_the_pipeline_controller_owner() {
 }
 
 #[test]
-fn latest_build_orders_by_creation_timestamp_then_name() {
+fn latest_build_orders_by_timestamp_then_revision_then_name() {
+    // The timestamp (once the apiserver stamps it) wins over both.
     let a = json!({"metadata": {"name": "a", "creationTimestamp": "2026-01-01T00:00:00Z"}});
     let b = json!({"metadata": {"name": "b", "creationTimestamp": "2026-01-02T00:00:00Z"}});
     let c = json!({"metadata": {"name": "c"}});
-    let owned = vec![&a, &b, &c];
-    assert_eq!(name(latest_build(&owned).unwrap()), Some("b"));
-    // Without timestamps the name breaks the tie.
+    assert_eq!(name(latest_build(&[&a, &b, &c]).unwrap()), Some("b"));
+    // No timestamp: the numeric revision wins over the name -- and over the
+    // raw revision string ("12" < "7" as text).
+    let rv7 = json!({"metadata": {"name": "z-name", "resourceVersion": "7"}});
+    let rv12 = json!({"metadata": {"name": "a-name", "resourceVersion": "12"}});
+    assert_eq!(name(latest_build(&[&rv7, &rv12]).unwrap()), Some("a-name"));
+    assert_eq!(name(latest_build(&[&rv12, &rv7]).unwrap()), Some("a-name"));
+    // Same revision (synthetic objects, fake clients without revisions):
+    // the name breaks the tie deterministically.
     let d = json!({"metadata": {"name": "d"}});
-    let owned = vec![&c, &d];
-    assert_eq!(name(latest_build(&owned).unwrap()), Some("d"));
+    assert_eq!(name(latest_build(&[&c, &d]).unwrap()), Some("d"));
     assert!(latest_build(&[]).is_none());
 }
 
 #[test]
+fn latest_build_for_tag_picks_the_numeric_revision_not_the_random_name() {
+    // Same tag, same creationTimestamp, name AND raw revision string both
+    // ordered against the true creation order: only the numeric
+    // resourceVersion selects the newest Build (review fix: this is the
+    // same `history_key` the retention planner uses).
+    let older = json!({
+        "metadata": {
+            "name": "p-dev-zzzzz",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "resourceVersion": "7",
+        },
+        "spec": {"image": {"tag": "dev"}},
+    });
+    let newer = json!({
+        "metadata": {
+            "name": "p-dev-aaaaa",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "resourceVersion": "12",
+        },
+        "spec": {"image": {"tag": "dev"}},
+    });
+    assert_eq!(
+        name(latest_build_for_tag(&[&older, &newer], "dev").unwrap()),
+        Some("p-dev-aaaaa")
+    );
+    assert_eq!(
+        name(latest_build_for_tag(&[&newer, &older], "dev").unwrap()),
+        Some("p-dev-aaaaa")
+    );
+    // The 9 -> 10 rollover stays wrong under name order, right under the
+    // numeric revision.
+    let b9 = json!({"metadata": {"name": "p-dev-z", "resourceVersion": "9"}, "spec": {"image": {"tag": "dev"}}});
+    let b10 = json!({"metadata": {"name": "p-dev-a", "resourceVersion": "10"}, "spec": {"image": {"tag": "dev"}}});
+    assert_eq!(
+        name(latest_build_for_tag(&[&b9, &b10], "dev").unwrap()),
+        Some("p-dev-a")
+    );
+}
+
+#[test]
 fn latest_build_for_tag_ignores_other_tags_regardless_of_name_order() {
-    // Batch F soak finding: without creationTimestamp `p-b9-x` sorts above
-    // `p-b10-x`; the desired tag must still resolve to its own child.
+    // Batch F soak finding: filtering by tag FIRST is load-bearing -- the
+    // newest child of ANY tag (`p-b9-x` here) must not answer for tag
+    // `b10`; each tag resolves only its own children.
     let b9 = json!({"metadata": {"name": "p-b9-x"}, "spec": {"image": {"tag": "b9"}}});
     let b10 = json!({"metadata": {"name": "p-b10-x"}, "spec": {"image": {"tag": "b10"}}});
     let b10_dup = json!({"metadata": {"name": "p-b10-y"}, "spec": {"image": {"tag": "b10"}}});
     let owned = vec![&b9, &b10, &b10_dup];
-    assert_eq!(name(latest_build(&owned).unwrap()), Some("p-b9-x")); // the trap
+    assert_eq!(name(latest_build(&owned).unwrap()), Some("p-b9-x")); // other tag
     assert_eq!(
         name(latest_build_for_tag(&owned, "b10").unwrap()),
         Some("p-b10-y")
@@ -184,6 +231,54 @@ fn phases_mirror_and_terminate() {
     assert!(!is_terminal(&json!({})));
     assert!(is_terminal(&json!({"status": {"phase": "Succeeded"}})));
     assert!(is_terminal(&json!({"status": {"phase": "Failed"}})));
+}
+
+/// The failure-hold guard (`hold_failure`) is keyed on the condition
+/// REASON, not on phase + `lastBuild` alone: the invalid-child hold writes
+/// the very same `Failed` + `lastBuild` pair for the same child, and that
+/// must never read as an already-reported `BuildFailed` (regression).
+#[test]
+fn failure_reported_requires_the_build_failed_condition_not_just_phase_and_name() {
+    let cond = |reason: &str, status: &str| {
+        json!({
+            "phase": "Failed",
+            "lastBuild": {"name": "web-v1-oops"},
+            "conditions": [{"type": "Ready", "status": status, "reason": reason}],
+        })
+    };
+    assert!(
+        failure_reported(&cond(BUILD_FAILED_REASON, "False"), "web-v1-oops"),
+        "a genuine BuildFailed repeat is idempotent"
+    );
+    assert!(
+        !failure_reported(&cond(INVALID_CHILD_REASON, "False"), "web-v1-oops"),
+        "the invalid-child hold of the SAME child is not a BuildFailed repeat"
+    );
+    assert!(
+        !failure_reported(&cond(BUILD_FAILED_REASON, "True"), "web-v1-oops"),
+        "Ready=True never reads as a failure hold"
+    );
+    assert!(
+        !failure_reported(&cond(BUILD_FAILED_REASON, "False"), "web-v1-other"),
+        "another child is not a repeat"
+    );
+    let mut building = cond(BUILD_FAILED_REASON, "False");
+    building["phase"] = json!("Building");
+    assert!(
+        !failure_reported(&building, "web-v1-oops"),
+        "a non-Failed phase is not a repeat"
+    );
+    assert!(
+        !failure_reported(&json!({}), "web-v1-oops"),
+        "no status is never a repeat"
+    );
+    // The shared lookup behind both holds: Ready + status False + reason.
+    let held = cond(INVALID_CHILD_REASON, "False");
+    assert!(failed_ready_condition(&held, INVALID_CHILD_REASON).is_some());
+    assert!(failed_ready_condition(&held, BUILD_FAILED_REASON).is_none());
+    assert!(
+        failed_ready_condition(&cond(INVALID_CHILD_REASON, "True"), INVALID_CHILD_REASON).is_none()
+    );
 }
 
 // ===================== host image hygiene (B8) =====================

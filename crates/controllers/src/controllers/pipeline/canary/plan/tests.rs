@@ -88,7 +88,7 @@ fn validate_err(sp: &Value) -> String {
 fn backends_complement_the_canary_weight_and_clamp() {
     let plan = plan_for("v2");
     let weights = |weight: i32| -> Vec<(String, i32)> {
-        desired_backends(&plan, weight)
+        desired_backends(&plan.stable_service, &plan.canary_service, weight)
             .into_iter()
             .map(|b| (b.service, b.weight))
             .collect()

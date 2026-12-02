@@ -86,9 +86,9 @@ pub async fn reconcile(
             build = build_name,
             namespace = ns,
             phase,
-            "unknown Build phase; leaving untouched"
+            "unknown Build phase; leaving untouched (the pipeline fails closed on it)"
         );
-        return Ok(());
+        return Ok(()); // never rewrite it: the pipeline reports InvalidBuildPhase
     }
     match build_phase(client, &key, build, cfg, &reference).await? {
         Some((current, log)) => {

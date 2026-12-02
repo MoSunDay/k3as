@@ -21,7 +21,10 @@ const ENV_ENABLE: &str = "INIT_PRO_AGENT_SANDBOX";
 const ENV_REQUIRE: &str = "INIT_PRO_AGENT_REQUIRE_SANDBOX";
 /// Broker knob: the single loopback upstream URL (never a generic proxy).
 const ENV_BROKER_UPSTREAM: &str = "INIT_PRO_AGENT_BROKER_UPSTREAM";
-/// Broker knob: comma-separated operation allowlist.
+/// Broker knob: comma-separated operation allowlist. The SAME list is the
+/// baseline `providerOperations` of the node policy (T7.7 D8: an Agent's
+/// `spec.policy.providerOperations` may only narrow it) — so a sandboxed
+/// runner can never be granted an op the broker would refuse anyway.
 const ENV_BROKER_OPS: &str = "INIT_PRO_AGENT_BROKER_OPS";
 /// Broker knob: upstream credential header name (default `Authorization`).
 const ENV_BROKER_HEADER: &str = "INIT_PRO_AGENT_BROKER_CREDENTIAL_HEADER";
@@ -43,11 +46,21 @@ pub enum SandboxSelection {
     RequiredRefused(String),
 }
 
-/// `node_ready` = the node-side sandbox config exists AND a runner binary
-/// is staged AND the hardened agent-runner is staged (containment stack
-/// available). Hardened request + not ready = `Invalid` (fail-closed
-/// actionable reason) — NEVER the legacy path (Q63). `require_hardened`
-/// (the node-level switch) refuses sandbox-less Agents before any of it.
+/// Q63: the hardened containment stack is ready when the node-side sandbox
+/// config exists AND the hardened agent-runner is staged. The LEGACY
+/// opencode runner binary is deliberately NOT part of this predicate: the
+/// hardened path never spawns that CLI (argv[0] is the hardened
+/// agent-runner), so coupling readiness to it held hardened Agents
+/// `Pending`/`RunnerMissing` on a correctly configured node.
+pub fn hardened_stack_ready(sandbox_config: bool, hardened_runner: bool) -> bool {
+    sandbox_config && hardened_runner
+}
+
+/// `node_ready` = [`hardened_stack_ready`] (sandbox config + hardened
+/// agent-runner staged; the containment stack is available). Hardened
+/// request + not ready = `Invalid` (fail-closed actionable reason) — NEVER
+/// the legacy path (Q63). `require_hardened` (the node-level switch)
+/// refuses sandbox-less Agents before any of it.
 pub fn select_sandbox(
     sandbox: Option<&AgentSandboxSpec>,
     node_ready: bool,
@@ -63,7 +76,7 @@ pub fn select_sandbox(
         Some(_) if node_ready => SandboxSelection::Selected,
         Some(_) => SandboxSelection::Invalid(
             "hardened sandbox requested but node containment unavailable (Q63) — sandbox config \
-             and staged runners incl. the hardened agent-runner (INIT_PRO_AGENT_HARDENED_RUNNER_\
+             and the staged hardened agent-runner (INIT_PRO_AGENT_HARDENED_RUNNER_\
              BIN); agent stays Pending — no fallback to the direct subprocess path"
                 .to_string(),
         ),
@@ -96,21 +109,75 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// `INIT_PRO_AGENT_BROKER_OPS` -> operation list: comma-separated
+/// OpenAI-compatible paths relative to the upstream base
+/// (`chat/completions,embeddings`). Invalid tokens (empty/absolute
+/// path/`.`/`..`/unsafe chars) are dropped with a warning — an operator
+/// typo must never widen what the broker will serve — and the result is
+/// empty when nothing valid remains.
+fn broker_ops_from_env() -> Vec<String> {
+    let Some(raw) = env_non_empty(ENV_BROKER_OPS) else {
+        return Vec::new();
+    };
+    let mut ops = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::agent_broker::valid_operation(tok) {
+            ops.push(tok.to_string());
+        } else {
+            tracing::warn!(target: "init-pro", op = %tok,
+                "INIT_PRO_AGENT_BROKER_OPS: invalid operation token dropped");
+        }
+    }
+    ops
+}
+
+/// Q63 review: which of the three broker knobs are ABSENT. Pure (no env,
+/// no logging) so the partial-config shape is unit-testable; the result
+/// carries knob NAMES only — the credential VALUE is a secret and must
+/// never reach a log line.
+pub(crate) fn broker_missing_knobs(
+    upstream: bool,
+    credential: bool,
+    ops: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !upstream {
+        missing.push(ENV_BROKER_UPSTREAM);
+    }
+    if !credential {
+        missing.push(ENV_BROKER_CREDENTIAL);
+    }
+    if !ops {
+        missing.push(ENV_BROKER_OPS);
+    }
+    missing
+}
+
 /// The default broker: `Some` only when upstream + credential + ops are
 /// ALL present (a partial broker config is ignored, never half-enabled).
+/// A HALF-configured triple is still ignored (fail-closed) but now warns
+/// once per `from_env` call, naming only the missing knobs (Q63 review:
+/// the silent ignore looked like a working broker).
 fn broker_from_env() -> Option<crate::agent_broker::BrokerConfig> {
-    let upstream_url = env_non_empty(ENV_BROKER_UPSTREAM)?;
-    let credential_value = env_non_empty(ENV_BROKER_CREDENTIAL)?;
-    let ops_raw = env_non_empty(ENV_BROKER_OPS)?;
-    let allowed_operations: Vec<String> = ops_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if allowed_operations.is_empty() {
+    let upstream_url = env_non_empty(ENV_BROKER_UPSTREAM);
+    let credential_value = env_non_empty(ENV_BROKER_CREDENTIAL);
+    let allowed_operations = broker_ops_from_env();
+    let missing = broker_missing_knobs(
+        upstream_url.is_some(),
+        credential_value.is_some(),
+        !allowed_operations.is_empty(),
+    );
+    if !missing.is_empty() {
+        if missing.len() < 3 {
+            tracing::warn!(target: "init-pro", missing = ?missing,
+                "INIT_PRO_AGENT_BROKER_* partially configured; the per-attempt broker stays \
+                 disabled (fail-closed, Q63) — set all three knobs");
+        }
         return None;
     }
+    // Complete triple: the `?`s above are satisfied by construction.
+    let upstream_url = upstream_url?;
+    let credential_value = credential_value?;
     Some(crate::agent_broker::BrokerConfig {
         upstream_url,
         credential_header: env_non_empty(ENV_BROKER_HEADER)
@@ -136,7 +203,11 @@ impl SandboxNodeConfig {
         }
         let baseline = PolicyBaseline {
             tools: BTreeSet::from([ToolClass::Ordinary, ToolClass::Subagent]),
-            provider_operations: BTreeSet::new(),
+            // D8 (Q63): the operator broker ops ARE the baseline provider
+            // operations — the former empty baseline made every real
+            // runner/provider op a PolicyViolation on a correctly configured
+            // node. Mirrors `broker_from_env` exactly (same parser).
+            provider_operations: broker_ops_from_env().into_iter().collect(),
             bind_allowlist: Vec::new(),
             limits_cap: SandboxLimits {
                 cpu_millis: 2000,
@@ -174,9 +245,9 @@ pub struct SandboxInputs {
     pub eff: EffectivePolicy,
     pub workspace_host: PathBuf,
     pub scratch_host: PathBuf,
-    /// Staged runner FILE; its parent dir is copied INTO the private
-    /// rootfs at `/runner` (see `stage_runner_into_rootfs`), argv[0] =
-    /// `/runner/<basename>`.
+    /// Staged runner FILE; only it and its ELF dependency closure are
+    /// copied INTO the private rootfs at `/runner` (see
+    /// `stage_runner_into_rootfs`), argv[0] = `/runner/<basename>`.
     pub runner_host: Option<PathBuf>,
     pub broker_socket: Option<PathBuf>,
     /// Full in-container argv incl. argv[0].
@@ -427,26 +498,32 @@ pub(crate) fn sweep_stale_attempt_dirs(data_dir: &Path) -> usize {
     stale.len()
 }
 
-/// Best-effort recursive chmod opening the per-agent workspace tree to the
-/// sandbox uid (Q63: the workspace is a designated writable surface). The
-/// legacy Q37 path runs as the agent's own user and never calls this.
+/// Best-effort chmod opening the per-agent workspace tree to the sandbox
+/// uid (Q63: the workspace is a designated writable surface). The legacy
+/// Q37 path runs as the agent's own user and never calls this.
 /// Failures are ignored (NFS mode semantics are server-side, Q36).
+///
+/// Q63 hardening: the workspace ROOT gets the sticky bit (`0o1777`) so the
+/// sandbox uid can create entries but never rename/unlink the node-owned
+/// `.init-pro` dir; the node-owned `.init-pro` control dir itself is
+/// SKIPPED — it must stay `0755` (the runner writes only the pre-created
+/// `0666` `reply.md`/`audit.jsonl`, never the dir). Re-verified by
+/// `agent_sandbox_plan::workspace::verify` before the sandbox starts.
 pub(crate) fn open_workspace_to_sandbox(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let walk = |d: &Path| {
-        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o777));
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                if let Ok(ft) = e.file_type() {
-                    if ft.is_dir() {
-                        let _ = std::fs::set_permissions(
-                            e.path(),
-                            std::fs::Permissions::from_mode(0o777),
-                        );
-                    }
+    use crate::agent_sandbox_plan::workspace::chmod_dir_no_follow;
+    let _ = chmod_dir_no_follow(dir, 0o1777);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().as_os_str()
+                == std::ffi::OsStr::new(crate::agent_sandbox_plan::workspace::INIT_PRO_DIR)
+            {
+                continue; // node-owned control plane: never world-open it
+            }
+            if let Ok(ft) = e.file_type() {
+                if ft.is_dir() {
+                    let _ = chmod_dir_no_follow(&e.path(), 0o777);
                 }
             }
         }
-    };
-    walk(dir);
+    }
 }

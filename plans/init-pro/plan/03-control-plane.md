@@ -55,7 +55,11 @@ bootstrap/HA machinery that turn "API + storage" into a working cluster.
     identity + PVC retention; G20 DaemonSet per-node placement + node
     lifecycle; G21 GC cascade + namespace drain/finalize; G60/G61 real-stack STS
     ordinals + OrderedReady gating (Sprint 29 strict `pod_gate_ready`);
-    G80-G82 namespace drain full-footprint live proof (DRAIN_KINDS 18).
+    G80-G82 namespace drain full-footprint live proof (DRAIN_KINDS 18);
+    G62 DaemonSet one real pod pinned to the single ready Node; G63 Node
+    deletion removes the DS pod bound to the gone Node (real stack,
+    `golden:workloads`; pointer added review-closeout 2026-12-01b, the cases
+    themselves predate it).
 
 - **Forward Phase 3 note (Q62/T7.6; not as-built, T3.1 stays done):** current
   Recreate is insufficient for single-GPU replacement. Scale the old RS to zero,
@@ -109,6 +113,136 @@ bootstrap/HA machinery that turn "API + storage" into a working cluster.
   `WorkQueue::reset_processing` 把 in-flight key 放回 dirty, 不再永久
   `processing`。A6 informer re-LIST 由固定 50 ms 改为 50 ms 倍增封顶 5 s
   (`relist_delay`, 收到事件即重置)。
+- **As-built (follow-up 2026-11-28, informer 锚点 + per-owner-kind GC 权威)** —
+  (1) **re-WATCH 起点**: `informer::watch_start(max_rev, cluster_rev)` 取
+  `max(max_rev, cluster_rev+1)`, `cluster_rev` 在每次 LIST **之前**读
+  (`Client::current_revision`, `StorageBackend::current_revision` 直通)。此前
+  静默前缀永远从自己的旧 max RV 重 WATCH, 一旦 compaction 水位越过它, 每次
+  watch 都答 `StorageError::Compacted` (etcd `ErrCompacted` / 410 Gone), re-LIST
+  又算出同一起点 → 无界自旋 (A6 退避只是减速); 现在每次 re-LIST 重锚到
+  "now"。`+1` 无损 (since(n) 在 n ≤ 水位时即 compacted); `max_rev` 在"读修订
+  与 LIST 之间"有写入时仍胜出 (多回放一次, handler 幂等)。回归
+  `tests/informer_compaction.rs` (真实 `EmbeddedStorage` + `compact()` 推进水位)。
+  (2) **GC 权威按 owner kind 判定**: dependent 只在**其 owner kind 的 cache**
+  权威 (`Caches::is_authoritative` = 已挂载 reflector 且完成首次 LIST) 时才被
+  回收; "cache 里没有"在未同步时只表示"未知", 绝不表示"不存在"。`ObjectStore`
+  新增 `mounted` + `detached()` (无 reflector 的平面, 如 `--disable-pipeline`
+  下的 `servicepipelines`: 永不同步、永不权威), `is_synced` 跳过 detached
+  store, 所以关闭的平面既不会挡住 set 级 GC 就绪门, 也不会误删仍存活的
+  Build / canary Deployment / canary Service; 因为判定是 per-kind, 其他 owner
+  kind 在同一趟里照常回收自己的孤儿。wiring 在 spawn informer **之前**同步把
+  所有 reflector-backed store 标记 unsynced, 关掉 `Caches::new()` (手工 store
+  默认 synced) 到首个 LIST 之间的冷启动/leader 切换窗口。回归
+  `tests/gc_pipeline_authority.rs` (Embedded + **真实 `RdbStorage` 重开**两种
+  flavor, 关闭 pipeline 平面后 Build/canary 存活 + 非 pipeline owner 的悬空
+  dependent 仍被回收的正向对照) + `gc_authority_tests.rs`。
+- **As-built (golden G61 never-ready latch 2026-11-29 R1/G61 轮; 实现落盘, 终版 golden
+  复跑 OK)** — G61 (OrderedReady: ordinal 0 不 Ready 时不得出现 ordinal 1) 的 PASS
+  原条件 `POST 201 && ord0 存在 && 无 g61-sts-1` 可被 **Pending 的 `g61-sts-0`
+  (无沙箱) 空通过** —— 对象存在不是活性证据, Pending 同样压住 ordinal 1; 这是
+  既存空通过条件, 本次才闭环。`scripts/golden/suites/workloads.sh` 新增
+  `WL61_NEVER_READY` latch: 20 s 窗口 (40 × 0.5 s) 内至少一次观测到 wl_pods 行
+  `g61-sts-0 Running False ` (真沙箱 + never-ready readinessProbe 门) 才 PASS,
+  否则进 `inconclusive` FAIL 分支 (打印 server/agent 日志路径 + hint); POST /
+  status GET / DELETE 均 `--max-time 10`, POST `|| true` 让超时进入诊断而不是跳过
+  清理。**20 s 窗口、ordinal-1 breach 断言与控制器 `pod_gate_ready` 语义均未
+  放宽**, case id 不变。`bash -n` 通过; 终版 all-gates
+  (`/tmp/all-gates-r1-g61-final-20261129.log`, gate 目录 `/tmp/init-pro-all-gates.tIwMiG`,
+  19:18:53 → 19:42:58 rc=0, RESULT PASS, gates=11 rows=33 fails=0 skips=0; workspace
+  1878/0/0, clippy -D warnings PASS; 源码指纹 `6aa838f7…` 前后一致, 仅描述测试窗口
+  内的树): golden **97/0, G61 OK —— latch 条件已满足** (`never_ready=1` 是 PASS 的
+  必要条件; 此前同日首轮全门禁仅 clippy FAIL, 不计 PASS)。宿主外部 cargo/rustc 在
+  窗口大部分时间存在 → 正确性证据, 非清洁长稳证据; v6 的 97/0 仍是修改前证据。
+  **2026-11-30 再评审轮补全读纪律** (latch 本身不变): `wl_pods` 读取失败 (curl /
+  HTTP ≥ 400 / 非 JSON) 打印 `READ-FAIL` 行而非空列表 (空输出 = 合法空列表, 不再把
+  API 故障误读为「无 pods」); 窗口内 latch 前或后的任一读失败 → inconclusive FAIL;
+  删除前再做一次终检 (`WL61_FINAL_OK`: 无 READ-FAIL ∧ `g61-sts-0 Running False ` ∧ 无
+  `g61-sts-1`), 循环末次读取之后才出现的 ordinal 1 不再漏掉; PASS = POST 201 ∧ ord0
+  ∧ latch ∧ 无 breach ∧ 无 read-fail ∧ 终检全成立, 否则按 breach / read-fail / final /
+  latch 分别 FAIL inconclusive; 门 / 预算 / case id 不变。终版 all-gates
+  (`/tmp/all-gates-review-fixes-final-20261130.log`, 指纹 `57a3462e…` 前后一致) golden
+  **97/0**, `OK G61 orderedready: ordinal 1 withheld across the 20s never-ready window +
+  the final pre-delete read` (宿主非清洁: 外部 sqlite 条目 + 1 个外部编译器窗口,
+  仅正确性证据)。
+- **As-built (再评审 2026-11-30, GC LIST-RV compare-and-delete + informer pre-apply
+  Orphan 意图; Q20 as-built 注记同步)** — (1) **sweep 删除不再盲删**: sweep 判断的是
+  LIST 快照, 删除发生在之后 —— 期间 Orphan patch 可能已剥掉 dependent 的
+  ownerReference (已不再悬空) 或 reconciler 改写了它, 盲删会按 stale 判定销毁活的
+  dependent。现在 `gc::sweep` 对**本趟 LIST 到的 `metadata.resourceVersion`** 调
+  `Client::delete_if_revision` (`store.delete(key, Some(rv))`): Conflict 与 NotFound
+  为良性跳过留给下一趟, **listed 对象无 RV 则保留 (fail closed)**, 单个 dependent
+  的 CAS 冲突/存储错误互相隔离 (只有至少一个 dependent 未被收集才算该趟失败并阻止
+  prune), sweep **永不回退盲删**; 盲删 `delete` 仍留给已拥有决定的调用方 (namespace
+  drain、history retention、reconciler)。(2) **Orphan 意图登记前移到 informer 的同步
+  pre-apply hook**: 旧顺序「owner 离开缓存**之后**才在 DELETE handler 登记」留有
+  窗口, 2 s backstop sweep 可在该窗口内把本应 Orphan 的 dependent 级联删掉。
+  `informer::run_with_pre_apply` / `PreApplyHook`: `pre_apply(&ev)` →
+  `store.apply_event(&ev)` → `handler(&ev)`, 中间无 await (hook 副作用对缓存读者与
+  handler 立即可见; 只有 handler 入队, workqueue 顺序不变); 意图两阶段
+  (`gc_orphan::IntentPhase`): pre-apply `register_orphan_delete` 登记为 `Pending`
+  (owner 仍在缓存, 豁免 `prune_stale`, 该窗口内 sweep 不得丢它) → post-apply
+  `handle_owner_deleted` 激活为 `Applied` 并交接/spawn; sweep 跳过匹配 pending 意图
+  的 dependent; `owner_ref_matches` uid-strict (双方都有 uid 时必须相等 —— 重建的
+  owner 不会让前任的子对象被永久保护); 意图表是 `Caches` 的显式字段 (无进程级单例),
+  `gc_orphan_identity.rs` 为按文件预算拆出的纯匹配半边。**显式 OPEN 边界 (v1 不建模)**:
+  意图表**进程内内存, 无崩溃安全** (owner DELETE 与最后一个 dependent patch 之间
+  崩溃会丢意图, 重启后 backstop 可能级联删掉); re-LIST 才发现的删除 (synthetic
+  DELETE, `prev: None`) 没有 owner 对象, **永远无法登记意图** (v1 无 uid tombstone,
+  Q20) —— 合成事件在 cache swap 之后发出、不经 pre-apply hook。回归 (真实
+  `EmbeddedStorage`, 无 informer/计时器): `gc_sweep_tests.rs` 3 (stale LIST 不删已
+  被 orphan pass 改写的 dependent、同快照中未变的悬空 dependent 仍被收集; 无 RV
+  保留; Conflict/NotFound 良性、其它错误隔离且阻止 prune; 永不盲删) +
+  `gc_orphan_tests.rs` 6 + `gc_orphan_intent_tests.rs` 8 (前任意图不覆盖重建 owner
+  的子对象、仅权威 owner cache 可 retire、两阶段生命周期、注册幂等/单飞/退避) +
+  `gc_authority_tests.rs` 6 + `tests/informer.rs` 6 (pre-apply 先于 apply_event、
+  初始合成事件不经 hook 等) + `tests/informer_compaction.rs` 4 +
+  `tests/gc_pipeline_authority.rs` 2。证据: 再评审终版 all-gates
+  (`/tmp/all-gates-review-fixes-final-20261130.log`, 22:52:55 → 23:16:20 rc=0,
+  RESULT PASS, gates=11 rows=33 fails=0 skips=0): workspace **1984/0/0** (controllers
+  lib 258/0), clippy -D warnings PASS; 源码指纹 `57a3462e…` 前后一致 (仅描述测试窗口
+  内的被测代码)。宿主监控 47 窗口中 1 个 (22:58:26) 记到外部 cargo/rustc
+  (`/tmp/oc-acc-wt`), 外部 sqlite 条目全程存在 → **正确性证据, 非清洁性能/长稳
+  证据**; 代码未提交。上一条 G61/v6 与 R1/G61 轮终版 (1878/0) 均为本轮
+  修改前代码面。
+- **As-built (review-closeout 2026-12-01b; GC claim 表 + 两阶段意图 + leadership 持有任务
+  注册表; Q20 as-built 注记同步; 实现落盘, 无状态变化)** — 对上一条 sweep compare-and-delete
+  与 pre-apply 意图登记的收口, 不改 Q20 语义。(1) **claim 表** (`gc_claims.rs`):
+  `OrphanIntents::authorize_deletion` 在意图锁下**原子**完成「意图复查 → owner 缺席复查 →
+  授权」(封住 Orphan 登记落在意图测试与 CAS 删除之间的窗); 被授权的删除登记为 claim,
+  覆盖其 owner 的登记即撤销匹配 claim (`revoke_matching_claims`); sweep 的 post-CAS
+  `finish_claim` 答 `Revoked` 则本趟**失败、不 prune**。claim 带 `seq` 代 (陈旧 finisher
+  永不摘掉同键更新的 claim) 与 uid-strict owner 身份 (同名后继不能继承 / 退休前任的
+  claim); claim 随 owner intent 终止 (`complete` 丢已完成意图的 claim), 两条 prune 都经
+  `prune_intents` (无 worker 持有的意图在 live claim 仍可被 finish 时不退休), 新
+  leadership term `reset_for_new_term` 清表。(2) **两阶段意图** (`gc_intents.rs`):
+  pre-apply 登记为 `Pending` (owner 仍在缓存, `prune_stale` 不退休), post-apply handler
+  激活为 `Applied` 后才按直接登记判定; 代 `PassToken` 限定 prune 范围 + uid-strict。
+  (3) **leadership 持有任务注册表** (`gc_tasks.rs` + `gc_orphan.rs` `run_task_supervisor`):
+  `spawn_gc_on_delete` / `poke_due` 不再 `tokio::spawn` detached 任务, 改交注册表
+  channel; controller set 只 spawn 一个 supervisor (持 `JoinSet`, 自身是 `set` 成员),
+  `abort_set` 中止 supervisor 即连带中止全部在途 cascade sweep / orphan retry;
+  `SubmitOutcome::Closed` (注册表曾挂载但接收端已关) **丢弃任务**, 不回退 detached
+  spawn (detached 回退仅留给无 supervisor 的手搭缓存单测)。**边界 (显式 OPEN)**: 意图 /
+  claim / 任务表均为**进程内内存, 无崩溃安全** (重启忘掉排队任务与 pending 意图, 由 2 s
+  backstop sweep 与 owner DELETE 事件从存储重建); synthetic DELETE (`prev: None`) 仍无法
+  登记意图 (v1 无 uid tombstone, Q20); `OwnerDeleted` 任务**逐 owner DELETE 事件入队、
+  无合并**, 每个任务跑一次全集群 `sweep` (大规模级联的规模行为未实测, 低优先级)。
+  回归 (真实 `EmbeddedStorage`, 无 informer/计时器): `gc_claims_tests.rs` 11 (授权后
+  再被登记覆盖 → finish 答 Revoked; seq 代; uid-strict 身份; 新 term 清表 / 退休死
+  term 的 claim 而保留意图) + `gc_claim_leak_tests.rs` 3 + `gc_coordination_tests.rs` 4
+  + `gc_tasks_tests.rs` 3 (abort_set 连带中止 / Closed 丢弃 / 无注册表回退);
+  `gc_orphan_tests.rs` 现 7、`gc_orphan_intent_tests.rs` 现 9 (上条 6 / 8)。证据 (本卡对
+  本轮 all-gates 的唯一一次引用): review-closeout all-gates r1
+  (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 +08, rc=0,
+  `RESULT: PASS`, gates=11 rows=33 fails=0 skips=0): workspace **2198/0/0** (controllers
+  lib 315/0), clippy -D warnings PASS, golden **97/0** (`OK G62` / `OK G63` 实栈, 见验收
+  列表); 源码指纹前后 `c2087720…e7fa7` 一致 (仅描述测试窗口内被测代码); 宿主监控 49
+  窗口 `external_heavy_io=none` → **正确性 + 该窗口清洁证据, 非 10800 s 长稳证据**
+  (11-30 的 1984 all-gates 与 2026-12-01 清洁 r4 soak PASS 均为本轮修改前代码面; 本代码面
+  清洁 10800 s soak **PASS 7/7** — review-closeout r1 (`/tmp/soak-review-closeout-clean-10800-r1.log`,
+  2026-12-01 07:56:46 → 10:56:46 +08, rc=0; 与 all-gates r1 同一二进制 `ec9cd21…`; 本卡相关:
+  SK2 8516 轮 ERRS=0 / 568 bumps → 10 Build, SK3 RSS 49/136/115M 界 209M, SK6 SIGTERM exit 0,
+  SK7 keeper/tags 保留; 非 heap 根因结论; 全文见 00 卡 T0.6)); 代码未提交。全文: decisions Q20 注记 / phase-4-closure §19。
 
 - **依赖 / Depends on** — T1.2, T2.2
 

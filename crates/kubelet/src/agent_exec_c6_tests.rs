@@ -3,6 +3,7 @@
 //! deletion-cancel kills the runner's WHOLE process group (tools/subagents
 //! spawned by opencoder used to survive the direct child's kill).
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 

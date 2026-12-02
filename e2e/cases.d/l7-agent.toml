@@ -57,9 +57,9 @@ script = "scripts/sandbox-e2e.sh"
 runner = "battery"
 layer = 7
 todos = ["T7.7"]
-cases = ["SA1a", "SA1b", "SA1c", "SA1d", "SA2", "SA3", "SA4a", "SA4b", "SA4c", "SA4d", "SA5", "SA6", "SA7", "SA8a", "SA8b", "SA8c", "SA8d", "SA8e", "SA8f"]
-skip = ["no-root"]
-title = "hardened Agent full stack: broker, private rootfs/netns, non-root, limits, descendant cleanup (Q63)"
+cases = ["SA1a", "SA1b", "SA1c", "SA1d", "SA2", "SA3", "SA4a", "SA4b", "SA4c", "SA4d", "SA5", "SA6", "SA7", "SA8a", "SA8b", "SA8c", "SA8d", "SA8e", "SA8f", "SA9a", "SA9b", "SA9c", "SA9d", "SA9e", "SA9f", "SA9g", "SA9h"]
+skip = ["no-root", "no-agent-runner", "no-curl", "no-python3", "no-cc", "no-pgrep", "no-cgroup-v2"]
+title = "hardened Agent full stack: broker, private rootfs/netns, non-root, limits, descendant cleanup, real brokered agent-runner session, broker-less normal mode fail-closed (Q63)"
 
 [[suite]]
 id = "inference-fake-e2e"

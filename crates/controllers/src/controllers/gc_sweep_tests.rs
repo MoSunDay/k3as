@@ -1,0 +1,326 @@
+//! Stale-LIST / compare-and-delete regressions for `gc::sweep` (TODO
+//! **T3.1b**, decision **Q20**).
+//!
+//! The sweep judges a LIST snapshot, but the delete happens later: between
+//! the two, the Orphan hand-off may strip a dependent's ownerReference (it
+//! is no longer dangling) or a reconciler may rewrite it. A blind delete
+//! acted on the stale verdict and destroyed a live dependent; the sweep now
+//! compares-and-deletes against the revision IT listed
+//! (`Client::delete_if_revision`), so a mismatch is a Conflict and the
+//! object is left for the next pass. Pinned here, deterministically (real
+//! `EmbeddedStorage`, no informers, no timers):
+//!
+//! * a stale LIST cannot delete a dependent the orphan pass already
+//!   rewrote, while an UNCHANGED truly dangling dependent in the same
+//!   snapshot is still collected;
+//! * a listed object without a `resourceVersion` is kept (fail closed);
+//! * Conflict and NotFound are benign skips; another storage error on one
+//!   dependent neither stops the others nor lets the pass prune;
+//! * the sweep never issues a blind delete.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use storage::{Key, KeyPrefix, StorageError, Watch};
+
+use super::gc::{handle_owner_deleted, register_orphan_delete, sweep};
+use super::gc_orphan::identity_of;
+use super::gc_orphan_test_support::{
+    alive, deleted_owner, still_controlled, storage_client, synced_caches, NS,
+};
+use crate::client::Client;
+use crate::error::ControllerError;
+
+/// How an injected compare-and-delete failure surfaces.
+#[derive(Clone, Copy, Debug)]
+enum CasFault {
+    NotFound,
+    Backend,
+}
+
+/// [`Client`] double: `list` answers a FIXED snapshot for one prefix (the
+/// backstop's stale LIST) while every other call -- including the
+/// compare-and-delete -- hits the real storage. Records every delete so the
+/// tests can pin "CAS only, never blind".
+struct StaleListClient {
+    inner: Arc<dyn Client>,
+    stale_prefix: KeyPrefix,
+    stale: Vec<Value>,
+    strip_rv: bool,
+    faults: Vec<(Key, CasFault)>,
+    blind: AtomicUsize,
+    cas: Mutex<Vec<(String, u64)>>,
+}
+
+impl StaleListClient {
+    fn new(inner: Arc<dyn Client>, stale_prefix: KeyPrefix, stale: Vec<Value>) -> Self {
+        Self {
+            inner,
+            stale_prefix,
+            stale,
+            strip_rv: false,
+            faults: Vec::new(),
+            blind: AtomicUsize::new(0),
+            cas: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Hand the snapshot out WITHOUT `metadata.resourceVersion` (a client
+    /// that does not project the store's `mod_revision`).
+    fn without_rv(mut self) -> Self {
+        self.strip_rv = true;
+        self
+    }
+
+    fn with_fault(mut self, key: Key, fault: CasFault) -> Self {
+        self.faults.push((key, fault));
+        self
+    }
+
+    fn blind_deletes(&self) -> usize {
+        self.blind.load(Ordering::SeqCst)
+    }
+
+    fn cas_deletes(&self) -> Vec<(String, u64)> {
+        self.cas.lock().expect("cas log poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl Client for StaleListClient {
+    async fn list(&self, prefix: &KeyPrefix) -> Result<Vec<Value>, ControllerError> {
+        if *prefix != self.stale_prefix {
+            return self.inner.list(prefix).await;
+        }
+        let mut out = self.stale.clone();
+        if self.strip_rv {
+            for v in &mut out {
+                if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+                    m.remove("resourceVersion");
+                }
+            }
+        }
+        Ok(out)
+    }
+    async fn get(&self, key: &Key) -> Result<Option<Value>, ControllerError> {
+        self.inner.get(key).await
+    }
+    async fn create(&self, key: &Key, value: Value) -> Result<Value, ControllerError> {
+        self.inner.create(key, value).await
+    }
+    async fn update(
+        &self,
+        key: &Key,
+        value: Value,
+        if_revision: Option<u64>,
+    ) -> Result<Value, ControllerError> {
+        self.inner.update(key, value, if_revision).await
+    }
+    async fn delete(&self, key: &Key) -> Result<(), ControllerError> {
+        self.blind.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(key).await
+    }
+    async fn delete_if_revision(&self, key: &Key, rv: u64) -> Result<(), ControllerError> {
+        self.cas
+            .lock()
+            .expect("cas log poisoned")
+            .push((key.as_path(), rv));
+        if let Some((_, fault)) = self.faults.iter().find(|(k, _)| k == key) {
+            return Err(match fault {
+                CasFault::NotFound => {
+                    ControllerError::Storage(StorageError::NotFound { key: key.as_path() })
+                }
+                CasFault::Backend => ControllerError::Internal(format!(
+                    "injected delete failure on {}",
+                    key.as_path()
+                )),
+            });
+        }
+        self.inner.delete_if_revision(key, rv).await
+    }
+    async fn watch(
+        &self,
+        prefix: &KeyPrefix,
+        start_revision: Option<u64>,
+    ) -> Result<Watch, ControllerError> {
+        self.inner.watch(prefix, start_revision).await
+    }
+}
+
+fn replicasets() -> KeyPrefix {
+    KeyPrefix::new("apps", "replicasets", None)
+}
+
+/// A ReplicaSet controlled by Deployment `owner_name` (`owner_uid`).
+fn owned_rs(name: &str, owner_name: &str, owner_uid: &str) -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "metadata": {
+            "name": name,
+            "namespace": NS,
+            "ownerReferences": [{
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "name": owner_name,
+                "uid": owner_uid,
+                "controller": true,
+            }],
+        },
+    })
+}
+
+async fn seed(client: &dyn Client, name: &str, owner_name: &str, owner_uid: &str) -> Key {
+    let k = Key::new("apps", "replicasets", NS, name);
+    client
+        .create(&k, owned_rs(name, owner_name, owner_uid))
+        .await
+        .unwrap();
+    k
+}
+
+/// `metadata.resourceVersion` of `name` inside a LIST snapshot.
+fn snapshot_rv<'a>(snapshot: &'a [Value], name: &str) -> (&'a str, u64) {
+    let v = snapshot
+        .iter()
+        .find(|o| o.pointer("/metadata/name").and_then(Value::as_str) == Some(name))
+        .expect("object in snapshot");
+    let s = v
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .expect("snapshot carries a resourceVersion");
+    (s, s.parse().expect("numeric resourceVersion"))
+}
+
+/// The reported race, deterministically: the backstop LISTS (both
+/// dependents dangling), the Orphan hand-off then strips `web-1`'s
+/// ownerReference (bumping its revision) and retires its intent, and the
+/// sweep judges the STALE snapshot. The rewritten dependent must survive
+/// (CAS Conflict, benign); the unchanged truly dangling one is still
+/// collected -- and no blind delete is ever issued.
+#[tokio::test]
+async fn stale_list_spares_a_rewritten_dependent_and_still_collects_an_unchanged_orphan() {
+    let inner = storage_client();
+    let caches = synced_caches();
+    let orphaned = seed(inner.as_ref(), "web-1", "web", "u-web").await;
+    let dangling = seed(inner.as_ref(), "ghost-1", "ghost", "u-ghost").await;
+
+    // The backstop's LIST snapshot: both dangling right now.
+    let stale = inner.list(&replicasets()).await.unwrap();
+    assert_eq!(stale.len(), 2);
+    let (web_rv, web_rv_n) = snapshot_rv(&stale, "web-1");
+    let (_, ghost_rv) = snapshot_rv(&stale, "ghost-1");
+
+    // Meanwhile the Orphan hand-off completes for Deployment `web`.
+    let owner = deleted_owner("u-web");
+    assert!(register_orphan_delete(&caches, &owner));
+    handle_owner_deleted(&inner, &caches, &owner).await;
+    assert!(caches.orphan_intents.is_empty(), "intent retired");
+    assert!(!still_controlled(inner.as_ref(), &orphaned).await);
+    let fresh = inner.get(&orphaned).await.unwrap().unwrap();
+    assert_ne!(
+        fresh
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str),
+        Some(web_rv),
+        "the orphan patch must have bumped the dependent's revision"
+    );
+
+    // The sweep judges the stale snapshot.
+    let spy = Arc::new(StaleListClient::new(inner.clone(), replicasets(), stale));
+    let client: Arc<dyn Client> = spy.clone();
+    sweep(&client, &caches).await.unwrap();
+
+    assert!(
+        alive(inner.as_ref(), &orphaned).await,
+        "a stale LIST must not delete a dependent the orphan pass rewrote"
+    );
+    assert!(
+        !alive(inner.as_ref(), &dangling).await,
+        "an unchanged truly dangling dependent is still collected"
+    );
+    assert_eq!(spy.blind_deletes(), 0, "never a blind delete");
+    assert_eq!(
+        spy.cas_deletes(),
+        vec![
+            (orphaned.as_path(), web_rv_n),
+            (dangling.as_path(), ghost_rv)
+        ],
+        "exactly the listed revisions were used as the CAS base"
+    );
+}
+
+/// Fail closed: a listed object without a `resourceVersion` has no CAS
+/// base, so the sweep keeps it -- it never falls back to a blind delete.
+#[tokio::test]
+async fn a_listed_dependent_without_a_resource_version_is_kept() {
+    let inner = storage_client();
+    let caches = synced_caches();
+    let rs = seed(inner.as_ref(), "web-1", "web", "u-web").await;
+    let stale = inner.list(&replicasets()).await.unwrap();
+    let spy = Arc::new(StaleListClient::new(inner.clone(), replicasets(), stale).without_rv());
+    let client: Arc<dyn Client> = spy.clone();
+
+    sweep(&client, &caches).await.unwrap();
+
+    assert!(alive(inner.as_ref(), &rs).await, "fail closed: kept");
+    assert!(spy.cas_deletes().is_empty(), "no CAS base => no delete");
+    assert_eq!(spy.blind_deletes(), 0, "never a blind delete");
+    // Control: the same object through an RV-projecting client is reaped.
+    sweep(&inner, &caches).await.unwrap();
+    assert!(!alive(inner.as_ref(), &rs).await);
+}
+
+/// NotFound is a benign skip (the dependent vanished concurrently) and a
+/// real storage error on ONE dependent neither stops the others nor lets
+/// the pass prune an intent: an incomplete pass reports the first error and
+/// leaves the pruning to a complete one.
+#[tokio::test]
+async fn not_found_is_benign_and_one_storage_error_neither_stops_the_others_nor_lets_the_pass_prune(
+) {
+    let inner = storage_client();
+    let caches = synced_caches();
+    let vanished = seed(inner.as_ref(), "web-1", "web", "u-web").await;
+    let broken = seed(inner.as_ref(), "web-2", "web", "u-web").await;
+    let other = seed(inner.as_ref(), "web-3", "web", "u-web").await;
+    let stale = inner.list(&replicasets()).await.unwrap();
+    let spy = Arc::new(
+        StaleListClient::new(inner.clone(), replicasets(), stale.clone())
+            .with_fault(vanished.clone(), CasFault::NotFound)
+            .with_fault(broken.clone(), CasFault::Backend),
+    );
+    let client: Arc<dyn Client> = spy.clone();
+    // An intent that protects nothing: only a COMPLETE pass may prune it.
+    let unmatched = identity_of(&deleted_owner("u-none")).unwrap();
+    caches.orphan_intents.activate(unmatched.clone());
+
+    let err = sweep(&client, &caches)
+        .await
+        .expect_err("the storage error is reported");
+    assert!(!err.is_conflict() && !err.is_not_found(), "class: {err}");
+    assert!(
+        alive(inner.as_ref(), &vanished).await,
+        "NotFound: untouched"
+    );
+    assert!(alive(inner.as_ref(), &broken).await, "failed delete: kept");
+    assert!(
+        !alive(inner.as_ref(), &other).await,
+        "per-dependent isolation: the others were still judged"
+    );
+    assert!(
+        !caches.orphan_intents.is_empty(),
+        "an incomplete pass must not prune"
+    );
+    assert_eq!(spy.blind_deletes(), 0, "never a blind delete");
+
+    // The next pass (fault-free; the two survivors are unchanged, so their
+    // listed revisions are still valid) completes the job and prunes.
+    let client: Arc<dyn Client> =
+        Arc::new(StaleListClient::new(inner.clone(), replicasets(), stale));
+    sweep(&client, &caches).await.unwrap();
+    assert!(!alive(inner.as_ref(), &vanished).await);
+    assert!(!alive(inner.as_ref(), &broken).await);
+    assert!(caches.orphan_intents.is_empty(), "complete pass prunes");
+}

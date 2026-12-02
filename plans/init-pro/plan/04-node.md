@@ -274,6 +274,25 @@ format.
   十六进制解析 (原按十进制)。K9 probe period/timeout/threshold 钳到 ≥1
   (饱和不回绕)。C6 agent 退出时 kubelet drain (`stopp`+`rmp`) 20 s 上界
   (`KUBELET_DRAIN_TIMEOUT`)。
+- **As-built (review-closeout 2026-12-01b; 探针声明 tri-state + 有界公平并发 dispatch + status 语义去重 / incarnation 围栏; T4.2/T4.8, 实现落盘, 无状态变化)** —
+  (1) **探针声明 tri-state** (`probes.rs`): 已声明但畸形 / 不支持的探针既非「未声明」也非可执行 spec —— 解析为 `ProbeHandler::Invalid`(reason),
+  永不运行, 容器保持 NotReady, runner 发 Warning 事件; **命名端口不再静默回退 80** (`httpGet` / `tcpSocket` 的命名端口 = invalid; 缺省端口仍为 80);
+  同样 invalid: HTTPS scheme、`httpGet`/`tcpSocket` 非空 `host`、自定义 `httpHeaders`、同时多个 handler、畸形 knobs。`terminationGracePeriodSeconds`
+  是被识别的 knob: 须为正整数 (`>= 1`; `0`/负数/浮点/bool 为畸形声明, 缺省/`null` 可以), 否则忽略; 仅带它的 spec 仍是「未声明探针」。
+  (2) **有界公平并发 dispatch** (`probe_dispatch.rs`, 挂在 `runner::probe_pass` 后): 此前逐个 inline await, 一个 wedged 端点按其 `timeoutSeconds`
+  (无上界 u32) 拖住整个 sync 周期; 现在到期探针各自成任务, `MAX_PROBES_IN_FLIGHT = 32` 有界, 单趟最多等一个 sync 周期 (硬上界 `PROBE_PASS_BUDGET` 5 s)
+  且不越过最早在途探针自身到期; 结果按 seq + pod incarnation 折叠 (晚到的下一趟折, 永不丢; `timeoutSeconds + EXPIRY_SLACK` 250 ms 内无报 → 本趟计失败,
+  上游语义); 超过 cap 的到期探针按 `order_due` 最旧先派 (确定 key 平局), 不再饿死 pod map 字典序尾部。
+  (3) **incarnation 围栏** (`probes.rs` `tracks_incarnation`, `ready_sandbox` 按 pod UID 选沙箱): 探针身份 `ns/name#uid:<uid>` (UID 未知时为 `ns/name`),
+  重启容器 / 同名重建 pod 的旧结果不触碰新 incarnation 的 tracker; `status_semantically_eq` 的语义键覆盖 per-container `ready` / `hostIP` / `podIPs` /
+  `podIP` (任一变化必重写, 不被时间戳去重吞掉); `agent_objects.rs` `is_reset_echo` 仅接受**精确** `Pending` + `Ready=False` / `Restarted` 形状
+  (T7.1/T7.7 orphan-reset 回声; 其它同实例回写不摘 reset 标记)。回归: `probes::parse_tests` 10 / `probes::dispatch::tests` 6 /
+  `probes::dispatch::pass_tests` 3 (真实 socket) / `status_dedupe_tests` 4; e2e `scripts/probe-e2e.sh` P1–P4 仍 4/4 (all-gates 8.12), **无新增实机 / 真硬件证据**。
+  证据 (本卡对本轮 all-gates 的唯一一次引用): review-closeout all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 +08, rc=0,
+  `RESULT: PASS`, gates=11 rows=33 fails=0 skips=0): workspace **2198/0/0** (kubelet lib 510/0), clippy -D warnings PASS, golden **97/0**; 源码指纹前后
+  `c2087720…e7fa7` 一致 (仅描述测试窗口内被测代码); 宿主监控 49 窗口 `external_heavy_io=none` → **正确性 + 该窗口清洁证据, 非 10800 s 长稳证据**
+  (11-30 的 1984 all-gates 与 2026-12-01 清洁 r4 soak PASS 均为本轮修改前代码面; 本代码面清洁 10800 s soak **PASS 7/7** — review-closeout r1 (`/tmp/soak-review-closeout-clean-10800-r1.log`, 2026-12-01 07:56:46 → 10:56:46 +08, rc=0; 与 all-gates r1 同一二进制 `ec9cd21…`; 本卡相关: SK2 8516 轮 ERRS=0, SK3 RSS 49/136/115M 界 209M (359 样本), fds 26→28 / threads 52→52, SIGTERM exit 0 in 0 s, 2 次优雅 drain 0 ERROR/WARN; 非 heap 根因 / 真硬件 / 多节点结论; 全文见 00 卡 T0.6)); 代码未提交。工作区 I/O 隔离面
+  见 07 卡 T7.7; 全文: index.md 2026-12-01b 条目 / phase-4-closure §19。
 
 - **依赖 / Depends on** — T4.1, T3.2
 - **As-built (Sprint 37c, 2026-11-15, 双节点实机)** — heartbeat 的
@@ -700,7 +719,7 @@ format.
 - **卡点 / Blockers** — none
 - **As-built (长稳清扫 2026-11-26, P-D K9)** — `probes.rs` period/timeout/
   threshold 钳到 `1..=u32::MAX` (上游要求 ≥1, 0 会让 tracker 空转;
-  `initialDelaySeconds` 仍允许 0)。
+  `initialDelaySeconds` 仍允许 0)。指针: 探针声明 tri-state (`ProbeHandler::Invalid`, 命名端口不再回退 80) + 有界公平并发 dispatch (`probe_dispatch.rs`) 的 review-closeout 2026-12-01b as-built 条记在本卡 T4.2 (与 status 去重 / incarnation 围栏同条)。
 
 - **依赖 / Depends on** — T4.2
 

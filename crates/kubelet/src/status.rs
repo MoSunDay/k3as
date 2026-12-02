@@ -14,12 +14,14 @@
 use serde_json::{json, Value};
 
 use crate::objects::PodView;
-use crate::probes::PodProbeState;
+use crate::probes::{ready_sandbox, PodProbeState, ProbeDecl};
 use crate::sync::Snapshot;
 
 /// Build the `.status` subtree for one pod from the observed CRI state.
 /// Sprint 20 S1: per-container `ready` is probe-aware (RUNNING plus
-/// readiness/startup Success when declared); the Ready condition is
+/// readiness/startup Success when DECLARED in the spec — a declared probe
+/// with no Success tracker reads NotReady, G61 fix; probe-less and
+/// liveness-only containers are not gated); the Ready condition is
 /// sandbox-ready && all containers ready. Phase stays RUNNING-state-only
 /// (not probe-gated — matches upstream).
 pub fn build_pod_status(
@@ -29,10 +31,8 @@ pub fn build_pod_status(
     probes: &PodProbeState,
     host_ip: &str,
 ) -> Value {
-    let ready_sandbox = snap
-        .sandboxes
-        .iter()
-        .find(|sb| sb.uid == pod.uid && sb.state == "SANDBOX_READY");
+    // G62: sandbox selection is by pod UID, never namespace/name alone.
+    let ready_sandbox = ready_sandbox(&snap.sandboxes, &pod.uid);
     let sandbox_ready = ready_sandbox.is_some();
     let mut statuses: Vec<Value> = Vec::new();
     let mut all_running = !pod.containers.is_empty();
@@ -63,7 +63,19 @@ pub fn build_pod_status(
         };
         let running = c.state == "CONTAINER_RUNNING";
         let exited = c.state == "CONTAINER_EXITED";
-        let ready = running && probes.is_ready(&pod.key, &spec.name);
+        // Readiness is SPEC-declared (G61 fix) and TRI-STATE (G62): a
+        // declared readiness/startup probe needs an actual Success tracker
+        // — the runner allocates trackers only for READY sandboxes with an
+        // IP and a RUNNING match, so a declared probe with no result must
+        // read NotReady — and a declared-but-malformed/unsupported probe
+        // can never produce one, so it also reads NotReady. Probe-less and
+        // liveness-only containers keep the plain RUNNING semantics.
+        let decl = ProbeDecl::from_probes(
+            spec.startup_probe.as_ref(),
+            spec.readiness_probe.as_ref(),
+            spec.liveness_probe.as_ref(),
+        );
+        let ready = running && probes.is_ready(&pod.key, &spec.name, decl);
         all_running = all_running && running;
         all_ready = all_ready && ready;
         all_terminated = all_terminated && exited;
@@ -148,30 +160,75 @@ fn pod_owns(pod: &PodView, c: &crate::cri_backend::ContainerView) -> bool {
     ns == Some(pod.namespace.as_str()) && name == Some(pod.name.as_str())
 }
 
-/// Semantic equality for status writes: phase + condition outcomes +
-/// container identity/state, IGNORING timestamps (`startedAt`,
-/// `finishedAt`, `lastTransitionTime`) so unchanged pods skip the PUT.
+/// Semantic equality for status writes: every semantic field the status
+/// writer emits — phase, qosClass, condition outcomes (type/status/
+/// reason/message), per-container outcomes (name, ready, restartCount,
+/// image, containerID, state shape incl. exitCode/reason), podIP, podIPs
+/// and hostIP — IGNORING timestamps (`startedAt`, `finishedAt`,
+/// `lastTransitionTime`) so unchanged pods skip the PUT. G62: a change in
+/// ANY of those fields (per-container `ready`, `hostIP`, `podIPs` in
+/// particular) must re-write, never be skipped.
 pub fn status_semantically_eq(a: &Value, b: &Value) -> bool {
     semantic_key(a) == semantic_key(b)
 }
 
-/// (phase, qosClass, sorted conditions, container outcomes, podIP) — the
-/// semantic status core.
+/// (phase, qosClass, sorted conditions, sorted container outcomes,
+/// podIP, podIPs, hostIP) — the semantic status core.
 type SemanticKey = (
     String,
     String,
-    Vec<(String, String, String)>,
-    Vec<(String, u64, String)>,
+    Vec<(String, String, String, String)>,
+    Vec<(String, bool, u64, String, String, String)>,
+    String,
+    Vec<String>,
     String,
 );
 
+/// Timestamp keys stripped before comparison (wall clock, not semantics).
+const TIME_KEYS: [&str; 4] = [
+    "startedAt",
+    "finishedAt",
+    "lastTransitionTime",
+    "lastHeartbeatTime",
+];
+
+/// The container state without timestamps: branch plus its non-time
+/// fields (exitCode/reason/message ...), canonicalized as `branch:{...}`
+/// so a state-shape change is always visible to the dedupe.
+fn state_detail(c: &Value) -> String {
+    let Some(state) = c.pointer("/state").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = state
+        .iter()
+        .map(|(branch, body)| format!("{branch}:{}", strip_times(body)))
+        .collect();
+    parts.sort();
+    parts.join(",")
+}
+
+/// Value with timestamp keys removed recursively, so `startedAt` /
+/// `finishedAt` / `lastTransitionTime` noise never defeats the dedupe.
+fn strip_times(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !TIME_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), strip_times(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn semantic_key(v: &Value) -> SemanticKey {
-    let phase = v
-        .pointer("/phase")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let mut conditions: Vec<(String, String, String)> = v
+    let text = |p: &str| {
+        v.pointer(p)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut conditions: Vec<(String, String, String, String)> = v
         .pointer("/conditions")
         .and_then(Value::as_array)
         .map(|cs| {
@@ -183,66 +240,60 @@ fn semantic_key(v: &Value) -> SemanticKey {
                             .unwrap_or("")
                             .to_string()
                     };
-                    (g("/type"), g("/status"), g("/reason"))
+                    (g("/type"), g("/status"), g("/reason"), g("/message"))
                 })
                 .collect()
         })
         .unwrap_or_default();
     conditions.sort();
-    let mut containers: Vec<(String, u64, String)> = v
+    let mut containers: Vec<(String, bool, u64, String, String, String)> = v
         .pointer("/containerStatuses")
         .and_then(Value::as_array)
         .map(|cs| {
             cs.iter()
                 .map(|c| {
-                    let name = c
-                        .pointer("/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let restarts = c
-                        .pointer("/restartCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    // State shape without timestamps: which branch + its
-                    // non-time fields (exitCode/reason for terminated).
-                    let state = c
-                        .pointer("/state")
-                        .and_then(Value::as_object)
-                        .and_then(|o| o.keys().next())
-                        .cloned()
-                        .unwrap_or_default();
-                    let detail = match state.as_str() {
-                        "terminated" => {
-                            let code = c
-                                .pointer("/state/terminated/exitCode")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(-1);
-                            let reason = c
-                                .pointer("/state/terminated/reason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            format!("terminated:{code}:{reason}")
-                        }
-                        other => other.to_string(),
+                    let g = |p: &str| {
+                        c.pointer(p)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
                     };
-                    (name, restarts, detail)
+                    (
+                        g("/name"),
+                        c.pointer("/ready")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        c.pointer("/restartCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        g("/image"),
+                        g("/containerID"),
+                        state_detail(c),
+                    )
                 })
                 .collect()
         })
         .unwrap_or_default();
     containers.sort();
-    let qos = v
-        .pointer("/qosClass")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let pod_ip = v
-        .pointer("/podIP")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    (phase, qos, conditions, containers, pod_ip)
+    let pod_ips: Vec<String> = v
+        .pointer("/podIPs")
+        .and_then(Value::as_array)
+        .map(|ips| {
+            ips.iter()
+                .filter_map(|e| e.get("ip").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        text("/phase"),
+        text("/qosClass"),
+        conditions,
+        containers,
+        text("/podIP"),
+        pod_ips,
+        text("/hostIP"),
+    )
 }
 
 /// Clone `pod` with `.status` replaced — the body the `/status` route PUTs
@@ -254,6 +305,10 @@ pub fn merge_pod_for_status(pod: &Value, status: &Value) -> Value {
     }
     merged
 }
+
+#[cfg(test)]
+#[path = "status_readiness_tests.rs"] // readiness-gating cases (file size limit)
+mod readiness_tests;
 
 #[cfg(test)]
 mod tests {
@@ -583,68 +638,6 @@ mod tests {
             s["containerStatuses"][0]["state"]["terminated"]["reason"],
             "Completed"
         );
-    }
-
-    #[test]
-    fn readiness_probe_gates_ready_condition_only() {
-        let mut probes = no_probes();
-        {
-            let state = probes.entry(&pod().key, "c0");
-            let pspec = crate::probes::ProbeSpec {
-                handler: crate::probes::ProbeHandler::HttpGet(crate::probes::HttpGetSpec {
-                    path: "/z".into(),
-                    port: 80,
-                }),
-                initial_delay_seconds: 0,
-                period_seconds: 1,
-                timeout_seconds: 1,
-                failure_threshold: 1,
-                success_threshold: 1,
-            };
-            let tracker = state.tracker(crate::probes::ProbeKind::Readiness);
-            tracker.arm(0, &pspec);
-            tracker.observe(false, 1, &pspec);
-            assert_eq!(tracker.status, crate::probes::ProbeStatus::Failure);
-        }
-        let s = build_pod_status(
-            &pod(),
-            &snap("CONTAINER_RUNNING"),
-            "T",
-            &probes,
-            "127.0.0.1",
-        );
-        assert_eq!(s["phase"], "Running", "phase is NOT probe-gated");
-        assert_eq!(s["conditions"][1]["status"], "False");
-        assert_eq!(s["conditions"][1]["reason"], "ContainersNotReady");
-        assert_eq!(s["containerStatuses"][0]["ready"], false);
-        // A later success flips the condition without touching the phase.
-        {
-            let state = probes.entry(&pod().key, "c0");
-            let pspec = crate::probes::ProbeSpec {
-                handler: crate::probes::ProbeHandler::HttpGet(crate::probes::HttpGetSpec {
-                    path: "/z".into(),
-                    port: 80,
-                }),
-                initial_delay_seconds: 0,
-                period_seconds: 1,
-                timeout_seconds: 1,
-                failure_threshold: 1,
-                success_threshold: 1,
-            };
-            state
-                .tracker(crate::probes::ProbeKind::Readiness)
-                .observe(true, 2, &pspec);
-        }
-        let s = build_pod_status(
-            &pod(),
-            &snap("CONTAINER_RUNNING"),
-            "T",
-            &probes,
-            "127.0.0.1",
-        );
-        assert_eq!(s["conditions"][1]["status"], "True");
-        assert_eq!(s["conditions"][1]["reason"], "ContainersReady");
-        assert_eq!(s["containerStatuses"][0]["ready"], true);
     }
 
     #[test]

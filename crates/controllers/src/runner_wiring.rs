@@ -10,8 +10,12 @@
 //!   Pod->RS/StatefulSet/DaemonSet/Workflow, Workflow->CronWorkflow,
 //!   ControllerRevision->StatefulSet, Agent->Workflow) so a child
 //!   transition drives the parent reconciler;
-//! * owner-DELETE events hand off to the garbage collector (Q20) via
-//!   [`spawn_gc_on_delete`], with the 2s backstop sweep below.
+//! * owner-DELETE events hand off to the garbage collector (Q20) in two
+//!   ordered halves around the cache: the informer's PRE-apply hook
+//!   ([`gc_pre_apply`]) registers the Orphan intent BEFORE the owner leaves
+//!   the cache, the POST-apply handler ([`gc_handoff`] -> [`spawn_gc_on_delete`])
+//!   activates it and cascades / spawns the patch pass; the 2s backstop
+//!   sweep below covers both.
 //!
 //! Reconcilers read through the [`Client`] (storage consistency) while
 //! caches drive the fan-out. T7.3/A5: Agent events (init-pro.io/v1
@@ -24,22 +28,61 @@
 //! T8.3/Q56: `servicepipelines` events enqueue their own key, `builds`
 //! events enqueue the child key AND its owning ServicePipeline; both
 //! informers and workers exist only when the pipeline plane is on
-//! (`ManagerConfig::pipeline = Some`).
+//! (`ManagerConfig::pipeline = Some`). The plane also MOUNTS the
+//! `servicepipelines` cache: while it is off the cache stays detached
+//! (empty + unsynced), which is what tells `gc::sweep` that its
+//! ServicePipeline owner view is non-authoritative and the pipeline's
+//! Build/canary children must be left alone.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use storage::{KeyPrefix, WatchEvent};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::client::Client;
-use crate::controllers::{gc, node_cidr, pipeline, service_lb, Caches};
-use crate::informer::{event_object, event_object_key, EventHandler, Informer};
+use crate::controllers::gc_orphan::GcTask;
+use crate::controllers::{gc, gc_orphan, node_cidr, pipeline, service_lb, Caches};
+use crate::informer::{event_object, event_object_key, EventHandler, Informer, PreApplyHook};
 use crate::leaderelection::NowFn;
 use crate::object;
 use crate::runner::{Kind, Queues};
 use crate::runner_worker::{enqueue_owner, spawn_gc_on_delete, spawn_worker, WorkerConfig};
 use crate::stop::Stop;
+
+/// Owner-DELETE GC handoff (Q20). Two ordered halves around the cache:
+///
+/// 1. [`gc_pre_apply`] is the informer's PRE-apply hook: it runs
+///    SYNCHRONOUSLY before `ObjectStore::apply_event` removes the owner, so
+///    the orphan intent is registered (PENDING) while the owner is still
+///    cached -- there is no instant at which "owner absent from the cache"
+///    and "no intent" both hold. A backstop sweep that fires after the
+///    removal already sees the intent and skips the dependents (`gc::sweep`
+///    consults it before any authority test).
+/// 2. [`gc_handoff`] is the POST-apply handler half: the owner is out of the
+///    cache, so it spawns `gc::handle_owner_deleted`, which activates the
+///    intent (APPLIED) and either runs the patch pass with bounded backoff
+///    (the 2s GC tick pokes it again, `gc_orphan::poke_due`) or cascades.
+fn gc_pre_apply(caches: &Arc<Caches>, ev: &WatchEvent) {
+    if let WatchEvent::Delete {
+        prev: Some(prev), ..
+    } = ev
+    {
+        gc::register_orphan_delete(caches, &prev.value);
+    }
+}
+
+/// One shared pre-apply hook for every owner informer (it depends on the
+/// cache set only); the non-owner informers get `None`.
+fn gc_pre_apply_hook(caches: &Arc<Caches>) -> PreApplyHook {
+    let caches = caches.clone();
+    Arc::new(move |ev: &WatchEvent| gc_pre_apply(&caches, ev))
+}
+
+fn gc_handoff(client: &Arc<dyn Client>, caches: &Arc<Caches>, ev: &WatchEvent) {
+    spawn_gc_on_delete(client, caches, ev);
+}
 
 #[allow(clippy::too_many_arguments)] // 9 = over the lint's ceiling; all live config
 pub(crate) fn spawn_set(
@@ -54,6 +97,16 @@ pub(crate) fn spawn_set(
     pipeline_cfg: Arc<Option<pipeline::PipelineConfig>>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
+    // GC task registry (static-review issue 5): ONE supervisor per
+    // leadership term owns every cascade hand-off and orphan retry in a
+    // `JoinSet`. Attaching drops the previous term's sender (its supervisor
+    // is already aborted; were it not, the closed channel would end it) and
+    // releases in-flight markers the aborted workers left behind. The
+    // supervisor handle is a member of THIS set, so `abort_set` on
+    // leadership loss tears every GC task down with the controllers.
+    let (gc_tx, gc_rx) = mpsc::unbounded_channel::<GcTask>();
+    caches.orphan_intents.attach_task_registry(gc_tx);
+    handles.push(tokio::spawn(gc_orphan::run_task_supervisor(gc_rx)));
     // T8.3/Q56: the pipeline plane is fully off (no informers, no workers,
     // no enqueues) unless `ManagerConfig::pipeline` is Some.
     let pipeline_enabled = pipeline_cfg.is_some();
@@ -71,7 +124,7 @@ pub(crate) fn spawn_set(
         if let Some(k) = event_object_key(ev) {
             q.add(k);
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // RS events -> RS queue + owner Deployment queue (+ GC handoff).
@@ -85,7 +138,7 @@ pub(crate) fn spawn_set(
         };
         q_rs.add(k.clone());
         enqueue_owner(&q_dep, ev, "Deployment");
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // Pod events -> owner RS queue, owner StatefulSet queue (ordered rollout
@@ -136,7 +189,7 @@ pub(crate) fn spawn_set(
                 q_slb.add(k);
             }
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // StatefulSet events (T3.1b) -> statefulset queue (+ GC handoff).
@@ -147,7 +200,7 @@ pub(crate) fn spawn_set(
         if let Some(k) = event_object_key(ev) {
             q.add(k);
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // DaemonSet events (T3.1b) -> daemonset queue (deployment pattern, +
@@ -159,7 +212,7 @@ pub(crate) fn spawn_set(
         if let Some(k) = event_object_key(ev) {
             q.add(k);
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // Namespace events (T3.1b, Q20) -> namespace queue. Cluster-scoped: the
@@ -183,7 +236,7 @@ pub(crate) fn spawn_set(
     let gc_caches = caches.clone();
     let agent_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
         enqueue_owner(&q_wf, ev, "Workflow");
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // Workflow events (T7.3 Scope B, Q30) -> workflow queue (+ GC handoff:
@@ -199,7 +252,7 @@ pub(crate) fn spawn_set(
             q_wf.add(k);
         }
         enqueue_owner(&q_cwf, ev, "CronWorkflow");
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // CronWorkflow events (T7.3 Scope C, Q30) -> cronworkflow queue (+
@@ -212,7 +265,7 @@ pub(crate) fn spawn_set(
         if let Some(k) = event_object_key(ev) {
             q.add(k);
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // ServicePipeline events (T8.3, Q56) -> pipeline queue (+ GC handoff:
@@ -224,7 +277,7 @@ pub(crate) fn spawn_set(
         if let Some(k) = event_object_key(ev) {
             q_sp.add(k);
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // Build events (T8.3, Q56) -> build queue + owner ServicePipeline queue
@@ -239,7 +292,7 @@ pub(crate) fn spawn_set(
             q_build.add(k);
             enqueue_owner(&q_sp_owner, ev, "ServicePipeline");
         }
-        spawn_gc_on_delete(&gc_client, &gc_caches, ev);
+        gc_handoff(&gc_client, &gc_caches, ev);
     });
 
     // Node events (T3.1b) -> EVERY cached DaemonSet. Nodes are the
@@ -294,30 +347,45 @@ pub(crate) fn spawn_set(
         enqueue_owner(&q_sts, ev, "StatefulSet");
     });
 
-    let mut sets: Vec<(KeyPrefix, Arc<crate::informer::ObjectStore>, EventHandler)> = vec![
+    // The GC pre-apply hook (Q20) rides exactly the informers whose handler
+    // hands off to the GC (`gc_handoff`): owner kinds register their Orphan
+    // intent BEFORE the cache loses the owner. Every other informer gets
+    // `None`.
+    let gc_pre: Option<PreApplyHook> = Some(gc_pre_apply_hook(caches));
+    let mut sets: Vec<(
+        KeyPrefix,
+        Arc<crate::informer::ObjectStore>,
+        Option<PreApplyHook>,
+        EventHandler,
+    )> = vec![
         (
             KeyPrefix::new("apps", "deployments", None),
             caches.deployments.clone(),
+            gc_pre.clone(),
             dep_handler,
         ),
         (
             KeyPrefix::new("apps", "replicasets", None),
             caches.replicasets.clone(),
+            gc_pre.clone(),
             rs_handler,
         ),
         (
             KeyPrefix::new("apps", "statefulsets", None),
             caches.statefulsets.clone(),
+            gc_pre.clone(),
             sts_handler,
         ),
         (
             KeyPrefix::new("apps", "daemonsets", None),
             caches.daemonsets.clone(),
+            gc_pre.clone(),
             ds_handler,
         ),
         (
             KeyPrefix::new("", "nodes", None),
             caches.nodes.clone(),
+            None,
             node_handler,
         ),
         (
@@ -327,42 +395,50 @@ pub(crate) fn spawn_set(
             // current revision, not a cached one.
             KeyPrefix::new("", "nodes", None),
             Arc::new(crate::informer::ObjectStore::new()),
+            None,
             node_cidr_handler,
         ),
         (
             KeyPrefix::new("apps", "controllerrevisions", None),
             // Dummy store (see the rev_handler note): filled, never read.
             Arc::new(crate::informer::ObjectStore::new()),
+            None,
             rev_handler,
         ),
         (
             KeyPrefix::new("", "pods", None),
             caches.pods.clone(),
+            None,
             pod_handler,
         ),
         (
             KeyPrefix::new("init-pro.io", "agents", None),
             caches.agents.clone(),
+            gc_pre.clone(),
             agent_handler,
         ),
         (
             KeyPrefix::new("", "services", None),
             caches.services.clone(),
+            gc_pre.clone(),
             svc_handler,
         ),
         (
             KeyPrefix::new("", "namespaces", None),
             caches.namespaces.clone(),
+            None,
             ns_handler,
         ),
         (
             KeyPrefix::new("argoproj.io", "workflows", None),
             caches.workflows.clone(),
+            gc_pre.clone(),
             wf_handler,
         ),
         (
             KeyPrefix::new("argoproj.io", "cronworkflows", None),
             caches.cronworkflows.clone(),
+            gc_pre.clone(),
             cwf_handler,
         ),
     ];
@@ -370,23 +446,41 @@ pub(crate) fn spawn_set(
     // `ManagerConfig::pipeline == None` neither cache is filled and no key
     // is ever enqueued, so the pre-T8.3 controller set is untouched.
     if pipeline_enabled {
+        // T8.3/Q56: the plane is on, so its owner cache gets a reflector and
+        // re-enters the GC readiness conjunction (it left it in `Caches::new`
+        // as a detached store). Authority still has to be earned by the LIST.
+        caches.servicepipelines.mount();
+        caches.builds.mount();
         sets.push((
             KeyPrefix::new("init-pro.io", "servicepipelines", None),
             caches.servicepipelines.clone(),
+            gc_pre.clone(),
             sp_handler,
         ));
         sets.push((
             KeyPrefix::new("init-pro.io", "builds", None),
             caches.builds.clone(),
+            gc_pre.clone(),
             build_handler,
         ));
     }
-    for (prefix, store, handler) in sets {
+    // A2 cold-start window: `ObjectStore::new()` starts UNSYNCED (fail
+    // closed by construction), so an empty cache can never read as "every
+    // owner is gone" between `Caches::new()` and the reflectors' first
+    // LIST. The explicit `mark_unsynced` here is belt-and-braces for a
+    // hand-built store that was marked synced before being handed to the
+    // wiring; the informers raise the flag again once their LIST lands.
+    for (_, store, _, _) in &sets {
+        store.mark_unsynced();
+    }
+    for (prefix, store, pre_apply, handler) in sets {
         let informer = Informer::new(prefix);
         let client = client.clone();
         let stop = stop.clone();
         handles.push(tokio::spawn(async move {
-            informer.run(client, store, handler, stop).await;
+            informer
+                .run_with_pre_apply(client, store, pre_apply, handler, stop)
+                .await;
         }));
     }
 
@@ -477,12 +571,14 @@ pub(crate) fn spawn_set(
     let gc_ns_queue = queues.namespaces.clone();
     let gc_stop = stop.clone();
     handles.push(tokio::spawn(async move {
-        // A2: NEVER sweep before every owner cache finished its first LIST.
-        // A cold-started manager (fresh process, or a leader election that
-        // just moved) would otherwise read an empty cache as "all owners
-        // gone" and mass-delete live dependents. gc::sweep re-checks this
-        // per pass; waiting here also keeps the 2s cadence from starting
-        // until the caches are usable.
+        // A2: don't start the 2s cadence before every owner cache that has
+        // a reflector finished its first LIST. A cold-started manager (fresh
+        // process, or a leader election that just moved) would otherwise read
+        // an empty cache as "all owners gone" and mass-delete live
+        // dependents. `is_synced` skips DETACHED stores (a plane that is off,
+        // e.g. `--disable-pipeline`), so a disabled plane can never hold
+        // this gate -- and with it every other owner kind's GC -- closed;
+        // its dependents are protected per kind inside `gc::sweep`.
         let wait_start = std::time::Instant::now();
         while !gc_caches.is_synced() {
             tokio::select! {
@@ -502,6 +598,12 @@ pub(crate) fn spawn_set(
                     if let Err(e) = gc::sweep(&gc_client, &gc_caches).await {
                         tracing::debug!(error = %e, "gc backstop sweep failed");
                     }
+                    // Orphan-vs-backstop ordering (Q20): a patch pass that
+                    // ran out of its in-task attempts stays registered (the
+                    // sweep above kept its dependents); re-arm it here so a
+                    // transient storage failure cannot park an orphan
+                    // forever.
+                    gc_orphan::poke_due(&gc_client, &gc_caches);
                     for ns in gc_caches.namespaces.list(None) {
                         if ns.pointer("/metadata/deletionTimestamp").is_some() {
                             if let Some(name) = object::name(&ns) {

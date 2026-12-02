@@ -32,7 +32,11 @@ bimg_init_traps() { # install the EXIT/HUP/INT/TERM teardown (uses DD, PIDs)
     [[ -n "${SRV_PID:-}" ]] && kill "$SRV_PID" 2>/dev/null || true
     [[ -n "${AGENT_PID:-}" ]] && wait "$AGENT_PID" 2>/dev/null || true
     [[ -n "${SRV_PID:-}" ]] && wait "$SRV_PID" 2>/dev/null || true
-    rm -rf "${DD:-}" 2>/dev/null || true
+    if [[ "${KEEP_LOGS:-0}" == "1" ]]; then
+      echo "builtin-image-e2e logs kept at: $DD"
+    else
+      rm -rf "${DD:-}" 2>/dev/null || true
+    fi
   }
   trap bimg_cleanup EXIT
   trap 'exit 129' HUP

@@ -978,6 +978,56 @@ acts on owners it can verify).
 - → plan/03-control-plane.md T3.1b records the as-built GC/namespace
   controller set.
 
+**As-built 注记 (再评审 2026-11-30, 非 sprint; Decision 文本与 lock 不变):** 两项
+加固, 均不改本决策的 C 方案边界。(1) **sweep 的删除改为 compare-and-delete**: sweep
+判断的是 LIST 快照, 删除发生在之后 —— 期间 Orphan patch 可能已剥掉 dependent 的
+ownerReference (它已不再悬空) 或 reconciler 改写了它; 盲删会按 stale 判定销毁活的
+dependent。现在 `gc::sweep` 对**本趟 LIST 到的 `metadata.resourceVersion`** 调
+`Client::delete_if_revision` (`store.delete(key, Some(rv))`): Conflict 与 NotFound 为
+良性跳过留给下一趟, **listed 对象无 RV 则保留 (fail closed)**, 单个 dependent 的
+CAS 冲突/存储错误互相隔离 (只有至少一个 dependent 未被收集才算该趟失败并阻止
+prune), sweep **永不回退盲删**。(2) **Orphan 意图登记前移到 informer 的同步
+pre-apply hook** (`run_with_pre_apply` / `PreApplyHook`: `hook(&ev)` → `apply_event` →
+handler): 旧顺序「owner 离开缓存**之后**才在 DELETE handler 登记」留有一个窗口,
+2 s backstop sweep 可在该窗口内把本应 Orphan 的 dependent 级联删掉。现在意图两阶段:
+pre-apply 登记为 `Pending` (owner 仍在缓存, 豁免 `prune_stale`), post-apply
+`handle_owner_deleted` 激活为 `Applied` 并交接/spawn; sweep 跳过匹配 pending 意图的
+dependent; `owner_ref_matches` uid-strict (双方都有 uid 时必须相等 —— 重建的 owner
+不会让前任的子对象被永久保护)。**显式 OPEN 边界 (v1 不建模, 与上面 `−` 条同列)**:
+意图表是**进程内内存, 无崩溃安全** —— owner DELETE 与最后一个 dependent patch
+之间崩溃会丢意图, 重启后 backstop 可能级联删掉; re-LIST 才发现的删除 (synthetic
+DELETE, `prev: None`) 没有 owner 对象, **永远无法登记意图** (v1 无 uid tombstone)。
+证据: 再评审终版 all-gates (`/tmp/all-gates-review-fixes-final-20261130.log`, RESULT
+PASS, workspace 1984/0/0; 宿主非清洁: 外部 sqlite 条目 + 1 个外部编译器窗口, 仅正确性
+证据) + 回归
+`gc_sweep_tests.rs` / `gc_orphan_tests.rs` / `gc_orphan_intent_tests.rs` /
+`gc_authority_tests.rs` / `tests/informer.rs`。细节见 `plan/03-control-plane.md` T3.1。
+
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变):** 上述两项之上
+再补一层**删除授权**与**任务归属**。(1) **claim 表** (`gc_claims.rs`): `authorize_deletion` 仍留
+一个窗口 —— sweep 已观测 owner 缺席并授权删除之后, 该 owner 的 Orphan 登记才到 (pre-apply hook
+与 sweep 并发)。现在一次授权删除登记为 claim, 覆盖其 owner 的登记到达时**撤销**该 claim
+(`revoke_matching_claims`); sweep 在 CAS 之后 `finish_claim`, 答 `Revoked` 则本趟失败、不 prune
+(对象已被存储删掉的极端交错不可撤回, 但不发生级联)。claim 带 `seq` 代 (过期 finisher 不能摘掉同
+dependent 的更新 claim) 与完整 uid-strict owner 身份 (同名后继不能继承或退役前任 claim); claim
+随其 owner intent 终止 (`complete` 丢弃该 intent 的 claim, 两处 prune 都经 `prune_intents`), 新
+leadership term 在 `reset_for_new_term` 清表 (被中止 term 的 claim 都已无 finisher, 僵尸 finisher
+只失败自己的死趟)。(2) **GC 任务归属 leadership** (`gc_tasks.rs`): `spawn_gc_on_delete` /
+`poke_due` 原为 `tokio::spawn` 游离任务, leadership 丢失的 `abort_set` 管不到它们 —— 级联 sweep /
+Orphan 重试会对已不领导的存储继续跑, 重试甚至活过创建它的 term。现在事件处理器把任务交给
+registry 持有的 unbounded channel, controller set 只 spawn 一个 supervisor
+(`gc_orphan::run_task_supervisor`, 自身是 `set` 成员) 持有 `JoinSet`; `abort_set` 中止 supervisor
+即中止全部 GC 任务; `SubmitOutcome::Closed` (registry 曾接入但接收端已拆) 刻意丢任务而不回退
+detached spawn, 关闭后的窗口也不漏任务 (detached 回退只给无 supervisor 的手搭 cache / 单测)。
+**边界不变且显式**: 意图表 / claim 表 / 任务 registry 都是**进程内内存, 无崩溃安全** —— 重启丢掉
+排队任务与 pending 意图, 由 2 s backstop sweep 与 owner DELETE 事件从存储重建; synthetic DELETE
+(`prev: None`) 仍无法登记意图; `OwnerDeleted` 任务按 owner 事件逐个入队 (无合并、无上限),
+大规模级联下的规模行为未实测。证据: review-closeout all-gates r1
+(`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 rc=0, RESULT PASS,
+workspace **2198/0/0**; 源码指纹 `c2087720…` 前后一致; 宿主 49 监控窗口 `external_heavy_io=none`)
++ `gc_claims_tests.rs` / `gc_claim_leak_tests.rs` / `gc_coordination_tests.rs` / `gc_tasks_tests.rs`。
+代码未提交。细节见 `plan/03-control-plane.md` T3.1 与 `phase-4-closure.md` §19。
+
 ## Q21 — kubectl rollout status transport: plain poll loop vs watch stream (T3.1b)
 
 **Date.** 2026-08-14 (Sprint 14, slice S2).
@@ -1725,6 +1775,52 @@ HTTP 错误状态不触发回退, 回退失败与直连失败同 502 形状, kub
   `--datastore-endpoint sqlite://<path>` must move to `rdb://<path>`;
   `scripts/local-up.sh` now boots
   `rdb://$DD/server/state.rdb`.
+
+**As-built 注记 (2026-12-01, 非 sprint; Decision 文本与 lock 不变; 仅证据, 无代码改动):**
+清洁 10800 s 常速 soak r4 —— 对 2026-11-30 再评审修复 III 代码面 (未提交工作树) 的
+`scripts/soak-e2e.sh` 全长常速跑 (`script=da0da2a` = HEAD 未改; `SOAK_SECONDS=10800
+SOAK_ITER_SLEEP=1 SOAK_WATCH=1`, 默认 allocator, `SOAK_RSS_BOUND_MB=160`, 30 s 采样;
+完整 net/mount/PID ns + 双信号复位, 非宿主网络): `/tmp/soak-review-fixes-clean-10800-r4.log`,
+2026-11-30T23:53:40+08:00 → 2026-12-01T02:53:55+08:00, rc=0, **`PASS soak-e2e (7 checks,
+10801s)`**。溯源: 独立二进制 `/tmp/init-pro-soak-review-fixes-clean-10800-r4` sha256
+`48cbc52390f749172afc2b10654389ab2a8c14cd5f8d4024c68c4fd88dd7e968` 与
+`target/debug/init-pro` 前后相等; 源码指纹前后 `1d07225b…` 一致 (仅描述测试窗口内的
+被测代码)。与本决策相关的观测 (rdb:// server 进程): **SK3 RSS 50M 首 / 136M 峰 /
+102M 末** (359 样本; 界 首+160 = 210M, 峰值在界内) —— 对比 2026-11-28 清洁跑
+53/217/200M 超界 (当时登记为 RSS 正式缺陷, 机制候选含 block cache / SST index /
+filter / 按 revision 增长的内存结构 / arena 碎片, 待 heap profile); SK2 8606 轮
+ERRS=0; SK7 重启后 soak-keeper、registry 标签与 `observedTag=b8596` 存活 (rdb://
+持久化跨 SIGTERM 往返: 对象与 pipeline observedTag 无丢失; pipeline 侧观测见 Q56 与
+`plan/08-delivery.md`)。
+清洁性: 独立宿主监控 360 窗口零 cargo/rustc/sqlite/libsql/fio/dd/rsync 命中, 无污染/
+ABORT; 跑后宿主 cni0/默认路由/iptables 不变, 无残留进程/挂载。**定性**: 本 PASS 关闭
+自 2026-11-28 起的「清洁 10800 s SK3/RSS 验收阻塞」—— **仅对本测试代码面**, 是
+验收证据, **不是** heap 根因修复 (慢增长结构机制仍未 profile), 也不是对未来代码面的
+保证; 历史 6/7、r1/r2 中止、r3 污染 FAIL 记录原样保留。前述 2026-11-30 各注记中
+「清洁 10800 s 未跑 / RSS OPEN」为当时口径。全文: `phase-4-closure.md` §18 /
+`plan/01-api.md` T1.2 / index 2026-12-01 条目。
+
+**As-built 注记 (2026-12-01, review-closeout 代码面清洁 10800 s 常速 soak r1; 非 sprint; Decision 文本与 lock 不变; 仅证据, 无代码改动):**
+对 review-closeout (2026-12-01b) 代码面的 `scripts/soak-e2e.sh` 全长常速跑 (`script=da0da2a` = HEAD 未改、无脏改;
+`SOAK_SECONDS=10800`, 30 s 采样, `SOAK_WATCH=1`, pacing `SOAK_ITER_SLEEP=1`, 默认 allocator / `MALLOC_ARENA_MAX` 未设,
+`SOAK_RSS_BOUND_MB=160`; 同 r4 的完整 net/mount/PID ns + 双信号复位, 非宿主网络): `/tmp/soak-review-closeout-clean-10800-r1.log`,
+2026-12-01T07:56:46+08:00 → 2026-12-01T10:56:46+08:00, rc=0, **`PASS soak-e2e (7 checks, 10800s)`**。溯源: 独立二进制
+`/tmp/init-pro-soak-review-closeout-clean-10800-r1` 与 `target/debug/init-pro` sha256 跑前/跑后同为
+`ec9cd211e7b1c18b903cf3890e71c40f12dc07ba5362ea6808b355875efacfac` (all-gates r1 gate 2 构建产物, 其后未重建); 源码指纹前后
+`1351559784cfbb9ba42b2d63d75f645c704d41b6565e9ef19ac4f7decef0d9ae` 一致 —— 与 all-gates r1 的 `c2087720…` 不同是因为本指纹取于
+同批 docs 锁步之后 (指纹含文档文件, 差异仅文档编辑), 被测二进制哈希相同; all-gates 的 `c208…` 与 2198/0 / golden 97/0 /
+battery 22/22 口径原样保留, 两指纹分属不同窗口, 不做等同声明。与本决策相关的观测 (rdb:// server 进程): **SK3 RSS 49M 首 /
+136M 峰 / 115M 末** (359 样本; 界 首+160 = 209M, 峰值在界内), 对比 r4 的 50/136/102M 与 2026-11-28 清洁跑 53/217/200M
+超界; SK2 8516 轮 (界 5400) ERRS=0, 568 次 bump → 10 个 Build children, 无同 tag 多 child, last = observed = b8506;
+SK4 fds 26 → 28 (界 +32); SK5 threads 52 → 52 (界 +16); SK6 SIGTERM → exit 0 in 0 s (界 20 s); SK7 重启后 soak-keeper
+(`{"k": "keeper-v1"}`)、registry newest-10 标签 + keep b1 与 `observedTag=b8506` 存活 (rdb:// 持久化跨 SIGTERM 往返: 对象
+与 pipeline observedTag 无丢失; pipeline 侧观测见 Q56 与 `plan/08-delivery.md`)。清洁性: 独立宿主监控 **359 窗口 = 359 `none` /
+0 `seen`** (无外部 cargo/rustc/sqlite/fio/dd/rsync), 无污染/ABORT; 跑后宿主 cni0/默认路由完全相同, iptables 仅 save 时间戳差异;
+server 2 次 draining 完成、0 ERROR / 0 WARN; 无残留进程/挂载。**定性**: 本 PASS 关闭 review-closeout 代码面的清洁 10800 s
+SK3/RSS 验收阻塞 —— 仅验收证据, **不是** heap 根因修复 (2026-11-28 慢增长机制仍待 heap profile), 也不是对未来代码面的
+保证; 上条 r4 与更早的 6/7、r1/r2 中止、r3 污染 FAIL 记录原样保留, 各属其代码面。前述 review-closeout 各注记 (Q20/Q56/
+Q58/Q59/Q63/Q65) 的 all-gates 证据仍是正确性证据 (其 45 s 烟测本身不是长稳证据); 凡以 review-closeout 代码面
+清洁 10800 s soak 为未决 / PENDING 的口径, 自以本注记的 PASS r1 为准。全文: `phase-4-closure.md` §19 / index 2026-12-01b 条目。
 
 ---
 
@@ -2855,6 +2951,112 @@ Registry push client (Q40) 推入, 另留「已构建 `docker save` 归档」的
 构建缓存旋钮; 失败 tag 被按住, 重试必须换 tag; `Build` 与 `ServicePipeline` 两个
 新 Kind 进入 namespace DRAIN_KINDS 与 GC 依赖表 (面变宽)。
 
+**As-built 注记 (follow-up 2026-11-28, 非 sprint; Decision 文本不变):** Q56 的
+「构建是一等对象 (可查、可 GC、随父级联)」中「可 GC」此前只有级联删除, 现在
+补齐 owner 存活时的 newest-N 历史保留: 每 ServicePipeline 保留最新 10 个
+终态 `Build` (`BUILD_HISTORY_RETENTION`), active Build 永不回收, 只有本
+pipeline 的 controller-owned child 进入规划, 每趟最多删 64 个, 搭普通
+reconcile (无新任务/循环); 排序键 creationTimestamp → 数值 RV → name 在当前
+apiserver (不打 creationTimestamp) 下实际回退到终态写入的数值 RV, 再按
+name; paused / deleting / abort 的 pipeline 跳过该 sweep。status 仍为全对象 CAS (Q10 不变: 控制器经
+storage trait 直写并带显式 revision, 冲突照旧交给 worker 重排); 同期 T1.2
+的 PATCH 有界冲突重放 (上限 5) 只作用于经 HTTP 的、**无显式 RV 前置条件**
+的 PATCH, 不触及本决策的 status 语义。e2e: delivery-e2e DL11 (有界保留 + converged 短路先于 active
+mirror)。
+细节见 `plan/08-delivery.md` T8.3 / `plan/01-api.md` T1.2。
+
+**As-built 注记 (post-review 2026-11-29, 非 sprint; Decision 文本与 lock 不变):**
+上述「newest-N 历史保留」的排序键 `plan::history_key` 由三元组补为四元组
+`creationTimestamp → 数值 resourceVersion → name → 原始 RV 字符串`: 数值 RV
+解析失败时此前的 `unwrap_or(0)` 会让异构 RV 退化为同键、再由 name 决定去留
+(非确定性时间序); 末位原始 RV 字符串是确定性兜底。promote 侧的
+`latest_build_for_tag` 与 retention sweep 共用同一键, 不存在第二套「最新」序。
+`MAX_DELETIONS_PER_PASS`、active 不删、paused/deleting/abort 跳过等语义不变。
+证据: post-review all-gates v6 workspace 1872/0 (R1 修改前代码面, 见下注);
+10800 s soak r3 (受污染,
+仅诊断) 内 425 次 bump → 10 个 Build children、无同 tag 多 child、
+`observedTag` = last bump, 与本保留语义一致, 但该跑 SK2/SK6 FAIL 且**不在污染
+下归因**。
+
+**As-built 注记 (review blocker R1 2026-11-29, 非 sprint; Decision 文本与 lock 不变;
+实现落盘, 终版 all-gates 复跑 PASS):** 上述 newest-N 保留引入了一个新缺陷 —— reconcile 先
+fresh LIST 并 sweep, 之后 promote/hold/canary 仍从 sweep **之前**的列表经
+`latest_build_for_tag` 选当前 tag 的 Build; tag 翻回已跌出 newest-N 的旧 tag 时,
+`Succeeded` 的旧 Build 先删再提升为悬空 `lastBuild`, `Failed` 的被删后下一趟误重建。
+现在 `pipeline/mod.rs::reconcile` 在非 converged (`observedTag != tag`) 时把同一个
+`latest_build_for_tag` 结果作为 `protected` 传给 `retention::sweep`,
+`retention_plan` 在 oldest-first stale 前缀中豁免该对象 (`is_protected`: namespace +
+name, 双方都有 uid 时再比 uid)。protected 本在 newest-N 内则计划不变; 更旧则保留
+最新 N + 仅这一个, 每 owner 的界为 **`retain + 1` = 11**, 仍严格有界 —— 「可 GC」
+语义是 newest-N 有界历史, 不是无界保留。`Failed` 在同一 spec tag 下因 observedTag
+不推进而持续受保护 (避免自动重建), 换 tag 后释放; `Succeeded` promote 后 converged,
+下一趟恢复普通 newest-N, 历史 `lastBuild` 以后仍可被正常回收 (不是永久存在)。
+active 不删、仅本 pipeline 的 controller-owned child、`MAX_DELETIONS_PER_PASS`、
+DELETE 错误语义与 `history_key` 四元组顺序均不变; canary 路径共用同一保护计算,
+无新增 canary 实跑证据 (终版复跑亦无 canary 专属翻回动态证据)。回归代码:
+`retention/tests/plan_tests.rs` (内/外/中部、身份、Failed 持续保护) +
+`retention/tests/flip_tests.rs` (真实 `EmbeddedStorage` + `reconcile` 翻回两例):
+定向日志 `/tmp/r1-retention-tests-20261129.log` 17/17 早于一行 unused 变量 clippy
+修复, **R1 轮代码面验证以其终版 all-gates 为准** (2026-11-30 再评审轮的代码面见下注) ——
+`/tmp/all-gates-r1-g61-final-20261129.log` RESULT PASS (gate 目录
+`/tmp/init-pro-all-gates.tIwMiG`, 19:18:53 → 19:42:58 rc=0, gates=11 rows=33
+fails=0 skips=0; 此前同日首轮仅 clippy FAIL, 不计 PASS), workspace 1878/0/0,
+controllers 227/0 含全部 17 个 retention 测试, clippy -D warnings PASS,
+delivery DL1–DL11 PASS; 源码指纹前后 `6aa838f7…` 一致 (仅描述测试窗口内的树)。
+宿主外部 cargo/rustc 在窗口大部分时间存在 → 正确性证据, 非清洁性能/长稳证据
+(soak 仅 45 s 烟测); battery 内 R7 仍 SKIP, 该代码面无真实 R7 (独立 R7 8/0/0 为修改前
+历史); 此前 v6 的 1872/0 为 R1 修改前代码面。
+细节见 `plan/08-delivery.md` T8.3。
+
+**As-built 注记 (再评审 2026-11-30, 非 sprint; Decision 文本与 lock 不变; 三项均不改
+"构建是一等对象 / newest-N 有界历史 / status 全对象 CAS" 语义):** (a) **fresh 删除
+基线** —— worker 交给 reconcile 的是**缓存**的 ServicePipeline 而子对象是 fresh LIST;
+一个已提交的 tag 翻转可让缓存快照 (converged, `protected = None`) 把新 tag 正要
+promote/hold 的 Build 列为可回收。现在每个 mutating pass (**非空**删除计划, 或非
+converged 要对 pending tag 动作的趟) 先 re-GET, 并要求
+`retention::same_deletion_basis` (同 uid、同删除标记、spec/status `semantic_eq`; RV /
+creationTimestamp / managedFields 等易变字段忽略) —— 不同则**零删除**返回交给
+watch/resync, 相等则从 fresh 对象重算计划 (删除线性化在该 GET); converged 且计划
+为空的常见路径不付 GET。(b) **未知 Build phase fail-closed** —— R1 轮登记的残留:
+非 converged pipeline 持有 phase 不在 Build 状态机内 (`is_known_phase`: 空/Pending/
+Building/Publishing/Succeeded/Failed 之外) 的子对象时, 旧逻辑镜像 `Building` 直到
+永远 (Build worker 忽略该子对象, 它永不终态)。现在 `hold_invalid_child` 报告**一次**
+终态稳定的 `Failed` / `InvalidBuildPhase` (`lastBuild` 指向该子对象, message 含子对象
+名 + phase; resync 不重写; 不 promote / mint / 改写子对象; 不计入终态 retention;
+操作员移除/修复后下一趟照常), converged 分支 (DL11) 不变。(c) **`BuildFailed` 报告
+全门控且幂等** —— `plan::failure_reported` 要求 phase `Failed` **且** `lastBuild.name`
+相同 **且** `Ready=False` / `BuildFailed` 条件; 此前 phase + name 即视为重复, 会把
+(b) 留下的同子对象 `InvalidBuildPhase` 报告误判为已报告 (操作员修成合法 `Failed` 后
+不再更新), 而 `create_build` 在 Building 期就盖 `lastBuild`, 失败后仍必须报告一次。
+新测试: `retention/tests/stale_tests.rs` 5 + `reconcile_tests.rs` 5 +
+`unknown_phase_tests.rs` 5 + `plan/tests.rs` 新增 1 (retention 目录 17 → 27); 三项
+**无 e2e 用例** (delivery-e2e 仍 DL1–DL11), canary 专属翻回动态证据仍无。证据: 再评审
+终版 all-gates (`/tmp/all-gates-review-fixes-final-20261130.log`, 22:52:55 → 23:16:20
+rc=0, RESULT PASS, gates=11 rows=33 fails=0 skips=0): workspace **1984/0/0** (controllers
+lib 258/0), clippy -D warnings PASS, delivery DL1–DL11 PASS; 源码指纹前后
+`57a3462e…` 一致 (仅描述测试窗口内的被测代码)。宿主监控 47 窗口中 1 个 (22:58:26)
+记到外部 cargo/rustc (`/tmp/oc-acc-wt`), 外部 sqlite 条目全程存在 → 正确性证据,
+非清洁性能/长稳声明; soak 仅 45 s 门禁烟测 (同代码面的清洁 10800 s soak r4 PASS 7/7
+见 Q33 2026-12-01 注记: 574 bumps → 10 Build children / 无同 tag 重复 / `observedTag=b8596`
+重启存活)。
+代码未提交。细节见 `plan/08-delivery.md` T8.3。
+
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变; 不改用户面契约):** (1) **retention
+fresh GET 守卫**: 每个 candidate 删除前 fresh GET, 要求 uid 同一对象 + 归本 pipeline + 仍终态 + 非当前 tag 引用, 再以该 fresh 读的 RV 作
+compare-and-delete (Conflict 重读 有界 3, NotFound 幂等, 无 RV 保留) —— 不再按 LIST 快照盲删。(2) **pending promotion 翻回守卫**:
+`spec.image.tag` 被操作员翻走后, 已排队的 pending promotion **不再应用** (`promotion_matches_spec`); 弃置发布经 `supersede_release`
+走与 abort/rollback 相同的提交点一次性 回收 (身份解析见 Q58 注记); `spec.release` 被移除 → `abandon_release` 直接提升。(3) **提交点**
+(`commit.rs` / `repair.rs`): 外部副作用前先 CAS 提交 `status.pending` marker 并重读证明快照仍 当前, 崩溃后 `resume_pending` 从 marker
+续做。**无翻回动态 e2e** (delivery-e2e 仍 DL1–DL11; 翻回 / supersede / identity sweep = 单测 + 静态复核)。 r1 证据 (**旧代码面历史**,
+不迁移到 r2): all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01 06:55:35 → 07:19:58 rc=0, RESULT
+PASS, workspace **2198/0/0**; 指纹 `c2087720…` 前后一致; 宿主 49 窗口 `external_heavy_io=none`) + 同代码面清洁 10800 s soak
+r1 PASS 7/7 (07:56:46 → 10:56:46 +08, 568 次 bump → 10 Build children / `observedTag=b8506` 重启存活; 见 Q33 注记)。
+**review-fix r2 (2026-12-01c) 续注**: (4) **面关闭下的删除** —— `--disable-pipeline` 时无 worker, 带下条 Q58 finalizer
+(`init-pro.io/canary-cleanup`) 的被删 ServicePipeline **保持 Terminating** 直到平面重新启用 (reconcile 收口) 或操作员手动摘
+finalizer (此后 canary 子对象走 ownerReference GC 级联, 但**无人重置 TrafficSplit 权重**, 操作员须自行恢复 `stable 100`); pipeline
+侧终态删除一律 RV-CAS (`delete_if_revision`, 永不无条件删), **外部 finalizer 原样保留** (细节见 Q58 注记)。(5) **证据状态**: r2 实现落盘,
+**all-gates r2 与新清洁 10800 s soak 均 PENDING**。代码未提交。 细节见 `plan/08-delivery.md` T8.3 与 `phase-4-closure.md` §19。
+
 ## Q57 — T8.2 TrafficSplit: weighted one-click traffic switching (2026-11-19, LOCKED)
 
 **Context.** NodePort 面的金丝雀/灰度需要把流量按比例分给两个 backend Service
@@ -2961,6 +3163,21 @@ canary Deployment/Service + 分步权重; (b) 复用 Argo Rollouts 语义 (外�
 pod 卷, RWO PVC 会阻塞调度 (已记录的 caveat); 发布活跃期 TrafficSplit 的
 backends 归 pipeline 所有。
 
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变):** (1) **发布身份钉在 `status.rollout`** (`pipeline/canary/identity.rs`): roll / abort / rollback / supersede
+只用钉住的身份, 不再用可能已被改名的 live `spec.release`; wind-down 无名字时按 pending marker → 唯一 owned pair (identity 标签 + ownerReference, 优先于改名后的 spec) → spec 恢复的次序解析, 收尾 identity sweep 回收仍引用已删 Service
+的 split; 无法归属 → `Failed/ReleaseIdentityAmbiguous` fail-closed, **永不按裸名删**。(2) **弃置发布回收**: pending promotion 在 `spec.image.tag` 翻走后不再应用 (`promotion_matches_spec`), 经 `supersede_release`
+走与 abort/rollback 相同提交点一次性回收; `spec.release` 被移除 → `abandon_release` 直接提升。(3) **提交点**: 外部副作用前先 CAS 提交 `status.pending` marker 并重读证明快照当前, 崩溃由 `resume_pending` 续做 (`commit.rs` /
+`repair.rs`)。**边界**: 无健康门控自动 abort 仍不变 (M3); **canary 翻回动态 e2e 仍无** (delivery-e2e 仍 DL1–DL11)。r1 证据 (**旧代码面历史**, 不迁移到 r2): all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, RESULT
+PASS, workspace **2198/0/0**; 指纹 `c2087720…`)。代码未提交。**review-fix r2 (2026-12-01c) 续记**: (4) **删除路径** —— `roll` 在首个 canary 子对象存在**之前**给 pipeline 加 finalizer **`init-pro.io/canary-cleanup`**
+(`pipeline/finalizer.rs`, `commit::CANARY_FINALIZER`), 带它的 DELETE 变为 `Terminating` 等待而非带走 split 记录的硬删 (此前操作员的 TrafficSplit 会指向即将被 GC 级联删掉的 Service); `canary::cleanup_on_delete`
+(`canary/teardown.rs`) 以 fresh 对象为决策基: 先续做已提交的 `status.pending`, 仍有 owned child / split 未回 stable 则 CAS 提交 `Aborted` + rollback marker → 应用 → 清 marker (**提交清理期间对象保持 Terminating**);
+最后 `finalize` 只摘自己的 finalizer, **外部 finalizer 原样保留** (仅其持有者可完成删除), 终态删除 = RV-CAS `delete_if_revision` (对摘除 / 重读返回的 revision; Conflict 重排队, NotFound 幂等, 重加的 finalizer 不被更新版本上删除),
+摘除后崩溃的下一趟续做终态删除; 面关闭 (`--disable-pipeline`) 时保持 Terminating 到重新启用 / 操作员处置 (Q56 注记)。(5) **tag 过渡** (review defect 1, `transition_needed` / `rollback_transition`): `converge`
+对 `Rolling` 直接裁决新 tag 曾清掉钉住的 rollout 而子对象停在末次权重 (翻到已构建 tag 甚至在 50/50 下 patch stable); 现在 `Rolling` 记录引用指向另一 tag / `Failed` 残留钉住的 rollout → 先经 abort 同一提交点 + 身份协议回滚, spec 的
+tag 不记为 observed, 下一趟从干净状态构建; 在飞 → `Promoted` + 不变 observedTag 或首次发布 `Aborted`, 带 `RolledBack` 条件; 非 rolling 残留 → `Failed` 报告保留, 只回收残留。回归 `repair/tests/delete_tests` 7 /
+`finalize_tests` 4 / `transition_tests` 4 / `zero_tests` finalizer 1 + `finalizer.rs` 2; 同批补记此前未登记的 `splitReset` marker (review defect 2, `commit::PENDING_SPLIT_RESET`: 新 revision
+的 split 重置先于 canary Deployment 重镜像提交并应用)。无新增动态 e2e。**证据状态**: r2 实现落盘, **all-gates r2 与新清洁 10800 s soak PENDING**。细节见 `plan/08-delivery.md` T8.5 与 `phase-4-closure.md` §19。
+
 ## Q59 — Scoped Kubernetes compatibility: discovery + supported golden matrix (2026-11-19, LOCKED)
 
 **Context.** Q2 made full k3s/k8s protocol conformance the forward target. That
@@ -3015,6 +3232,63 @@ v1beta1) 经 S48 审计 + S49 复核显式弃置于前向支持集之外——�
 工作负载 (HPA / kubectl top) 依赖它；若未来出现目标需求，按本决策的
 addition 路径重新纳入（discovery 发布 + 版本化 golden matrix 交付物），
 不作默认承诺。
+
+**As-built 注记 (再评审 2026-11-30, 非 sprint; Decision 文本与 lock 不变):** 两项
+supported-API 线语义补齐, 落实「保留上游 status 与 error semantics / never fake
+success」。(1) **Node status 子资源 PATCH** (`PATCH /api/v1/nodes/{name}/status`):
+此前是单次 CAS 专用路由 (首个 409 即返回), 与 2026-11-28 落在通用
+`item::do_patch` 上的有界冲突重放不一致 (plan/01-api 曾登记为「本决策下的线行为
+差异, 待裁决」)。现在 `node_status.rs` 与通用路径共用**同一个**
+`patch_conflict::replay_patch` 状态机: 无调用方 `metadata.resourceVersion` 前置条件 →
+CAS 冲突在 fresh 重读对象上重放, 上限 `MAX_PATCH_CONFLICT_RETRIES = 5` (耗尽仍 409);
+显式 RV → 单次尝试 (stale RV 立即 409, 零写入), 调用方 RV 即存储 CAS 版本; JSON-Patch
+`test /metadata/resourceVersion` 对 GET 投影后的 live `mod_revision` 判定 (非原始
+blob 的嵌入 RV); 非字符串/畸形 RV → 400 Invalid 且先于任何读写; 仍只写回 `.status`
+(metadata/spec/typeMeta 改动丢弃), admission 对最终落盘对象执行。回归
+`tests/node_status_patch_conflict.rs` 驱动**真实 axum handler** (进程内 oneshot,
+Q10 JSON 线) + 故障注入 backend。(2) **DELETE `?resourceVersion=` 严格解析**: 旧实现
+`.ok()` 吞掉畸形值 → **静默无条件删除**; 现在 `delete_cas_revision` 与 PUT/PATCH 的
+`metadata.resourceVersion` 同一规则: 畸形值 (非字符串/负数/浮点/指数/bool/溢出/带
+空白) → 400 Invalid 且**先于存在性查找** (缺失对象亦 400 而非 404); 省略或空串**当时**仍是
+无条件删除 (2026-12-01 review-closeout 轮起改为 fresh-read CAS, 见下方注记); 匹配 RV → 删除, stale RV → 409 零写 (硬删与 finalizer 软删两路);
+`rv=0` 维持既有 409 契约 (已登记的、刻意不编码的上游分歧, 本修复不改)。回归
+`tests/delete_rv_precondition.rs`。证据: 再评审终版 all-gates
+(`/tmp/all-gates-review-fixes-final-20261130.log`, RESULT PASS, workspace 1984/0/0,
+apiserver lib 126/0 + 上述集成套件; 宿主非清洁: 外部 sqlite 条目 + 1 个外部编译器
+窗口, 仅正确性证据)。代码
+未提交。细节见 `plan/01-api.md` T1.2。
+
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变; 上条「省略或空串 仍是无条件删除」为当时口径,
+自本轮起不再成立):** supported-API 写路径的 CAS / 所有权 / dryRun 线语义补齐, 均落实「保留上游 status 与 error semantics / never fake
+success」。(1) **DELETE 一律 CAS** (`item_delete.rs`): 无调用方 RV 的 DELETE 不再发无条件 `delete(key, None)`, 每次尝试从 fresh
+读开始, 以该读的 revision 作 CAS (软删戳 / 剥 marker / 硬删), 丢 CAS (并发 finalizer 写 / 陈旧 marker 竞态) 则重读并在最新对象上**重判模式**,
+有界 `MAX_DELETE_RETRIES = 3`, 耗尽 → 409 Conflict; 显式 RV 保持上游契约 (先对 live revision, stale 即 409 零写; 其后任何丢 CAS
+直接 409, 不在调用方没见过的 revision 上重放)。`v1.DeleteOptions` body (`item_delete_options.rs`): `preconditions.uid`
+对刚读对象不匹配 → 409 零写; `preconditions.resourceVersion` / `propagationPolicy` / `dryRun` 与 query 合并; 空 body
+/ `{}` / `null` 完全兼容; 畸形 → 400 先于任何 读写; query/body 取值不同 → 400 先于任何读写)。(2) **`metadata.deletionTimestamp`
+/ finalizers 服务端 拥有** (`deletion.rs`, POST / PUT / PATCH / SSA / status 子资源 / `pods/binding` 共用纯函数):
+非终止 对象加戳 → 400 (否则 client 可触发 finalizer 完成硬删, 或让后续 DELETE 静默无操作); 终止对象清/ 改戳 → 409 (复活 / 绕 finalizer);
+终止对象新增 finalizer → 409; 省略或 `null` = 无意见, 恢复存储 戳; 畸形 `metadata.finalizers` 拒绝持久化。(3) **Orphan marker
+服务端拥有** (`item_orphan.rs`): client 写不能植入 (非 DELETE 不能继承 Orphan) 或剥离 marker; marker 写按决定模式的读 revision
+CAS, 丢失 CAS 回滚并重判, 持久化 blob 写后校验, body 无法承载 marker → 422 而非静默无 marker 删除。(4) **UID/RV 围栏含无 RV PUT**:
+无 RV 的 PUT 也是 fresh 读 + CAS (不再无条件覆盖), `metadata.uid` 不匹配 409; 畸形 RV / UID → 400。(5) **dryRun**
+(`dry_run.rs`): 非 DELETE 写路由的 `?dryRun=All` → **400 Unsupported** 先于任何读写 (原为静默忽略并执行**真写**); DELETE
+路由为真投影 (`dry_run_response`, 零写、不动隧道状态); 非 `All` 值 / 重复 key → 400。**子集差异 (刻意登记, Q59 supported-subset
+内, 不改)**: DELETE `rv=0` → 409; POST / SSA create 带 `deletionTimestamp` → 400; 终止中加 finalizer → 409;
+query/body 同项冲突 → 400; SSA create 必须空 RV。回归: `tests/delete_cas_retries.rs` / `delete_options_body.rs`
+/ `delete_marker_persistence.rs` / `delete_rv_precondition.rs` / `deletion_timestamp_apply.rs`
+/ `deletion_timestamp_create.rs` / `deletion_timestamp_guard.rs` / `finalizer_completion.rs` /
+`orphan_marker_preserve.rs` / `orphan_marker_rollback.rs` / `uid_fence.rs` / `put_rv_precondition.rs` /
+`put_cas_interleave.rs` / `dry_run_writes.rs` / `dry_run_subresources.rs` / `patch_object_shape.rs`。 r1 证据
+(**旧代码面历史**, 不迁移到 r2): review-closeout all-gates r1 (`/tmp/all-gates-review-closeout-r1.log`, 2026-12-01
+06:55:35 → 07:19:58 rc=0, RESULT PASS, workspace **2198/0/0**, golden 97/0; 指纹 `c2087720…` 前后一致; 49 监控窗口
+`external_heavy_io=none`)。代码未提交。 **review-fix r2 (2026-12-01c) 续记 (6) SSA 子资源身份** (`api/apply/mod.rs`,
+T1.2c): `ManagedFieldEntry` 增可选线上字段 `subresource` (缺省 / 空 = 主资源, 主资源条目不出现该字段); 归属 / 冲突 / prune 按 `(manager,
+operation, subresource)` 三元组键控 —— 同名 field manager 在主资源与 `status` 子资源上各自独立持有 fieldsV1, 互不冲突也互不 prune
+(现由 `nodes/status` 的 PATCH apply 路由传 `ApplyOptions::subresource = Some("status")`, 主资源 apply 恒 `None`,
+`pods/status` 目前只有 PUT、无 apply 路由; 主资源 apply 带 `.status` 仍登记 `f:status` 的既有收窄不变)。回归: `api/tests/apply.rs`
++3 → 11 / `apiserver/tests/node_status_apply_ownership.rs` 2 (真实路由 main→status→main)。 **证据状态**: r2
+实现落盘, **all-gates r2 与新清洁 10800 s soak 均 PENDING**。细节见 `plan/01-api.md` T1.2 与 `phase-4-closure.md` §19。
 
 ## Q60 — T4.15 builtin host-direct performance profile inside a tenant-dedicated cluster (2026-11-19, LOCKED)
 
@@ -3263,6 +3537,91 @@ containerd 伪成功。遗留（可用性差距，非遏制差距）：provider 
 op-protocol ↔ OpenAI HTTP 真实桥接仍为 stub——fresh netns 下无 egress，
 沙箱化 Agent 的真实上游调用待 provider 桥接兑现（phase-4-closure 台账）。
 
+**As-built 注记 (follow-up 2026-11-28, 非 sprint; Decision 文本与 lock 语义不变):**
+上述 provider 桥接遗留已兑现（D8）——hardened `agent-runner` 的唯一 provider
+路径是 per-attempt Unix socket 上的 `{"op","payload"}` 帧，由节点侧 broker 翻成
+对 loopback 上游（`INIT_PRO_AGENT_BROKER_UPSTREAM`）的 HTTP 调用并在上游侧
+注入凭证；runner 在读 workspace config 之前检查 `INIT_PRO_AGENT_BROKER`，缺失
+即 exit 7 fail-closed，hardened 模式没有直连 `ChatClient`/`api_key` 回退；
+执行网络调用的 broker 自身只服务 operator allowlist ∩ Agent 有效
+`providerOperations`（「只能收窄」在真正出网的那一层再次强制）；上游 authority
+仅接受 loopback IP 字面量或精确 `localhost`。配套：runner 的动态 loader/
+`DT_NEEDED` 闭包与实际执行的策略字节（0444）stage 进 attempt 私有 rootfs，
+工作区 `.init-pro` 按攻击者可控面处理（`O_NOFOLLOW`/`create_new`/fd `fchmod`，
+symlink/FIFO 既不能重定向也不能挂住节点）。legacy (Q37) Agent 的 runner 命令
+剥掉全部 `INIT_PRO_*` 节点 operator/broker env。证据：sandbox-e2e SA9a–SA9h
+（v4 隔离跑 37/0：真实 runner 会话经 broker 上行、扩权 PolicyViolation、收窄
+到空在任何 socket I/O 前 exit 7、活 socket 裸帧拒绝、canary 不落工作区/日志、
+无 broker 的宿主与沙箱均 exit 7 且 provider 请求计数不变）。边界不变：真实
+远端 provider 需节点侧 egress 代理，本片未做；SA9 的 provider 是 loopback
+fake。详见 `plan/07-agent-scheduling.md` T7.7。
+
+**As-built 注记 (post-review 2026-11-29, 非 sprint; Decision 文本与 lock 不变):**
+Q63 「containment 不可用时 fail-closed、禁 containerd 回退」在节点 run loop 的
+**入口**处补齐按 record 路由: 此前 run-loop 门只看 legacy `cfg.runner_bin`,
+一个没有 legacy runner 的节点会把 `spec.sandbox` Agent 也压成
+`Pending/RunnerMissing` —— 既指向错误旋钮, 又把「节点无 hardened 栈」这一
+事实遮住。现在门 = legacy runner **或** `hardened_stack_ready` (sandbox config +
+hardened agent-runner), `RunnerMissing` 快捷路径只对 hardened 分支**不**拥有的
+record 触发 (`agents.rs::hardened_branch_owns`: 非空 `spec.sandbox` —— malformed
+亦算, 以保住 `SandboxSpecInvalid` 的可观测性 —— 或 mandating 节点)。结果:
+无任何 runner 的 plain 节点上的 `spec.sandbox` Agent → `Pending/SandboxUnavailable`
+(C14 有界退避重试, 永不执行); mandating 节点上的无 sandbox legacy Agent →
+`Pending/SandboxRequired`; 普通 legacy Agent 在无 runner 节点上行为不变。配套:
+`session_id_from_stderr` 仅接受 `[A-Za-z0-9_.-]{1,64}`, 非法即**无** session id
+(控制字符/引号/括号/非 ASCII/超长永远进不了 Agent condition message);
+`INIT_PRO_AGENT_BROKER_*` **部分**配置仍被忽略 (broker disabled, fail-closed),
+但 warn 一次且**只列缺失的变量名、不记录任何值** (此前静默忽略看起来像 broker
+在工作)。e2e: sandbox-e2e harness 对每个 agent 定向 `env -u` 整族
+`INIT_PRO_AGENT_*` (宿主 env 不得把 no-broker/plain 节点变成 broker/sandbox/
+mandating 节点; 无 env_clear), 新节点 a7 (无 legacy/hardened runner、无
+sandbox config) 承载 SA6 premise 断言, SA5/SA9e 凭证 canary 扩到 Agent status
+对象与 server.log; post-review all-gates v6 **38/0**。边界不变: 上游
+loopback-only; 真实远端 provider 仍需节点侧 egress 代理。
+
+**As-built 注记 (再评审 2026-11-30, 非 sprint; Decision 文本与 lock 不变; 不新增
+遏制承诺, 是 attempt 生命周期/no-overlap 的加固):** 「per-attempt」此前在 run loop
+的 kill 槽上并不严格: `killers` 槽按 `namespace/name` 存放, DELETED/unbind 直接
+`remove`, 而旧 attempt 延迟的 `SlotGuard::drop` 会删掉**同键新 attempt** 的槽 (run
+loop 以槽存在性防重复 spawn) → 同一 Agent 两个进程; 同 uid unbind→rebind 与 delete
++re-create 的两个 attempt 也可重叠。修复 `agents_slot.rs`: 槽 = (对象 uid, 单调
+`AttemptToken`), 每次 attempt 级摘除都按 token 围栏; **租约不变量** —— 键从
+`SlotGuard::acquire` 起一直租占到 guard drop, 而 `execute_one` 只在 `run_attempt`
+返回**之后** (即 attempt 自身 teardown: 进程组 kill / broker revoke / 目录清理 跑完)
+以及终态写之后才 drop; `cancel_slot` (DELETED / unbind / LIST 中消失 / 另一实例)
+因此只**信号**活动 attempt (receiver 转 false → verdict 循环与 pre-spawn
+`attempt_alive` 门据此退出), **从不摘它的槽**; `acquire` 结构性拒绝占用键, 所以替换
+attempt (同实例 rebind 或新实例) 在旧 guard drop 前不起进程、不写状态 —— 同一键的两个
+attempt 永不重叠。pre-spawn 即被取消的 attempt: 零 `Running` 写、零 runner / broker /
+engine (legacy 与 hardened 同); 唯一无主占用者是 orphan-reset **标记** (无进程, cancel
+立即摘除, 其过期计时器同样按 token 围栏)。配套: `engine/agent_stream.rs::wait_verdict`
+在 `keep_going` 全部 sender 消失 (`changed()` 永久 Err) 后不再轮询该分支, 停驻于
+stream + deadline (修 busy-spin 到满核; 判定语义不变 —— 无人能再取消, 等到结束);
+broker 生命周期拆为 `agent_broker_server.rs`: accept loop 以 `Semaphore(8)` 限并发 +
+8 个排队上限 (超出立即回 `broker busy`, 排队最多等 5 s), `revoke`/`Drop` 中止 accept
+任务与全部 in-flight/排队连接 (丢弃其凭证 config `Arc` 与上游流) 并在有界等待
+(2 s + 0.5 s 兜底) 内**确认**终止 —— 不留持凭证的游离任务 (与 D8 provider 桥
+「凭证只在节点侧」同一姿态)。新测试: `agents_slot_tests.rs` 9 + `agent_no_overlap_tests.rs` 5 +
+`agent_broker_lifecycle_tests.rs` 4 + `agent_broker_boundary_tests.rs` 13 +
+`engine/agent_stream_tests.rs` 3。证据: 再评审终版 all-gates
+(`/tmp/all-gates-review-fixes-final-20261130.log`, RESULT PASS, workspace 1984/0/0,
+kubelet lib 461/0, sandbox-e2e 仍 **38/0** case id 不变; 宿主非清洁: 外部 sqlite
+条目 + 1 个外部编译器窗口, 仅正确性证据)。边界不变: 上游 loopback-only; 真实远端
+provider 仍需节点侧 egress
+代理。代码未提交。细节见 `plan/07-agent-scheduling.md` T7.7。
+
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变; 隔离/凭证语义不变):**
+**工作区 I/O 有界隔离** (`agent_sandbox_workspace_io.rs` + `agent_exec_sandbox_io.rs`): 可能卡在
+wedge NFS 之后的工作区步骤与 per-attempt staging/teardown 各在自有 detached 线程运行 (不占 tokio
+阻塞池); 超时**不假装 kill** 而是把键**隔离** (quarantine), 键租约 `Lease` 持有到最后一个 worker
+返回, 隔离键拒绝 dispatch (`Refusal::Busy`); 两个独立有界池 (`IoKind::Workspace` 按 mount root
+键 / `IoKind::Stage`) + per-key 上限, 超限等待预算后 `Refusal::Saturated` 拒绝不排队; worker 只带
+路径与策略字节; 超时 I/O 步 → fail-closed 瞬态 `Pending`。**边界**: legacy 非 hardened runner 的
+spawn/chdir 与内联 `/proc/self/mounts` 读取仍在该隔离缝之外。证据: review-closeout all-gates r1
+(`/tmp/all-gates-review-closeout-r1.log`, RESULT PASS, workspace **2198/0/0**, sandbox-e2e 仍
+**38/0** case id 不变; 源码指纹 `c2087720…` 前后一致)。代码未提交。细节见
+`plan/07-agent-scheduling.md` T7.7 与 `phase-4-closure.md` §19。
+
 ## Q64 — T4.4 NetworkPolicy supported-subset: 上游 1:1 API 面 + agent 侧 in-tree iptables 执行面 (T4.4 / S52) (LOCKED 2026-11-22, S52 定稿即交付)
 
 **Context.** T4.4 是 Layer 4 网络面最后一个 TODO。Q59 已把前向交付收敛为
@@ -3406,6 +3765,16 @@ server）下隧道面 401（直连优先、隧道仅 transport 回退的 Q65 姿
 `crates/apiserver/tests/tunnel_auth.rs` 9 项 401 劫持拒绝矩阵; 上述
 fail-closed/单活跃轮换/版本偏斜姿态逐款兑现, Q31 单请求语义与 Q47
 bearer 认证层未动。）
+
+**As-built 注记 (review-closeout 2026-12-01, 非 sprint; Decision 文本与 lock 不变; A8 收紧):**
+S53 主体批「隧道 pending 取消清理」与 T4.5 P-D「Node 删除即遗忘隧道状态 (A8)」收口为**仅确认已删**
+的清理: `item_delete::forget_node_tunnel` 只在 DELETE **确认对象已不存在**后调用 —— 硬删成功、或
+finalizer 完成后的最终删除; 软删 (finalizer 门, 对象仍在)、失败与中止的删除 (409 / UID 不匹配 /
+dry-run 投影) **保留** Node 的反向中继隧道状态 (registry 条目 / park), 不因一次未生效的 DELETE 让
+仍存在的 Node 失去中继。Q31 单请求语义、直连优先 + 仅 transport 回退、`parkToken` fail-closed 姿态
+不变。回归 `crates/apiserver/tests/delete_tunnel_state.rs`。证据: review-closeout all-gates r1
+(`/tmp/all-gates-review-closeout-r1.log`, RESULT PASS, workspace **2198/0/0**; 源码指纹 `c2087720…`
+前后一致)。代码未提交。细节见 `plan/04-node.md` T4.5 与 `phase-4-closure.md` §19。
 
 ## Q66 — 工作区 NFS 平面去 anyhome 实体化: nfsserve 直连 + 内嵌 DirFs (T7.4 rebase / S54) (LOCKED 2026-11-25, S54 定稿即交付)
 

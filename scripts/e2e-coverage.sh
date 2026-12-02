@@ -11,8 +11,13 @@
 #      exemption with a reason in e2e/cases.toml (weak-only coverage -- ci,
 #      manual, unwired -- is reported, never fatal);
 #   3. registry <-> evidence: with `--logs <dir>` (the all-gates log dir) every
-#      declared case id must appear as an OK/SKIP token in the suite's gate
-#      log, so a renamed/removed case cannot linger in the registry.
+#      declared case id of a `battery` / `golden` suite must appear as an
+#      OK/SKIP token in the suite's gate log (battery: its own
+#      e2e-<script>.sh.log; golden: ALL 15 shards are union-checked against
+#      the one gate-7 *golden-conformance.log), so a renamed/removed case
+#      cannot linger in the registry. gate / ci / manual / unwired / tool
+#      rows are NOT log-checked (the golden-conformance gate row's G01-G05
+#      included) and `cases = []` suites are not counted as verified.
 #
 # SKIP doctrine (Q25): a suite whose log leads with SKIP (precondition missing)
 # is counted as "skipped", never as a missing-case failure; suites that FAILED

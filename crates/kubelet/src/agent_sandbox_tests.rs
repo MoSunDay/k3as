@@ -11,9 +11,9 @@ use api::agent_policy::{EffectivePolicy, SandboxLimits};
 use engine_proto::ContainerSpec;
 
 use crate::agent_sandbox::{
-    prepare_sandbox_dirs, sandbox_spec, sanitize_attempt_id, sanitize_env, select_sandbox,
-    validate_hardened, SandboxInputs, SandboxSelection, BROKER_ENV, BROKER_TARGET, RUNNER_TARGET,
-    SCRATCH_TARGET, WORKSPACE_TARGET,
+    broker_missing_knobs, prepare_sandbox_dirs, sandbox_spec, sanitize_attempt_id, sanitize_env,
+    select_sandbox, validate_hardened, SandboxInputs, SandboxSelection, BROKER_ENV, BROKER_TARGET,
+    RUNNER_TARGET, SCRATCH_TARGET, WORKSPACE_TARGET,
 };
 
 fn eff() -> EffectivePolicy {
@@ -277,6 +277,30 @@ fn node_config_from_env_gates_and_defaults() {
     assert_eq!(broker.credential_header, "Authorization");
     assert_eq!(broker.credential_value, "secret-value");
     assert_eq!(broker.allowed_operations, vec!["chat", "embed"]);
+    // D8: the SAME list is the baseline providerOperations (the runner's
+    // effective policy is derived from it; specs may only narrow).
+    assert_eq!(
+        cfg.baseline.provider_operations,
+        BTreeSet::from(["chat".to_string(), "embed".to_string()])
+    );
+    // D8: OpenAI-style relative paths are legal ops; invalid tokens
+    // (absolute, traversal, unsafe chars) are dropped from BOTH lists.
+    std::env::set_var(
+        "INIT_PRO_AGENT_BROKER_OPS",
+        "chat/completions, /abs, embeddings, ../x, bad op",
+    );
+    let cfg = crate::agent_sandbox::SandboxNodeConfig::from_env().unwrap();
+    let ops = vec!["chat/completions".to_string(), "embeddings".to_string()];
+    assert_eq!(cfg.broker.unwrap().allowed_operations, ops);
+    assert_eq!(cfg.baseline.provider_operations, ops.into_iter().collect());
+    // Ops without a complete broker: the baseline still mirrors the env
+    // (no broker socket => every op fails closed as a plain I/O error),
+    // and the node stays without a half-enabled broker.
+    std::env::remove_var("INIT_PRO_AGENT_BROKER_UPSTREAM");
+    let cfg = crate::agent_sandbox::SandboxNodeConfig::from_env().unwrap();
+    assert!(cfg.broker.is_none(), "partial broker knobs are ignored");
+    assert_eq!(cfg.baseline.provider_operations.len(), 2);
+    std::env::set_var("INIT_PRO_AGENT_BROKER_UPSTREAM", "http://127.0.0.1:8080");
     // Off value => None again (fail-closed).
     std::env::set_var("INIT_PRO_AGENT_SANDBOX", "0");
     assert!(crate::agent_sandbox::SandboxNodeConfig::from_env().is_none());
@@ -293,4 +317,24 @@ fn node_config_from_env_gates_and_defaults() {
     std::env::set_var("INIT_PRO_AGENT_REQUIRE_SANDBOX", "0");
     assert!(!crate::agent_sandbox::SandboxNodeConfig::from_env().is_some());
     std::env::remove_var("INIT_PRO_AGENT_REQUIRE_SANDBOX");
+}
+
+/// Q63 review: the partial-broker warning is VALUE-FREE — it can only name
+/// the missing knobs (the credential VALUE is a secret and never reaches a
+/// log line), and the fail-closed semantics are unchanged: any absent knob
+/// still disables the broker. (The all-absent shape is the default "broker
+/// off" and is not warned about at the call site.)
+#[test]
+fn broker_missing_knobs_names_only_absent_knobs() {
+    const UP: &str = "INIT_PRO_AGENT_BROKER_UPSTREAM";
+    const OPS: &str = "INIT_PRO_AGENT_BROKER_OPS";
+    const CRED: &str = "INIT_PRO_AGENT_BROKER_CREDENTIAL";
+    assert!(broker_missing_knobs(true, true, true).is_empty());
+    assert_eq!(broker_missing_knobs(false, true, true), vec![UP]);
+    assert_eq!(broker_missing_knobs(true, false, true), vec![CRED]);
+    assert_eq!(broker_missing_knobs(true, true, false), vec![OPS]);
+    assert_eq!(
+        broker_missing_knobs(false, false, false),
+        vec![UP, CRED, OPS]
+    );
 }
