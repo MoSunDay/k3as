@@ -29,7 +29,7 @@ Legend & rules: see `README.md` §6 and `template/TODO.md`.
 | T3.1 | 3 | kube-controller-manager 等价核心循环 | done (长稳清扫 2026-11-26: GC cache-sync 门 (A2) + reconcile panic 受监督 (A3, commit 13e26a2); Endpoints 带 Service controller ownerRef (B4); DRAIN_KINDS × served kinds 交叉核对 (B5)); P-D: node_cidr /0 panic + 独占 end 环回 (A2), GC 不删 PVC (A3) + owner 比 uid (A4), leadership 丢失释放 in-flight key (A5), informer re-LIST 退避 50 ms→5 s (A6); follow-up 2026-11-28: informer 起点 `max(max_rev, cluster_rev+1)` (静默前缀在 compaction 后不再自旋; `informer_compaction` 回归) + **per-owner-kind GC 权威** (未挂载/未同步 cache 不权威; `--disable-pipeline` 不误删 Build/canary; Embedded + RDB 重开回归); 2026-11-30 再评审轮 (Q20 as-built): GC sweep 删除改为对本趟 LIST 到的 RV 做 compare-and-delete (`Client::delete_if_revision`; Conflict/NotFound 良性跳过, 无 RV 的 listed 对象保留, 永不回退盲删, per-dependent 错误隔离) + Orphan 意图前移到 informer 同步 pre-apply hook (`run_with_pre_apply`, `Pending` → post-apply `Applied`, sweep 跳过 pending 意图的 dependent); **显式边界**: 意图表进程内内存、无崩溃安全, relist 合成 DELETE (`prev: None`) 无 owner 对象无法登记意图; review-closeout 2026-12-01 (Q20 as-built): 授权删除登记为 claim (`gc_claims.rs`: 覆盖其 owner 的 Orphan 登记到达即撤销, `seq` 代 + uid-strict owner 身份, 随 owner intent 终止, 新 term 清表, post-CAS 答 `Revoked` 则本趟失败不 prune) + Orphan 任务进 leadership 持有注册表 (`gc_tasks.rs`: 单 supervisor + `JoinSet`, `abort_set` 连带中止, 不再 detached); **显式边界 (续)**: 意图/claim/任务表进程内内存无崩溃安全 (重启即丢, 2 s backstop + owner DELETE 事件重建), `OwnerDeleted` 逐 owner 事件入队无合并/上限 (规模未实测); 新测试 4 个 (`gc_*_tests.rs`), r1 all-gates workspace **2198/0/0** | T1.2, T2.2 |
 | T3.2 | 3 | 调度器 (kube-scheduler 等价 + extender seam) | done | T1.2, T4.1 (由 Q24 spike 满足) |
 | T3.3 | 3 | bootstrap / 证书 / token 轮转 | not-started | T1.3, T2.2 |
-| T3.4 | 3 | HA 多 server (etcd 集群 + 选举) | not-started | T2.2, T3.3 |
+| T3.4 | 3 | HA 多 server (etcd 集群 + 选举) | abandoned (user-adjudicated, Q67 2026-12-02: 内网单租户试用口径放弃; 闭环分母 54 → 53 可收口; 重开需新裁决) | T2.2, T3.3 |
 | T4.1 | 4 | containerd bundling 与 CRI 实现 | done (长稳清扫 2026-11-26: containerd spawn 致命错误分类不再无限重试 (C12) + ctr 调用 kill_on_drop 有界 (C13)); P-D: cri 临时配置 O_EXCL + 0600 + nonce 重试 (C2) | T0.2 |
 | T4.2 | 4 | kubelet 等价 (pod 生命周期 + status) | done (Scope A+B+C, Sprint 24; 心跳顺带收敛 kubelet-port 注解 1242c5f, 双节点实测 Sprint 37c); 长稳清扫 2026-11-26: node status 语义写门 (B2), drain/body 读/pull 有界 (C2), 磁盘压力镜像 GC (C3), pod 删除残留 + 7 天日志保留 (C4); P-D: watch re-LIST 退避 500 ms→5 min (watch_backoff.rs, K10), agent 退出 kubelet drain 20 s 上界 (C6), HTTP body 字节上限 + chunk-size 十六进制 (K7), probe period/threshold 钳 ≥1 (K9); review-closeout 2026-12-01: 探针声明 **tri-state** (`ProbeHandler::Invalid` 带原因 —— 声明但畸形/无法忠实执行者永不运行且保持 NotReady + Warning 事件; 命名端口/HTTPS/非空 host/自定义 httpHeaders/多 handler/畸形 knobs 均 invalid, 不再静默回退 80; `terminationGracePeriodSeconds` 须 ≥1 否则 invalid) + 有界公平并发 dispatch (`probe_dispatch.rs`) + tracker 按 pod incarnation (`ns/name#uid:<uid>` + container id/attempt) 隔离, 新 incarnation 不继承旧 tracker | T4.1, T3.2 |
 | T4.3 | 4 | CNI/网络 (flannel 等价 + ServiceLB L4) | done (Scope A flannel CNI Q34 + Scope B ServiceLB announce/L4 Q41 + **Sprint 51 Scope C**: ClusterIP 分配面 apiserver `--service-cidr` wired (Q44, 默认 10.43.0.0/16, fail-closed) + Router VIP 承载面 `clusterip.rs`/`vip.rs` loopback 别名 (Q57 折叠复用, single-node scope) + flannel host-gw 后端 F6a-F6d 实证; 两节点跨机 host-gw F7/F8 环境门控 SKIP (FLANNEL_E2E_REMOTE_NODE); netpol 归 T4.4, wireguard informational F9); 长稳清扫 2026-11-26: flannel 受监督重启 + NetworkUnavailable/FlannelExited 诚实上报 + 旧 bundle 清理 + drain 10 s 上界 (C8) | T4.2 |
@@ -68,10 +68,12 @@ Legend & rules: see `README.md` §6 and `template/TODO.md`.
 | T8.4 | 8 | pipeline 面收尾: CLI flags + 进程内 e2e (M2, Q56) | done (Sprint 45, Q56); 长稳清扫 2026-11-26 P-E: delivery-e2e DL1–DL10 纳入 battery + e2e/cases.toml 登记 | T8.3 |
 | T8.5 | 8 | canary 发布控制器 (M3, Q58) | done (Sprint 46, Q58); 长稳清扫 2026-11-26 P-E: delivery-e2e DL7–DL9 (promote/abort/invalid) 纳入 battery; canary 失败 status 写入判据随 hold_failure 修正; review-closeout 2026-12-01 (Q58 as-built): 发布身份钉在 `status.rollout` (`pipeline/canary/identity.rs`), roll / abort / rollback / supersede 只用钉住身份、不用可能改名的 live `spec.release`; wind-down 无名字时 pending marker → 唯一 owned pair (identity 标签 + ownerReference, 优先于改名 spec) → spec 恢复 + identity sweep; 无法归属 → `Failed/ReleaseIdentityAmbiguous` fail-closed 永不按裸名删; `spec.release` 移除 → `abandon_release` 直接提升; 提交点 `commit.rs`/`repair.rs` 先 CAS `status.pending` marker 再副作用, 崩溃 `resume_pending` 续做; **无翻回动态 e2e** (单测 + 静态复核; delivery 仍 DL1–DL11); r1 all-gates workspace **2198/0/0**; review-fix r2 (2026-12-01c, 删除缺陷): `roll` 在首个 canary 子对象存在**之前**给 pipeline 加 `init-pro.io/canary-cleanup` finalizer (`pipeline/finalizer.rs`), DELETE 变为 `Terminating` 等待而非带走 split 记录的硬删; `canary::cleanup_on_delete` (`canary/teardown.rs`) 以 fresh 对象为基: 先续做已提交的 `status.pending`, 仍有 owned child / split 未回 stable 则 CAS 提交 `Aborted` + rollback marker → 应用 → 清 marker (提交清理期间保持 Terminating); `finalize` 只摘自己的 finalizer, **外部 finalizer 保留** (仅其持有者可完成删除), 终态删除 = RV-CAS `delete_if_revision` (Conflict 重排队 / NotFound 幂等 / 重加的 finalizer 不被更新版本上删除), 摘除后崩溃下一趟续做终态删除; 面关闭时保持 Terminating 到重新启用 / 操作员处置; **在飞发布上的 tag 过渡先经 abort 提交点回滚** (`transition_needed` / `rollback_transition`: Rolling 记录引用指向另一 tag 或 `Failed` 残留钉住的 rollout → 先回收子对象 / split 回 stable, `RolledBack` 条件, spec 的 tag 不记为 observed, 新 tag 下一趟从干净状态构建; 回归 `transition_tests` 4); 实现落盘, all-gates r2 / 新清洁 soak **PENDING** | T8.2, T8.3, T8.4 |
 
-**Counts:** 54 TODOs · 43 done (S52 起 T4.4/T4.5/Q64/Q65 网络链 II
-收口, Layer 4 TODO 清零, Phase 4 计划 `phase-4-closure.md`) · 4
-in-progress (T4.15/T7.2/T7.6 fake/offline 证据已落库、真硬件 closure
-未满足; T5.6 剩余 SNI/TLS passthrough 依赖 T5.5) · 7 not-started ·
+**Counts:** 54 TODOs · **53 可收口** (T3.4 abandoned by user
+adjudication, Q67 2026-12-02 — 试用口径 `v0.3.0-trial`) · 43 done
+(S52 起 T4.4/T4.5/Q64/Q65 网络链 II 收口, Layer 4 TODO 清零, Phase 4
+计划 `phase-4-closure.md`) · 4 in-progress (T4.15/T7.2/T7.6
+fake/offline 证据已落库、真硬件 closure 未满足; T5.6 剩余 SNI/TLS
+passthrough 依赖 T5.5) · 6 not-started (原 7, T3.4 转 abandoned) ·
 Layer0=7 · Layer1=3 · Layer2=3 · Layer3=4 · Layer4=15 · Layer5=7 ·
 Layer6=3 · Layer7=7 · Layer8=5.
 
@@ -82,7 +84,7 @@ Layer6=3 · Layer7=7 · Layer8=5.
 ```
 T0.1 ─┬─> T0.2 ─┬─> T2.1 ─> T2.2 ─┬─> T1.2 ─┬─> T3.1 ─> T6.1 ─> T6.2
       │         │                 │          ├─> T3.2 ─> T7.1
-      ├─> T0.3 ─┤                 │          ├─> T3.3 ─> T3.4
+      ├─> T0.3 ─┤                 │          ├─> T3.3 ─> T3.4 (abandoned, Q67)
       │         └─> T4.1 ─> T4.2 ─┼─> T4.3 ─> T4.4
       ├─> T0.4                      │          └─> T4.5
       ├─> T7.3 <─ T3.1 <─ T1.2      │   (argo-workflows first-class)

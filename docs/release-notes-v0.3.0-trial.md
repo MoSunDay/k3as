@@ -1,0 +1,73 @@
+# Release Notes — `v0.3.0-trial` (内网单租户试用版)
+
+状态: **draft → 登记于 tag 时定稿**。口径: 内网单租户试用上线
+(decision **Q67**, 2026-12-02) — **不是通用生产发布**。配套基线:
+`docs/trial-deploy-baseline.md` (必开 flag / h2c 边界 / 备份 / 升级 /
+Agent 边界声明)。
+
+## 1. 本次发布物
+
+- 二进制: `target/release/init-pro` (multicall: server/agent/kubectl/ctr/
+  crictl/containerd/etcd/flannel) — SHA256 见 §4 登记。
+- tag: `v0.3.0-trial` (打在收口提交上, 该提交工作树 clean)。
+- 镜像: `Dockerfile` 构建的镜像 **缺省 CMD 绑 loopback**, 对外暴露必须
+  显式 `--bind-address 0.0.0.0` (不再默认匿名暴露 apiserver)。
+
+## 2. 试用判据 (TLC) 达成记录
+
+| # | 判据 | 结果 |
+|---|---|---|
+| TLC-1 | 收口提交 clean + tag + SHA256 登记 | EVIDENCE-TLC1 |
+| TLC-2 | all-gates RESULT: PASS (11 gates, fails=0) | EVIDENCE-TLC2 |
+| TLC-3 | 清洁 10800s soak SK1-SK7 7/7 (RSS 界内) | EVIDENCE-TLC3 |
+| TLC-4 | 测试增量归因 + golden 口径 (89 ids / 97 OK lines) | EVIDENCE-TLC4 |
+| TLC-5 | 全库 PENDING/未提交/待补 清零 (soak PENDING 至 TLC-3 完成) | EVIDENCE-TLC5 |
+| TLC-6 | Q67/Q68 登记 + 三件套锁步 | done (decisions.md / index.md / phase-4-closure.md) |
+| TLC-7 | 试用部署基线文档 | done (`docs/trial-deploy-baseline.md`) |
+| TLC-8 | README/README_zh/CLI about 对齐 Q32/Q38 + LICENSE + Cargo URL | done (用户签核随本计划批准) |
+| TLC-9 | Agent 边界声明 (Q63 hardened = loopback/fake provider only) | done (基线 §7, D-1 默认) |
+| TLC-10 | 硬件链 HD/GPU6/INF6 真机证据 | PENDING — 窗口内执行 (B2); 未取得前 inference 标注 fake-scope only |
+
+## 3. 边界声明 (必读)
+
+1. **明文 h2c** (Q38): authn/TLS opt-in (Q47/T1.3a), 只限可信内网。
+2. **单 server 无 HA** (T3.4 abandoned, Q67): 停机 = 集群不可用; 备份 =
+   停机冷拷贝 rdb:// 目录。
+3. **无 Cluster DNS** (T6.2a 登记): 负载不得依赖 `svc.cluster.local`。
+4. **registry 无认证**: 缺省 loopback; 多节点改绑内网地址时不得出可信网段。
+5. **Agent hardened (Q63) 沙箱无真实 provider egress** (D-1 默认): 仅
+   loopback/fake provider; 真实 LLM 试用需先升级为 P1 开发项重新裁决。
+6. **inference 声明**: HD (T4.15) / GPU (T7.2) / llama.cpp (T7.6) 在
+   TLC-10 真机证据取得前, 一律标注 **fake-scope only** (Q61/Q62)。
+
+## 4. 登记指纹
+
+- 收口提交: EVIDENCE-COMMIT
+- 二进制 SHA256 / 体积: EVIDENCE-HASH (release profile,
+  `scripts/release-verify.sh` 登记)
+- all-gates 日志/指纹: EVIDENCE-GATES
+- soak 日志/指纹: EVIDENCE-SOAK
+
+## 5. 已知缺口 (登记, 不阻断试用)
+
+- **link_repos dev 树漂移 (release 卫生, Gate 2)**: 四棵 dev checkout 相对
+  `link_repos.lock` pin 均有非语义漂移 —— openrusty@`4180ad3`(==pin,
+  36 文件 rustfmt 重排)、rdb@`8de5dcc`(==pin, 19 文件 rustfmt 重排)、
+  arust-workflow@`687ed32`(==pin, +1 行未使用的 `pub use cron::…`
+  re-export, 全库无引用)、flannel-rust@`47833e9`(≠pin `76397b5`, 但
+  pin..HEAD 在 src/crates 下零差异, 工作树改动全为 docs/memory)。
+  **编译语义 == pin 状态**, 冷克隆 (lock + bootstrap) 产物与试用二进制
+  等价; 交付物 = all-gates/soak 实测的同一 dev-face 二进制, SHA256 经
+  `scripts/release-verify.sh --skip-build` 登记 (manifest 记录
+  git_dirty=true + pin 漂移说明)。上游化/重钉 fmt 漂移留 Gate 2。
+
+- waived SKIP (Q68): registry R7 / flannel F7-F8 / netpol NP 完整电池 /
+  acceptance-2node 16 项 — 环境阻塞, 真实证据义务转 Gate 2。
+- C 登记项: T6.2a DNS、T6.1/T6.2b/T4.10、T3.3 轮转、T5.5-T5.7、
+  T4.8/T4.9 deferred、GC 崩溃安全、CI battery 子集、备份工具化。
+
+## 6. 回滚红线
+
+soak SK3 FAIL → 不打 tag (RSS 缺陷重开); 任一门禁 FAIL → 不发布;
+sandbox/auth 安全回归 → 立即阻断; tag 后缺陷 → fix-forward
+`v0.3.1-trial` (旧二进制不作回滚交付物)。

@@ -2,8 +2,8 @@
 
 > A from-scratch **Rust** reimplementation of a **k3s-compatible**, fully
 > protocol-standard Kubernetes distribution — shipped as **one multicall
-> binary** with a first-class, built-in **Lua data plane** (an openresty-style
-> router, not a sidecar).
+> binary** with a first-class, built-in **Router** (a native Rust HTTP data
+> plane on the embedded openrusty h2c gateway, not a sidecar).
 
 **English** | [中文](README_zh.md)
 
@@ -31,15 +31,17 @@ That is the whole distribution in a single artifact.
 |---|---|---|
 | Language | Go | **Rust** (`#![forbid(unsafe_code)]`) |
 | Binary model | one multicall binary | one multicall binary (**Q1**) |
-| Ingress / data plane | Traefik (separate sidecar) | **built-in Lua router** — a first-class platform primitive, not an addon (**Q4**) |
+| Ingress / data plane | Traefik (separate sidecar) | **built-in Router** — a native Rust data plane on the embedded openrusty h2c gateway (**Q32**); a first-class platform primitive, not an addon (**Q4**) |
 | Wire format | protobuf + JSON | **JSON-only for v1** (**Q10**) |
 | Storage | real etcd or `kine` (SQLite) | `StorageBackend` trait; embedded default + swappable backends (**Q17**) |
 | Protocol fidelity | k8s conformance | **full k3s/k8s conformance** (**Q2**) |
 
-The headline bet: a **programmable HTTP data plane** (openresty's model,
-ported to Rust) lives *inside* the distribution and is de-risked **first**
-(**Q5**), so routing/Ingress works on real traffic long before the control
-plane is complete.
+The headline bet: a **built-in HTTP data plane** — a native Rust Router
+riding the **openrusty h2c gateway** embedded in-process (**Q32**) — lives
+*inside* the distribution and was de-risked **first** (**Q5**; the original
+M1 slice was an openresty-style Lua spike, replaced by Q32), so
+routing/Ingress works on real traffic long before the control plane is
+complete.
 
 ---
 
@@ -60,8 +62,8 @@ progress** — the `storage` crate landed (T2.1) and the apiserver now serves
 | 2 | T2.3 | SQLite / KINE alternative backend (`--datastore-endpoint sqlite://<path>`, opt-in; default stays embedded) | ✅ done |
 | 3 | T3.1–T3.4 | controller-manager, scheduler, bootstrap/certs, HA | ⬜ |
 | 4 | T4.1–T4.5 | containerd/CRI, kubelet, CNI, netpol, node tunnel | ⬜ |
-| 5 | T5.1–T5.4 | Lua bridge, phase pipeline, `resty.*`, Ingress→route + TLS | ✅ done |
-| 5 | T5.5–T5.7 | hot reload, ServiceLB, router-as-config-var | ⬜ |
+| 5 | T5.1–T5.4 | openrusty h2c gateway embedded (Q32), route model + reflectors, Ingress (networking.k8s.io/v1)→route + hot reload | ✅ done |
+| 5 | T5.5–T5.7 | TLS/dynamic-config reload remainder (T5.5), ServiceLB L4/LB (NodePort plane done, Q28/Q41), router-as-config-var | 🟡 in-progress |
 | 6 | T6.1–T6.2 | HelmChart auto-deploy, standard addons | ⬜ |
 | 7 | T7.1–T7.3 | AI-agent workloads, GPU scheduling, argo-workflows | ⬜ |
 
@@ -85,7 +87,7 @@ field-manager (T1.2c) and authn/authz (T1.3).
 cargo build --workspace --locked
 #   -> target/debug/init-pro
 
-# 2. Run the server (discovery + REST CRUD + watch + Lua data plane)
+# 2. Run the server (discovery + REST CRUD + watch + built-in Router)
 target/debug/init-pro server --https-listen-port 6443
 
 # 3. Every alias works via symlink / argv[0]:
@@ -109,7 +111,7 @@ These run a **pre-built** binary, so build first:
 scripts/multicall-selftest.sh              # every alias answers --help (T0.1)
 scripts/cli-flag-parity-test.sh            # k3s flag parity (T0.4)
 scripts/graceful-shutdown-test.sh          # SIGTERM drains cleanly (T0.3)
-scripts/router-coroutine-selftest.sh       # coroutine↔async bridge (T5.1)
+scripts/service-traffic-e2e.sh             # Router Service traffic, ST1-ST6
 scripts/apiserver-discovery-parity-test.sh # curl byte-parity vs k8s (T1.2a)
 scripts/golden-conformance.sh              # immutable wire baseline (T0.6)
 scripts/stage-fresh-dir-test.sh            # runtime stage() bundling (T0.2)
@@ -117,43 +119,55 @@ scripts/stage-fresh-dir-test.sh            # runtime stage() bundling (T0.2)
 
 ---
 
-## The built-in Lua router (the headline feature)
+## The built-in Router (openrusty h2c data plane)
 
-A real openresty-style data plane — phase pipeline, `resty.*`, Ingress
-compilation, reverse proxy, TLS — all **inside** the binary and drivable from
-Lua via [`mlua`](https://crates.io/crates/mlua):
+A real data plane **inside** the binary: a native Rust Router whose serving
+substrate is the **openrusty h2c gateway embedded as an in-process
+library** (decision **Q32**, Sprint 25). `networking.k8s.io/v1` `Ingress`
+(+ `IngressClass`) is the first-class ingress resource and the source of
+truth for routing — the Router compiles it into a `RouteTable`, serves it
+through openrusty `AppState`s, and hot-applies endpoint/Ingress changes via
+openrusty's in-memory `apply_config` (T5.1–T5.4 done):
 
 ```
-client request
+client request (HTTP/1.1 + h2c)
    │
    ┌───▼──────────────────────────────────────────────┐
-   │  Router VM (single mlua VM per worker, !Send)     │  Q12/Q13
-   │  phase pipeline: rewrite → access → content →     │  Q14
-   │    header_filter → body_filter → log  (+ init_worker)
+   │  Built-in Router (one dedicated plane thread;    │  T5.1
+   │  current-thread runtime, plain-`Send` conns)     │
    ├──────────────────────────────────────────────────┤
-   │  ngx.*      req / header / status / var / exec   │
-   │  resty.*    http · lock · random · string ·      │  T5.3
-   │             lrucache · ngx.shared.DICT           │  Q15
-   │  cosocket   ngx.socket.tcp (async bridge)        │
+   │  reflectors: Services + Endpoints · Ingress      │  T5.3
+   │  (networking.k8s.io/v1, LIST→WATCH)              │  Q32
+   │  Ingress → RouteTable compiler (host × path)     │  T5.4
    ├──────────────────────────────────────────────────┤
-   │  Ingress→Lua compiler → round-robin Balancer →   │  T5.4
-   │  reverse proxy → upstream resolver               │
-   │  TLS termination + SNI (rustls `ring`, Q16)      │
-   │  hot-reload seam (no-restart config swap)        │
+   │  embedded openrusty h2c gateway (in-process lib) │  Q32
+   │  503 gate on empty Endpoints → balancer →        │  Q28
+   │  reverse proxy → upstream Service                │
+   │  hot reload: Ingress/Endpoints change →          │  T5.4
+   │  apply_config, no restart                        │
+   ├──────────────────────────────────────────────────┤
+   │  intranet h2c posture · TLS pending (T5.5)       │  Q38
    └──────────────────────────────────────────────────┘
        │
-   upstream pods
+   upstream Service → pods
 ```
 
-The coroutine↔async bridge (Q12) lets a Lua coroutine `yield` at a Rust
-`await` point on a Tokio `LocalSet`, reproducing openresty's cooperative
-concurrency in Rust. See [`features/router-data-plane.md`](features/router-data-plane.md).
+The original M1 slice was an openresty-style **Lua spike** (mlua VM,
+coroutine↔async bridge, per-phase `ngx.*`/`resty.*` pipeline — Q12–Q15);
+Q32 deleted that plane, and those decisions remain only as the historical
+record of the spike. The release posture is **intranet h2c** on the
+openrusty pin in `link_repos.lock` (**Q38**): TLS termination/SNI is **not
+started** (T5.5) and will land as a pin bump + forward adaptation. The
+same openrusty plane also carries the NodePort/LoadBalancer Service plane
+(Q28/Q41) and `TrafficSplit` weights (Q57). The Ingress listener is
+opt-in: `server --ingress-listen <addr:port>` (default off). See
+[`features/router-data-plane.md`](features/router-data-plane.md).
 
 ---
 
 ## Workspace layout
 
-10 crates, flat `src/*.rs` modules with `pub use` re-exports at the crate root:
+21 crates, flat `src/*.rs` modules with `pub use` re-exports at the crate root:
 
 | Crate | Role | Layer |
 |-------|------|:-----:|
@@ -166,7 +180,7 @@ concurrency in Rust. See [`features/router-data-plane.md`](features/router-data-
 | [`api`](crates/api) | resource model, schema registry, discovery builders, `init-pro.io` CRDs | 1 |
 | [`apiserver`](crates/apiserver) | discovery + REST CRUD + watch over a `StorageBackend` (T1.2) | 1 |
 | [`storage`](crates/storage) | `StorageBackend` trait + embedded etcd-compatible store | 2 |
-| [`router`](crates/router) | built-in Lua data plane: phase pipeline, `resty.*`, Ingress→route, balancer, proxy, TLS | 5 |
+| [`router`](crates/router) | built-in Router: openrusty h2c gateway embedded in-process (Q32); Ingress (networking.k8s.io/v1)→route compiler, balancer, reverse proxy, hot reload; NodePort/ServiceLB plane | 5 |
 
 ---
 
@@ -203,7 +217,7 @@ docker run --rm -p 6443:6443 init-pro server
 
 ## Architecture decisions (ADRs)
 
-17 locked decisions in [`plans/init-pro/decisions.md`](plans/init-pro/decisions.md).
+Locked decisions (Q1–Q68) in [`decisions.md`](plans/init-pro/decisions.md).
 The load-bearing ones:
 
 | ADR | Decision |
@@ -213,7 +227,9 @@ The load-bearing ones:
 | **Q4** | the Router is a first-class platform primitive, not an addon |
 | **Q5** | de-risk the Router *first* (M1 vertical slice) |
 | **Q10** | JSON-only wire format for v1 (no protobuf) |
-| **Q12–Q14** | Router VM model, coroutine↔async bridge, per-phase coroutines |
+| **Q12–Q14** | *(historical)* the original Lua spike's VM model, coroutine↔async bridge and per-phase coroutines — superseded by **Q32** |
+| **Q32** | the Router rides the openrusty h2c gateway as an embedded library; the Lua data plane is deleted; `Ingress` networking.k8s.io/v1 is first-class |
+| **Q38** | `link_repos.lock` pins the path deps; release posture is intranet h2c on openrusty (TLS later = pin bump + forward adaptation) |
 | **Q16** | crypto provider = `ring` (not `aws-lc-rs`) |
 | **Q17** | storage = pure-Rust embedded store behind a trait (not etcd FFI) |
 
@@ -227,7 +243,7 @@ If you are an AI coding agent working in this repo, start here:
 - [`features/`](features/) — feature cards (`discovery-api`, `router-data-plane`,
   `storage-layer`) + a feature-centric changelog.
 - `plans/init-pro/` — the **SSOT**: `index.md` (status table), `plan/*.md`
-  (per-layer detail), `decisions.md` (Q1–Q17).
+  (per-layer detail), `decisions.md` (Q1–Q68).
 
 **Never contradict the SSOT.** When you change semantics, update `index.md` +
 the matching `plan/*.md` + `decisions.md` in lock-step.
