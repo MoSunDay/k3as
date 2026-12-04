@@ -25,7 +25,9 @@
 //! section that seats the park / resolves the pending responder (no
 //! TOCTOU). A missing OR mismatched token is 401 fail-closed with a
 //! generic message (no node-existence oracle); auth runs BEFORE the
-//! pending-id lookup in `respond`. Version skew: an old agent against a
+//! pending-id lookup in `respond`, and in `next` BEFORE the `?dryRun=All`
+//! guard, which in turn runs BEFORE the seat is taken (a dry-run long-poll
+//! never touches the registry). Version skew: an old agent against a
 //! new server gets 401 forever — the dialer backs off and re-registers
 //! (fresh token, self-heal); the direct-first Q65 posture is unchanged.
 
@@ -103,17 +105,27 @@ pub(crate) async fn next(
     Path(name): Path<String>,
     Query(q): Query<ParkQuery>,
 ) -> Response {
-    // S53 / Q65 (review P1-③): ownership check INSIDE the same critical
-    // section that seats the park (no TOCTOU), fail-closed on any miss.
-    // Auth stays FIRST (the 401 shape is unchanged for a bad credential);
-    // the dry-run guard runs after it and before the seat is taken.
+    // S53 / Q65 (review P1-③): auth stays FIRST (the 401 shape is unchanged
+    // for a bad credential) -- but as a seat-free ownership check; the
+    // `?dryRun=All` guard runs next, BEFORE the seat is taken, and
+    // `park_checked` re-validates the token INSIDE the same critical section
+    // that seats the park (no TOCTOU). Review fix: the seat used to be taken
+    // first, so a dry-run long-poll answered 400 after REPLACING the agent's
+    // live poll with a dead seat and the next submit failed.
+    if st
+        .tunnels
+        .check_park_token(&name, q.park_token.as_deref())
+        .is_err()
+    {
+        return park_token_unauthorized();
+    }
+    if let Some(response) = reject_dry_run(&q) {
+        return response;
+    }
     let park = match st.tunnels.park_checked(&name, q.park_token.as_deref()) {
         Ok(park) => park,
         Err(_) => return park_token_unauthorized(),
     };
-    if let Some(response) = reject_dry_run(&q) {
-        return response;
-    }
     let guard = LongPollGuard {
         tunnels: st.tunnels.clone(),
         node: name.clone(),

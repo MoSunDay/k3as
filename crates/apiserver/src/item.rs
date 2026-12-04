@@ -260,6 +260,15 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
     if let Err(message) = crate::item_orphan::guard_orphan_marker(Some(&stored.value), &mut body) {
         return ApiError::BadRequest(message).into_response();
     }
+    // The `kubernetes` finalizer is server-owned on a Namespace (upstream
+    // parity with create, `collection::ensure_namespace_finalizer`): a
+    // replace that omits it -- or clears the list -- must not let the
+    // client skip the namespace controller's drain. Re-added AFTER the
+    // client-intent guards above: the terminating-object "no added
+    // finalizer" rule polices the CLIENT's list, not the server's own.
+    if res.kind == "Namespace" {
+        crate::collection::ensure_namespace_finalizer(&mut body);
+    }
     // S52-D0 (T4.3 Scope C follow-up / Q44): Service write-path admission —
     // the FINAL replace body is validated against the stored object BEFORE
     // the write: a set clusterIP/nodePort is immutable (change or drop ->
@@ -432,6 +441,13 @@ pub(crate) async fn do_patch(
                     crate::item_orphan::guard_orphan_marker(Some(&current.value), &mut merged)
                 {
                     return Err(ApiError::BadRequest(message).into_response());
+                }
+                // Server-owned `kubernetes` finalizer on a Namespace: a
+                // patch that dropped or emptied the list gets it back (same
+                // rule as PUT / create / SSA), so only the namespace
+                // controller's drain can complete the delete.
+                if res.kind == "Namespace" {
+                    crate::collection::ensure_namespace_finalizer(&mut merged);
                 }
                 // S53 (Q64 review P1-①): PATCH runs the same cross-resource
                 // admission as create/replace — the FINAL merged object is checked

@@ -10,7 +10,15 @@
 //!  - `preconditions.uid` (body only) -- the delete must not touch a
 //!    recreated incarnation of the same name (upstream `Preconditions.UID`);
 //!  - `preconditions.resourceVersion` -- merged with `?resourceVersion=`;
-//!  - `propagationPolicy` -- merged with `?propagationPolicy=`;
+//!  - `propagationPolicy` -- merged with `?propagationPolicy=`; the merged
+//!    value (either transport) must be exactly `Background` / `Foreground`
+//!    / `Orphan` (upstream `ValidateDeletionPropagationPolicy`: an unknown
+//!    value used to be read as "not Orphan" and silently took the default
+//!    cascade);
+//!  - `?orphanDependents=true|false` -- the deprecated twin of the policy
+//!    (query form only; review fix: it used to be never read, so `true`
+//!    silently cascaded). Strictly typed (`400` otherwise) and applied ONLY
+//!    when no policy was given (upstream lets the policy win);
 //!  - `dryRun` (`[]string`) -- concatenated with `?dryRun=`.
 //!
 //! Fail-closed contract:
@@ -28,8 +36,38 @@
 use serde_json::Value;
 
 use crate::item_delete_reply::{
-    bound_grace_period, delete_cas_revision, delete_grace_period, DeleteParams,
+    bound_grace_period, delete_cas_revision, delete_grace_period, delete_orphan_dependents,
+    DeleteParams,
 };
+
+/// The supported `propagationPolicy` vocabulary (upstream
+/// `DeletionPropagation`): `Foreground` is accepted and simplified to
+/// `Background` by the delete loop (Q20); the other two are acted on.
+const PROPAGATION_POLICIES: [&str; 3] = ["Background", "Foreground", "Orphan"];
+
+/// The `?propagationPolicy=` query value with an EMPTY string normalized to
+/// "unspecified" (upstream `""`), so the body may still carry the option
+/// instead of "disagreeing" with an empty query value.
+fn query_policy(params: &DeleteParams) -> Option<String> {
+    params
+        .propagation_policy
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Exact, case-sensitive membership (upstream unmarshals the string into
+/// the `DeletionPropagation` enum: any other value is a `400 Invalid`).
+fn validate_propagation_policy(policy: &str) -> Result<String, String> {
+    if PROPAGATION_POLICIES.contains(&policy) {
+        Ok(policy.to_string())
+    } else {
+        Err(format!(
+            "propagationPolicy: Invalid value: {policy:?}: must be one of Background, Foreground, \
+             Orphan"
+        ))
+    }
+}
 
 /// The merged delete options of one DELETE request.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -38,7 +76,10 @@ pub(crate) struct DeleteOptions {
     pub uid: Option<String>,
     /// `preconditions.resourceVersion` + `?resourceVersion=` CAS revision.
     pub resource_version: Option<u64>,
-    /// `propagationPolicy` (`Orphan` / `Background` / `Foreground`).
+    /// `propagationPolicy` (`Orphan` / `Background` / `Foreground` --
+    /// validated vocabulary) or, when no policy was given, the deprecated
+    /// `?orphanDependents=` twin mapped onto it (`true` -> `Orphan`,
+    /// `false` -> `Background`).
     pub propagation_policy: Option<String>,
     /// `dryRun` values from both transports (empty = real delete).
     pub dry_run: Vec<String>,
@@ -61,7 +102,7 @@ pub(crate) fn merge(params: &DeleteParams, body: &[u8]) -> Result<DeleteOptions,
         (Some(query), _) => Some(query),
         (_, from_body) => from_body,
     };
-    let propagation_policy = match (params.propagation_policy.clone(), body.propagation_policy) {
+    let propagation_policy = match (query_policy(params), body.propagation_policy) {
         (Some(query), Some(from_body)) if query != from_body => {
             return Err(format!(
                 "propagationPolicy: Invalid value: the query parameter ({query:?}) and the \
@@ -70,6 +111,24 @@ pub(crate) fn merge(params: &DeleteParams, body: &[u8]) -> Result<DeleteOptions,
         }
         (Some(query), _) => Some(query),
         (_, from_body) => from_body,
+    };
+    // Strict vocabulary (upstream `ValidateDeletionPropagationPolicy`): the
+    // merged value -- whichever transport carried it -- must be exactly one
+    // of the three known policies. Review fix: an unknown value used to be
+    // read as "not Orphan" and silently took the default cascade.
+    // The deprecated `?orphanDependents=` twin is typed in EVERY case (a
+    // malformed value is a `400`, never silently ignored) but applied ONLY
+    // when no policy was given: upstream lets the policy win.
+    let orphan_dependents = delete_orphan_dependents(params)?;
+    let propagation_policy = match propagation_policy {
+        Some(policy) => Some(validate_propagation_policy(&policy)?),
+        None => orphan_dependents.map(|orphan| {
+            if orphan {
+                "Orphan".to_string()
+            } else {
+                "Background".to_string()
+            }
+        }),
     };
     let grace_period_seconds = match (delete_grace_period(params)?, body.grace_period_seconds) {
         (Some(query), Some(from_body)) if query != from_body => {
@@ -315,5 +374,111 @@ mod tests {
         // An invalid body value fails the same validation as the query.
         let merged = merge(&params(""), br#"{"dryRun":["Nope"]}"#).unwrap();
         assert!(crate::item_delete_reply::dry_run_values(&merged.dry_run).is_err());
+    }
+
+    /// Review fix: an unknown `propagationPolicy` used to be read as "not
+    /// Orphan" (the default cascade) -- upstream rejects it (exact,
+    /// case-sensitive membership, either transport).
+    #[test]
+    fn propagation_policy_vocabulary_is_validated_from_both_transports() {
+        const ALLOWED: &str = "must be one of Background, Foreground, Orphan";
+        for bad in ["orphan", "background", "ORPHAN", "Bogus"] {
+            let err = merge(&params(&format!("propagationPolicy={bad}")), b"").unwrap_err();
+            assert!(
+                err.contains("propagationPolicy: Invalid value") && err.contains(ALLOWED),
+                "{bad}: {err}"
+            );
+        }
+        let err = merge(&params(""), br#"{"propagationPolicy":"bogus"}"#).unwrap_err();
+        assert!(err.contains(ALLOWED), "body: {err}");
+        // Every known value passes through verbatim (Foreground included:
+        // the delete loop simplifies it, not the parser).
+        for ok in ["Background", "Foreground", "Orphan"] {
+            assert_eq!(
+                merge(&params(&format!("propagationPolicy={ok}")), b"")
+                    .unwrap()
+                    .propagation_policy
+                    .as_deref(),
+                Some(ok)
+            );
+        }
+        assert_eq!(
+            merge(&params(""), br#"{"propagationPolicy":"Foreground"}"#)
+                .unwrap()
+                .propagation_policy
+                .as_deref(),
+            Some("Foreground")
+        );
+        // An EMPTY query value is "unspecified": no policy by itself, and
+        // the body may still carry one (no "disagree" against `""`).
+        assert_eq!(
+            merge(&params("propagationPolicy="), b"")
+                .unwrap()
+                .propagation_policy,
+            None
+        );
+        assert_eq!(
+            merge(
+                &params("propagationPolicy="),
+                br#"{"propagationPolicy":"Orphan"}"#
+            )
+            .unwrap()
+            .propagation_policy
+            .as_deref(),
+            Some("Orphan")
+        );
+    }
+
+    /// Review fix: `?orphanDependents=` used to be never read (`true`
+    /// silently cascaded). It maps onto the policy ONLY when no policy was
+    /// given (upstream lets the policy win); a malformed value is a `400`
+    /// even when a policy is present (never a silently ignored option).
+    #[test]
+    fn orphan_dependents_twin_is_typed_and_yields_to_the_policy() {
+        let policy = |query: &str| merge(&params(query), b"").unwrap().propagation_policy;
+        assert_eq!(policy("orphanDependents=true").as_deref(), Some("Orphan"));
+        assert_eq!(
+            policy("orphanDependents=false").as_deref(),
+            Some("Background")
+        );
+        // Case-insensitive spellings, like upstream `ParseBool` (the bare
+        // `1` / `t` / `f` forms are NOT accepted: strict typing).
+        assert_eq!(policy("orphanDependents=True").as_deref(), Some("Orphan"));
+        assert_eq!(
+            policy("orphanDependents=FALSE").as_deref(),
+            Some("Background")
+        );
+        // Empty / absent = unspecified.
+        assert_eq!(policy("orphanDependents="), None);
+        assert_eq!(policy(""), None);
+        // Malformed -> 400 Invalid, never a silent cascade.
+        for bad in ["yes", "1", "0", "t", "orphan"] {
+            let err = merge(&params(&format!("orphanDependents={bad}")), b"").unwrap_err();
+            assert!(
+                err.contains("orphanDependents: Invalid value")
+                    && err.contains("must be true or false"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(merge(
+            &params("orphanDependents=yes&propagationPolicy=Orphan"),
+            b""
+        )
+        .is_err());
+        // An explicit policy wins over the twin -- query AND body form.
+        assert_eq!(
+            policy("orphanDependents=true&propagationPolicy=Foreground").as_deref(),
+            Some("Foreground")
+        );
+        assert_eq!(
+            merge(
+                &params("orphanDependents=true"),
+                br#"{"propagationPolicy":"Foreground"}"#
+            )
+            .unwrap()
+            .propagation_policy
+            .as_deref(),
+            Some("Foreground")
+        );
     }
 }

@@ -201,7 +201,9 @@ pub(crate) fn has_orphan_marker(v: &Value) -> bool {
 }
 
 /// Remove one annotation key (and an emptied annotations map).
-fn remove_annotation(v: &mut Value, key: &str) {
+/// `pub(crate)`: the soft-delete projection (`item_delete_projection`)
+/// uses it to strip a stale Orphan marker on a cascade delete (review fix).
+pub(crate) fn remove_annotation(v: &mut Value, key: &str) {
     let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) else {
         return;
     };

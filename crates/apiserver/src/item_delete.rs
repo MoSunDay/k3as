@@ -300,10 +300,12 @@ async fn soft_delete(
         }
     };
     // Post-write verification (fail-closed): the persisted blob must carry
-    // the stamp and, when requested, the marker -- a backend that dropped
-    // either must not be reported as a successful soft delete.
+    // the stamp and the marker must MATCH the request (present when Orphan
+    // was requested, absent on a cascade that had to strip a stale one) --
+    // a backend that dropped either must not be reported as a successful
+    // soft delete.
     let persisted = matches!(stamp_of(&written.value), Stamp::Stamped(_))
-        && (!orphan || has_orphan_marker(&written.value));
+        && has_orphan_marker(&written.value) == orphan;
     if !persisted {
         tracing::error!(
             key = %key.as_path(),
