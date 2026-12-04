@@ -246,10 +246,13 @@ async fn attempt_drop_skips_the_dirs_of_a_live_staging_worker() {
 
 /// L3: the staging worker is QUARANTINED (its async side timed out) when
 /// the attempt is dropped -- `Busy`, so the dirs must survive here too.
+/// The wait sits above the dispatch floor (`MIN_DISPATCH_BUDGET`): a
+/// sub-floor budget is refused without a worker now, which would leave
+/// nothing to quarantine.
 #[tokio::test]
 async fn attempt_drop_skips_the_dirs_of_a_quarantined_staging_worker() {
     let _io_serial = crate::io_test_serial::gate().lock().await;
-    drop_skips_the_dirs_a_staging_worker_owns("drop-quar-stage", Duration::from_millis(100)).await;
+    drop_skips_the_dirs_a_staging_worker_owns("drop-quar-stage", Duration::from_millis(300)).await;
 }
 
 /// H1 (C5): the `spawn_failed` shape -- no session was ever established.
@@ -543,4 +546,153 @@ async fn an_abandoned_pre_spawn_attempt_revokes_the_broker_and_removes_the_dirs(
         "attempt dir removed (H4)"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Dispatch-budget floor of the one-call isolated dispatch -----------------------
+
+/// Keys are process-global: the pid keeps parallel test binaries apart, the
+/// tag keeps the cases apart.
+fn io_key(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("ip-sbx-floor-{}-{tag}", std::process::id()))
+}
+
+/// Park ONE Stage worker on `key` (the `drop_skips_the_dirs...` pattern):
+/// the op signals `started` and blocks on its channel until the test sends
+/// on it; its async side waits 30 s, so the worker stays ALIVE inside its
+/// budget (leased, never quarantined).
+fn park_stage_worker(
+    key: PathBuf,
+    started: Arc<AtomicBool>,
+) -> (tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _ = sbx_io::run_isolated(key, IoKind::Stage, Duration::from_secs(30), move || {
+            started.store(true, Ordering::SeqCst);
+            let _ = rx.recv(); // parked until the test releases it
+        })
+        .await;
+    });
+    (task, tx)
+}
+
+/// Saturate the Stage pool with parked workers (`MAX_PER_KEY` per key) and
+/// return the release handles.
+async fn saturate_stage_pool() -> Vec<(tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>)> {
+    let mut parked = Vec::new();
+    let keys = sbx_io::MAX_STAGE_IN_FLIGHT / sbx_io::MAX_PER_KEY;
+    for i in 0..keys {
+        let k = io_key(&format!("parked-{i}"));
+        for _ in 0..sbx_io::MAX_PER_KEY {
+            let started = Arc::new(AtomicBool::new(false));
+            let (task, tx) = park_stage_worker(k.clone(), Arc::clone(&started));
+            assert!(
+                test_hook::wait_until(SETTLE, || started.load(Ordering::SeqCst)).await,
+                "the parked worker entered its op"
+            );
+            parked.push((task, tx));
+        }
+    }
+    assert_eq!(
+        sbx_io::live_workers(IoKind::Stage),
+        sbx_io::MAX_STAGE_IN_FLIGHT,
+        "the Stage pool is saturated"
+    );
+    parked
+}
+
+/// Release every parked worker and wait for the pool to drain.
+async fn drain(parked: Vec<(tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>)>) {
+    for (task, tx) in parked {
+        let _ = tx.send(());
+        let _ = task.await;
+    }
+    assert!(
+        test_hook::wait_until(SETTLE, || sbx_io::live_workers(IoKind::Stage) == 0).await,
+        "the Stage pool drained"
+    );
+}
+
+/// Bug-sweep: a budget spent on the slot wait is REFUSED, never dispatched.
+/// The Stage pool is saturated by parked workers; ONE slot is freed while
+/// the dispatch under test is still inside its 30 ms slot wait, so its
+/// acquire succeeds with a sliver of budget left. Before the floor that
+/// sliver went into `run_leased`: a worker spawned under `timeout(≈0)` --
+/// a spurious `TimedOut`, a QUARANTINED key and backoff growth while the op
+/// was about to run. Now: retryable `Saturated`, the op never runs, the key
+/// is never leased (so never quarantined).
+#[tokio::test]
+async fn a_budget_spent_on_the_slot_wait_is_refused_without_a_worker_or_a_quarantine() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
+    let parked = saturate_stage_pool().await;
+
+    let key = io_key("floor");
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_in_op = Arc::clone(&ran);
+    let dispatch_key = key.clone();
+    let dispatch = tokio::spawn(async move {
+        sbx_io::run_isolated(
+            dispatch_key,
+            IoKind::Stage,
+            Duration::from_millis(30),
+            move || {
+                ran_in_op.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+    });
+    // Free ONE slot while the dispatch is still waiting for the pool: the
+    // acquire succeeds with far less than the dispatch floor left.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let _ = parked[0].1.send(());
+    let out = dispatch.await.unwrap();
+    assert_eq!(
+        out.as_ref().err(),
+        Some(&sbx_io::IsolatedError::Refused(sbx_io::Refusal::Saturated)),
+        "refused, nothing dispatched: {out:?}"
+    );
+    assert!(!ran.load(Ordering::SeqCst), "the op never ran");
+    assert!(
+        sbx_io::refusal_for(&key).is_none(),
+        "the key was never leased, let alone quarantined"
+    );
+    let (reason, msg) = sbx_io::IsolatedError::Refused(sbx_io::Refusal::Saturated).pending(
+        IoKind::Stage,
+        "staging",
+        &key,
+    );
+    assert_eq!(
+        reason, "SandboxStageIOBusy",
+        "the retryable busy shape, not a quarantine"
+    );
+    assert!(msg.contains("staging") && msg.contains("nothing dispatched"));
+
+    drain(parked).await;
+}
+
+/// The floor on a FREE pool (timing-free): a step budget below the floor
+/// never dispatches even though the slot is granted at once.
+#[tokio::test]
+async fn a_budget_below_the_dispatch_floor_never_dispatches() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
+    assert!(sbx_io::MIN_DISPATCH_BUDGET > Duration::from_millis(30));
+    let key = io_key("short");
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_in_op = Arc::clone(&ran);
+    let out = sbx_io::run_isolated(
+        key.clone(),
+        IoKind::Stage,
+        Duration::from_millis(30),
+        move || {
+            ran_in_op.store(true, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert_eq!(
+        out.as_ref().err(),
+        Some(&sbx_io::IsolatedError::Refused(sbx_io::Refusal::Saturated)),
+        "nothing dispatched: {out:?}"
+    );
+    assert!(!ran.load(Ordering::SeqCst), "the op never ran");
+    assert!(sbx_io::refusal_for(&key).is_none(), "no lease left behind");
+    assert_eq!(sbx_io::live_workers(IoKind::Stage), 0, "no worker spawned");
 }

@@ -23,7 +23,7 @@ use crate::http::HttpJson;
 use crate::node::{node_task, now_str};
 use crate::objects::{self, PodView};
 use crate::probe_events::emit_invalid_probe_events;
-use crate::probes::dispatch::{order_due, DueProbe, ProbeDispatcher, ProbeKey};
+use crate::probes::dispatch::{dispatchable, order_due, DueProbe, ProbeDispatcher, ProbeKey};
 use crate::probes::{pod_identity, ready_sandbox, PodProbeState, ProbeKind};
 use crate::status::{build_pod_status, merge_pod_for_status, status_semantically_eq};
 use crate::sync::{self, Snapshot};
@@ -577,6 +577,12 @@ async fn sync_once(
 /// budget; late results fold at the next pass, a probe silent past its
 /// timeout is observed as a failure, and every fold is fenced on the
 /// container incarnation the probe actually ran against.
+///
+/// Bug sweep -- STARTUP GATE ([`dispatchable`]): a DECLARED startup probe
+/// that has not Succeeded yet holds liveness and readiness (no dispatch, so
+/// a slow-starting app no longer accumulates liveness Failures and restarts
+/// the instant startup passes); once it Succeeded the startup probe is not
+/// dispatched again and a late Startup result is latched out of the tracker.
 pub(crate) async fn probe_pass(
     wanted: &BTreeMap<String, PodView>,
     snap: &Snapshot,
@@ -645,6 +651,13 @@ pub(crate) async fn probe_pass(
                 let Some(pspec) = pspec else { continue };
                 if pspec.is_invalid() {
                     continue; // declared but unusable: never runs (G62)
+                }
+                // Startup gate (bug-sweep, `dispatch::dispatchable`):
+                // liveness/readiness wait for a DECLARED startup probe's
+                // Success; startup itself stops once it succeeded. A gated
+                // kind is neither armed nor dispatched this pass.
+                if !dispatchable(state, kind, spec.startup_probe.is_some()) {
+                    continue;
                 }
                 let tracker = state.tracker(kind);
                 tracker.arm(now, pspec);

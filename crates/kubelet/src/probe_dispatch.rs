@@ -35,6 +35,15 @@
 //! stayed due (period <= sync period); the due age rotates the cap across
 //! pods, and the seq + incarnation fences and the pass budget are
 //! unchanged.
+//!
+//! Bug sweep -- STARTUP GATE ([`dispatchable`] / [`startup_latched`]): the
+//! pass consults the gate before it arms or dispatches a probe. While a
+//! startup probe is declared and has not Succeeded, liveness and readiness
+//! are not dispatched (a slow-starting app used to accumulate liveness
+//! Failures and restart the instant startup passed, and readiness flapped);
+//! once startup Succeeded it is not dispatched again and a late Startup
+//! result -- a fold or an expiry -- is ignored instead of downgrading the
+//! tracker to Unknown (NotReady, liveness restart blocked for good).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -43,7 +52,8 @@ use tokio::sync::mpsc;
 
 use crate::probes::run::run_exec_probe;
 use crate::probes::{
-    run_http_probe, run_tcp_probe, PodProbeState, ProbeHandler, ProbeKind, ProbeSpec,
+    run_http_probe, run_tcp_probe, ContainerProbeState, PodProbeState, ProbeHandler, ProbeKind,
+    ProbeSpec,
 };
 use runtime::CriCtl;
 
@@ -129,6 +139,40 @@ pub(crate) struct DueProbe {
 /// so its due age resets and the oldest survivors are served next pass.
 pub(crate) fn order_due(due: &mut [DueProbe]) {
     due.sort_by(|a, b| a.due_at.cmp(&b.due_at).then_with(|| a.key.cmp(&b.key)));
+}
+
+/// The startup GATE (bug-sweep; upstream `startupProbe` semantics): may a
+/// probe of `kind` be dispatched for this container RIGHT NOW? Pure over the
+/// tracker view.
+///
+/// While a startup probe is DECLARED and has not Succeeded yet (no tracker
+/// at all, Unknown or Failure), `Liveness` and `Readiness` are not
+/// dispatched: before, they ran from container start, so a slow-starting app
+/// accumulated liveness Failures and restarted the instant startup finally
+/// succeeded, and readiness flapped while startup still owned the gate.
+/// Once startup Succeeded, `Startup` itself is no longer dispatched: it ran
+/// to its first Success and is done for this incarnation. A container
+/// without a startup probe dispatches every declared kind as before.
+pub(crate) fn dispatchable(
+    state: &ContainerProbeState,
+    kind: ProbeKind,
+    startup_declared: bool,
+) -> bool {
+    let gate_open = startup_declared && !state.is_startup_ok(true);
+    match kind {
+        ProbeKind::Startup => gate_open,
+        ProbeKind::Liveness | ProbeKind::Readiness => !gate_open,
+    }
+}
+
+/// The startup LATCH (bug-sweep): `true` for a Startup probe whose tracker
+/// already SUCCEEDED for the live incarnation. Its late result (a dispatch
+/// that raced the Success fold, or one declared failed by expiry) must be
+/// IGNORED, not observed: a Failure would downgrade the tracker to Unknown
+/// -- pod NotReady, and `liveness_failed` (which needs startup Success)
+/// blocked for good. Pure read over the tracker map.
+pub(crate) fn startup_latched(probes: &PodProbeState, key: &ProbeKey) -> bool {
+    key.kind == ProbeKind::Startup && probes.is_startup_ok(&key.pod_key, &key.container, true)
 }
 
 /// Per-sync-task probe dispatcher: the in-flight bookkeeping plus the
@@ -233,7 +277,9 @@ impl ProbeDispatcher {
 
     /// Declare every in-flight probe past its expiry failed (upstream
     /// `timeoutSeconds` semantics) and forget it; its task's eventual
-    /// result is dropped by the sequence fence.
+    /// result is dropped by the sequence fence. The startup latch applies
+    /// too: an overdue Startup dispatch is forgotten, never observed, once
+    /// the tracker already Succeeded.
     pub(crate) fn expire(&mut self, probes: &mut PodProbeState, now: u64) {
         let overdue: Vec<ProbeKey> = self
             .in_flight
@@ -253,6 +299,9 @@ impl ProbeDispatcher {
                 entry.attempt,
             ) {
                 continue; // dead incarnation: nothing to fail
+            }
+            if startup_latched(probes, &key) {
+                continue; // startup already Succeeded: a late expiry is not a result
             }
             tracing::debug!(
                 target: "init-pro",
@@ -292,7 +341,8 @@ impl ProbeDispatcher {
 
     /// Fold one landed result. Only the dispatch it answers (`seq`) may
     /// touch a tracker, and only if the incarnation it probed is still the
-    /// one the trackers describe.
+    /// one the trackers describe -- and never a Startup result behind the
+    /// latch ([`startup_latched`]).
     fn fold(&mut self, res: ProbeResult, probes: &mut PodProbeState, now: u64) {
         if self.in_flight.get(&res.key).map(|e| e.seq) != Some(res.seq) {
             return; // expired/superseded dispatch: the tracker moved on
@@ -307,7 +357,10 @@ impl ProbeDispatcher {
             &res.key.container_id,
             entry.attempt,
         );
-        if let Some(error) = res.error.filter(|_| !res.ok && live) {
+        // Startup latch (bug-sweep): a result of a dispatch that raced the
+        // Success fold is consumed here but never observed (no downgrade).
+        let observed = live && !startup_latched(probes, &res.key);
+        if let Some(error) = res.error.filter(|_| !res.ok && observed) {
             tracing::debug!(
                 target: "init-pro",
                 pod = %res.key.pod_key,
@@ -316,7 +369,7 @@ impl ProbeDispatcher {
                 "kubelet: probe failed"
             );
         }
-        if live {
+        if observed {
             probes
                 .entry(&res.key.pod_key, &res.key.container)
                 .tracker(res.key.kind)

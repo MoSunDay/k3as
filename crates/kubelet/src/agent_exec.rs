@@ -39,7 +39,7 @@ pub mod status;
 pub use status::{fail_cond, patch_if_changed, PatchOutcome, Written};
 // Crate-visible only (they were `pub(crate)` before the split): a `pub use`
 // could not re-export them past the crate boundary.
-pub(crate) use status::{dedupe_id, RUNNER_MISSING_MSG};
+pub(crate) use status::{dedupe_id, forget_non_pending_claim, RUNNER_MISSING_MSG};
 
 /// Why a legacy attempt that could not publish `Running` stays Pending:
 /// without an owned, observable Running status nothing would drive (or
@@ -149,6 +149,14 @@ pub(crate) async fn run_attempt(
             "attempt cancelled before it started; nothing written, nothing spawned");
         return None;
     }
+    // A new attempt only ever starts from an observed `Pending`, so a
+    // cached non-Pending body of this instance is provably stale (a user
+    // reset, or a cancelled attempt that never wrote its terminal body).
+    // Forget it BEFORE any write: the dedupe would otherwise answer
+    // `Deduped` for the early Failed verdict below (re-attempted every
+    // scan) or for the Running gate (broker/engine start while the live
+    // object still reads Pending). One real fenced PATCH per attempt start.
+    forget_non_pending_claim(written, view).await;
     if let Err(reason) = objs::validate_prompt(view) {
         return Some((
             objs::PHASE_FAILED,

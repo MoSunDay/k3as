@@ -3,6 +3,7 @@
 //! precedent). Temp dirs are pid-scoped and removed at the end.
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::time::Duration;
 
@@ -94,7 +95,8 @@ fn stale_attempt_dirs_plan_keeps_only_live_sockets() {
 
 /// H4 (C14): the sweep removes attempt dirs whose `<id>.sock` is absent
 /// (and whatever the previous kubelet staged in them), keeps the ones
-/// whose socket still exists, ignores plain files, and is idempotent.
+/// whose socket still has a listening engine, ignores plain files, and is
+/// idempotent.
 #[test]
 fn sweep_removes_only_attempt_dirs_without_a_socket() {
     let data = temp_dir("sweep");
@@ -107,7 +109,7 @@ fn sweep_removes_only_attempt_dirs_without_a_socket() {
     std::fs::write(root.join("stray-file"), b"x").unwrap();
     let socks = crate::engine::launch::engine_dir(&data);
     std::fs::create_dir_all(&socks).unwrap();
-    std::fs::write(socks.join("live-1.sock"), b"").unwrap();
+    let engine = UnixListener::bind(socks.join("live-1.sock")).unwrap();
     assert_eq!(sweep_stale_attempt_dirs(&data), 2);
     assert!(!root.join("gone-1").exists());
     assert!(!root.join("gone-2").exists());
@@ -122,6 +124,93 @@ fn sweep_removes_only_attempt_dirs_without_a_socket() {
     assert_eq!(sweep_stale_attempt_dirs(&data), 0, "idempotent");
     // No sandbox ever ran here: nothing to do, no error.
     assert_eq!(sweep_stale_attempt_dirs(&data.join("elsewhere")), 0);
+    drop(engine);
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+/// H4 (C14) bug-sweep: liveness is a connect probe, not `Path::exists()`.
+/// A socket file that outlived its engine (SIGKILLed engine: its exit
+/// unlink never ran; here modeled by a bound listener that is dropped,
+/// which leaves the file answering ECONNREFUSED) and a plain file at the
+/// socket path are both STALE -- the old exists() check kept them (and
+/// their staged rootfs) forever. A listening engine is still kept, and
+/// the moment it is gone the next sweep collects its attempt dir too.
+#[test]
+fn sweep_removes_attempts_whose_socket_file_outlived_its_engine() {
+    let data = temp_dir("sweep-dead-sock");
+    for id in ["dead-1", "dead-2", "live-1"] {
+        prepare_sandbox_dirs(&data, id).unwrap();
+    }
+    let root = data.join(AGENT_SANDBOX_DIR);
+    let socks = crate::engine::launch::engine_dir(&data);
+    std::fs::create_dir_all(&socks).unwrap();
+    // dead-1: a real socket inode nobody listens on any more.
+    drop(UnixListener::bind(socks.join("dead-1.sock")).unwrap());
+    assert!(
+        socks.join("dead-1.sock").exists(),
+        "the stale file is still there"
+    );
+    // dead-2: not even a socket -- the exists() check's false positive.
+    std::fs::write(socks.join("dead-2.sock"), b"").unwrap();
+    // live-1: a listening engine (its `serve` loop is the accept side).
+    let engine = UnixListener::bind(socks.join("live-1.sock")).unwrap();
+
+    assert_eq!(
+        sweep_stale_attempt_dirs(&data),
+        2,
+        "both dead sockets are stale"
+    );
+    assert!(!root.join("dead-1").exists(), "ECONNREFUSED socket swept");
+    assert!(
+        !root.join("dead-2").exists(),
+        "plain file at the socket path swept"
+    );
+    assert!(
+        root.join("live-1").is_dir(),
+        "a listening engine keeps its attempt"
+    );
+    assert!(
+        socks.join("dead-1.sock").exists(),
+        "the sweep reclaims attempt dirs, not socket files"
+    );
+
+    // The engine exits without unlinking (crash): the next sweep catches up.
+    drop(engine);
+    assert_eq!(sweep_stale_attempt_dirs(&data), 1);
+    assert!(!root.join("live-1").exists());
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+/// H4 (C14): the probe answers exactly like `engine::server::serve`'s own
+/// pre-bind check -- live iff a connect succeeds.
+#[test]
+fn engine_socket_liveness_is_a_connect_probe_not_an_exists_check() {
+    use crate::agent_sandbox::engine_socket_is_live;
+    let data = temp_dir("sock-live");
+    let socks = crate::engine::launch::engine_dir(&data);
+    std::fs::create_dir_all(&socks).unwrap();
+    let absent = socks.join("absent.sock");
+    assert!(!engine_socket_is_live(&absent), "ENOENT: stale");
+
+    let plain = socks.join("plain.sock");
+    std::fs::write(&plain, b"").unwrap();
+    assert!(plain.exists());
+    assert!(!engine_socket_is_live(&plain), "a file is not a listener");
+
+    let live = socks.join("live.sock");
+    let engine = UnixListener::bind(&live).unwrap();
+    assert!(engine_socket_is_live(&live), "a listening engine is live");
+    assert!(
+        engine.local_addr().is_ok(),
+        "the probe did not disturb the listener"
+    );
+
+    drop(engine);
+    assert!(
+        live.exists(),
+        "dropping a listener keeps the file, like a crashed engine"
+    );
+    assert!(!engine_socket_is_live(&live), "ECONNREFUSED: stale");
     std::fs::remove_dir_all(&data).unwrap();
 }
 

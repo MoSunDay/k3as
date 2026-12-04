@@ -57,6 +57,34 @@ pub(crate) async fn last_confirmed_body(
     written.lock().await.get(&dedupe_id(view)).cloned()
 }
 
+/// Forget a confirmed-body claim that a FRESH attempt proves stale (the
+/// attempt-side twin of `agents::forget_reset_claim`). The run loop starts
+/// an attempt only after observing `Pending`, and status bodies are
+/// deterministic (`agent_objects::status_patch`), so a cached NON-Pending
+/// body -- a previous attempt's `Running` echo after a user reset, or a
+/// terminal body of a cancelled attempt that never got to write it -- can
+/// no longer describe the live object. Left in place it answers
+/// [`PatchOutcome::Deduped`] BEFORE any GET and silences the first write
+/// of the new attempt: an early `EmptyPrompt` verdict is then treated as
+/// terminal (`backoff.remove`) and re-attempted every scan, and the
+/// `Running` gate is "confirmed" while the live object still reads
+/// Pending. `Pending` claims are KEPT: the hardened branch legitimately
+/// re-emits Pending (`SandboxUnavailable` / `SandboxRequired`) and that
+/// echo is still the live status. Pure w.r.t. the cache: nothing else is
+/// touched, and the next write is a real fenced PATCH.
+pub(crate) async fn forget_non_pending_claim(written: &Written, view: &objs::AgentView) {
+    let mut cache = written.lock().await;
+    let id = dedupe_id(view);
+    if cache
+        .get(&id)
+        .is_some_and(|body| objs::phase_of(body) != objs::PHASE_PENDING)
+    {
+        tracing::debug!(target: "init-pro", agent = %view.key,
+            "stale non-Pending status claim forgotten at attempt start");
+        cache.remove(&id);
+    }
+}
+
 /// What one write-if-changed status PATCH did. The dedupe cache
 /// (`Written`) is confirmed ONLY by an accepted PATCH: a rejection or a
 /// transport failure leaves the key untouched, so the next call with the

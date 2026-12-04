@@ -120,13 +120,18 @@ impl IsolatedError {
                     key.display()
                 ),
             ),
+            // Retryable (the `busy` family), never a quarantine shape: a
+            // saturated pool AND a step budget spent before the dispatch
+            // floor (`exec::MIN_DISPATCH_BUDGET`) both land here -- nothing
+            // ran, so nothing is quarantined and the next scan retries.
             Self::Refused(Refusal::Saturated) => (
                 kind.busy_reason(),
                 format!(
-                    "{what}: {} sandbox I/O workers are already in flight ({} pool); \
-                     nothing dispatched to {} (Q63)",
-                    kind.cap(),
+                    "{what}: the {} pool is saturated ({} sandbox I/O workers already in \
+                     flight) or the step budget left no room to dispatch; nothing \
+                     dispatched to {} (Q63)",
                     kind.label(),
+                    kind.cap(),
                     key.display()
                 ),
             ),

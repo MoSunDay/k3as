@@ -277,3 +277,92 @@ async fn pass_is_fair_over_the_in_flight_cap_across_rounds() {
         assert_eq!(t.status, ProbeStatus::Success, "{key}");
     }
 }
+
+// --- Startup gate through the real pass (bug sweep) -------------------------------
+
+/// A container with a startup probe against `startup_port` and a liveness
+/// probe against `liveness_port` (thresholds 1, period 1 s, no delay).
+fn startup_and_liveness_pod(startup_port: u16, liveness_port: u16) -> BTreeMap<String, PodView> {
+    let tcp = |port: u16| {
+        json!({
+            "tcpSocket": {"port": port},
+            "timeoutSeconds": 1, "periodSeconds": 1,
+            "failureThreshold": 1, "successThreshold": 1,
+        })
+    };
+    let view = pod_view(&json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [{
+            "name": "c0",
+            "image": "img:1",
+            "startupProbe": tcp(startup_port),
+            "livenessProbe": tcp(liveness_port),
+        }]},
+    }))
+    .unwrap();
+    let mut wanted = BTreeMap::new();
+    wanted.insert(view.key.clone(), view);
+    wanted
+}
+
+/// Through the real pass: a slow-starting app under a startup probe with a
+/// FAILING liveness endpoint (nobody listens: refused at once). While
+/// startup has not Succeeded, the liveness probe is not dispatched at all
+/// -- no liveness tracker exists, so no failure is recorded and no restart
+/// fires the instant startup passes (the old pass ran both from container
+/// start and the accumulated liveness Failure restarted the container as
+/// soon as startup turned ok). Once startup Succeeded, startup is not
+/// probed again and liveness runs FRESH.
+#[tokio::test]
+async fn pass_holds_liveness_behind_the_startup_probe_and_runs_it_fresh_after() {
+    // A closed port: the liveness endpoint fails at once (connection refused).
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let liveness_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    // The startup endpoint answers (handshakes only; connect-then-close probes).
+    let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let startup_port = healthy.local_addr().unwrap().port();
+    let wanted = startup_and_liveness_pod(startup_port, liveness_port);
+    let snap = snapshot("u1", "127.0.0.1");
+    let mut probes = PodProbeState::new();
+    let mut d = ProbeDispatcher::default();
+
+    // Pass 1: startup dispatches and folds Success in the same cycle.
+    probe_pass(&wanted, &snap, &mut probes, &mut d, 1_000, None).await;
+    assert_eq!(d.in_flight(), 0);
+    assert!(probes.is_startup_ok("ns/p", "c0", true), "startup passed");
+    assert!(
+        !probes.has_tracker("ns/p", "c0", ProbeKind::Liveness),
+        "liveness was never armed or dispatched behind the gate"
+    );
+    assert!(
+        !probes.liveness_failed("ns/p", "c0"),
+        "no restart on the instant startup passes"
+    );
+
+    // Pass 2 (next period): startup is done (not dispatched again); the
+    // liveness probe is armed NOW and runs for the first time -- its failure
+    // is observed from a FRESH tracker, which is what drives the restart.
+    probe_pass(&wanted, &snap, &mut probes, &mut d, 1_001, None).await;
+    assert_eq!(d.in_flight(), 0);
+    let startup = probes
+        .entry("ns/p", "c0")
+        .tracker(ProbeKind::Startup)
+        .clone();
+    assert_eq!(
+        startup.consecutive_successes, 1,
+        "startup was not probed again"
+    );
+    let liveness = probes
+        .entry("ns/p", "c0")
+        .tracker(ProbeKind::Liveness)
+        .clone();
+    assert_eq!(
+        liveness.consecutive_failures, 1,
+        "the first liveness probe ran now"
+    );
+    assert!(
+        probes.liveness_failed("ns/p", "c0"),
+        "a fresh liveness Failure restarts"
+    );
+}

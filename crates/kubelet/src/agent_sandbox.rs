@@ -471,9 +471,10 @@ fn rm_best_effort(path: &Path, recursive: bool) {
 }
 
 /// H4 (C14): boot-time sweep of `<data>/agent-sandbox/`: every attempt dir
-/// whose engine socket is absent (`agent_sandbox_plan::stale_attempt_dirs`
-/// is the pure plan) is removed -- the previous kubelet's attempts never
-/// clean up after a crash. Runs before any attempt of this boot exists.
+/// whose engine socket is NOT live (`agent_sandbox_plan::stale_attempt_dirs`
+/// is the pure plan; [`engine_socket_is_live`] decides liveness) is
+/// removed -- the previous kubelet's attempts never clean up after a crash.
+/// Runs before any attempt of this boot exists.
 /// Returns how many stale dirs were found.
 pub(crate) fn sweep_stale_attempt_dirs(data_dir: &Path) -> usize {
     let root = data_dir.join(crate::agent_sandbox_plan::AGENT_SANDBOX_DIR);
@@ -488,7 +489,7 @@ pub(crate) fn sweep_stale_attempt_dirs(data_dir: &Path) -> usize {
     let engine_dir = crate::engine::launch::engine_dir(data_dir);
     let live: Vec<String> = found
         .iter()
-        .filter(|name| engine_dir.join(format!("{name}.sock")).exists())
+        .filter(|name| engine_socket_is_live(&engine_dir.join(format!("{name}.sock"))))
         .cloned()
         .collect();
     let stale = crate::agent_sandbox_plan::stale_attempt_dirs(&found, &live);
@@ -496,6 +497,21 @@ pub(crate) fn sweep_stale_attempt_dirs(data_dir: &Path) -> usize {
         remove_attempt_dirs(data_dir, name);
     }
     stale.len()
+}
+
+/// H4 (C14): a `<id>.sock` path is LIVE only when an engine is actually
+/// accepting on it -- the same connect probe `engine::server::serve` makes
+/// before it refuses to replace a socket. A bare `Path::exists()` could not
+/// tell a listening engine from the file a killed/crashed engine left
+/// behind (its exit-time unlink is best-effort), so those attempts were
+/// swept only when the file happened to vanish. Connect ok => live; any
+/// error (ENOENT, ECONNREFUSED from a socket nobody listens on, ENOTSOCK
+/// from a plain file, EACCES, ...) => stale, i.e. unusable by this kubelet.
+/// The probe is harmless to a live engine: an idle one reads the immediate
+/// EOF as `Outcome::Continue`, a busy one answers its backlog with
+/// `engine busy` and keeps its container (engine/src/session.rs).
+pub(crate) fn engine_socket_is_live(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// Best-effort chmod opening the per-agent workspace tree to the sandbox

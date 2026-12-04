@@ -9,6 +9,9 @@
 #   P2  livenessProbe  tcpSocket :9    (closed) -> restartCount >= 1
 #   P3  readinessProbe exec ["wfstep","ok"]     -> Ready=True (rc==0 healthy)
 #   P4  livenessProbe  exec ["wfstep","--fail"] -> restartCount >= 1 (rc!=0)
+#   P5  startupProbe tcpSocket :8080 (initialDelay 16) + livenessProbe
+#       tcpSocket :9 (initialDelay 18) -> restartCount 0 at ~32 s (liveness
+#       is armed only when the startup gate opens), then >= 1 (it resumes)
 #
 # Probe knobs are tightened (delay/period/timeout/thresholds 1s/1) so the
 # quadrants resolve in seconds; restart assertions poll restartCount
@@ -248,8 +251,40 @@ else
   bad "P4 pod probe-exec-dead never became Running"
 fi
 
+# --- P5: liveness is not dispatched behind the startup gate --------------------
+# Observable = WHEN liveness is first ARMED. The startup probe (tcpSocket
+# :8080, open; initialDelaySeconds 16) owns the container until it Succeeds
+# at ~+16-18 s (2 s sync passes). Liveness (tcpSocket :9, closed;
+# initialDelaySeconds 18) is armed only when the gate opens, so its first
+# attempt lands at >= ~+36 s and the restart >= ~+38 s: restartCount MUST be
+# 0 at ~+32 s. An ungated kubelet arms liveness at container start and
+# restarts at ~+20-24 s (startup has Succeeded by then, so the result gate
+# does not defer it). Liveness then runs for real once startup Succeeded:
+# restartCount >= 1. Margins >= ~4 s on both sides of the ZERO check.
+new_pod probe-startup-gate P5.json "{
+  \"name\": \"c\", \"image\": \"$ECHO_REF\",
+  \"startupProbe\": {\"tcpSocket\": {\"port\": 8080}, \"initialDelaySeconds\":16,\"periodSeconds\":1,\"timeoutSeconds\":1,\"failureThreshold\":3,\"successThreshold\":1},
+  \"livenessProbe\": {\"tcpSocket\": {\"port\": 9}, \"initialDelaySeconds\":18,\"periodSeconds\":1,\"timeoutSeconds\":1,\"failureThreshold\":1,\"successThreshold\":1}
+}"
+if [[ "$(wait_pod_running probe-startup-gate)" == "RUN" ]]; then
+  sleep 32
+  RC0="$(pod_field probe-startup-gate 'p.get("status",{}).get("containerStatuses") and next((c.get("restartCount",0) for c in p["status"]["containerStatuses"]),0)==0 and "ZERO"')"
+  if [[ "$RC0" == "ZERO" ]]; then
+    ok "P5 liveness held behind the startup gate: restartCount 0 at ~32 s (first liveness attempt >= ~36 s; ungated restarts at ~20-24 s)"
+  else
+    bad "P5 liveness ran behind the startup gate (restartCount != 0 at ~32 s)"
+  fi
+  if [[ "$(wait_restarts probe-startup-gate)" == "RC" ]]; then
+    ok "P5 liveness resumes once startup Succeeded: restartCount >= 1 (closed :9)"
+  else
+    bad "P5 liveness never ran after the startup gate opened (closed :9 must restart)"
+  fi
+else
+  bad "P5 pod probe-startup-gate never became Running"
+fi
+
 # --- teardown hygiene (G25C idiom): converge to zero sandboxes BEFORE TERM ------
-for p in probe-tcp-rdy probe-tcp-dead probe-exec-rdy probe-exec-dead; do
+for p in probe-tcp-rdy probe-tcp-dead probe-exec-rdy probe-exec-dead probe-startup-gate; do
   curl -s -o /dev/null -X DELETE "$BASE/api/v1/namespaces/default/pods/$p" || true
 done
 for _ in $(seq 1 120); do
