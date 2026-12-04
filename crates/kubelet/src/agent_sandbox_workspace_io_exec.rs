@@ -18,6 +18,30 @@ use super::{locked, IoKind, IsolatedError, Lease, Refusal};
 /// it waits out the step budget (cheap: one lock + map lookup).
 const ACQUIRE_POLL: Duration = Duration::from_millis(25);
 
+/// The least budget a dispatch must still have to be worth a worker
+/// (bug-sweep). `run_isolated` / `run_isolated_exclusive` share ONE budget
+/// between the slot wait and the op, and the acquire loop only returns at
+/// its deadline when the pool never freed up -- leaving `remaining` at ~0.
+/// Dispatching on that spawned a worker whose `timeout(≈0)` expired at
+/// once: a spurious `TimedOut`, a QUARANTINED key and backoff growth while
+/// the op was about to run (or running with nobody waiting). Below the
+/// floor the dispatch is refused instead -- the retryable `Saturated`
+/// shape, never a quarantine; `Stage::run` refuses a zero budget the same
+/// way.
+pub(crate) const MIN_DISPATCH_BUDGET: Duration = Duration::from_millis(250);
+
+/// What is left of the step budget for the op itself, or the retryable
+/// `Saturated` refusal ("nothing dispatched") when the slot wait consumed
+/// it: no worker is spawned, nothing is quarantined, and the caller's
+/// lease drops with the early return (the key is free). Pure.
+fn budget_left(remaining: Duration) -> Result<Duration, IsolatedError> {
+    if remaining < MIN_DISPATCH_BUDGET {
+        Err(IsolatedError::Refused(Refusal::Saturated))
+    } else {
+        Ok(remaining)
+    }
+}
+
 /// Lease `key` for `pool`, waiting at most `max_wait` for a slot when the
 /// key merely CONTENDS or its pool is saturated (a healthy burst frees up
 /// in well under a second; no spurious Pending). A QUARANTINED key is
@@ -141,7 +165,7 @@ where
 {
     let deadline = Instant::now() + wait;
     let lease = acquire_exclusive_within(key, pool, wait).await?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = budget_left(deadline.saturating_duration_since(Instant::now()))?;
     run_leased(&lease, remaining, op).await
 }
 
@@ -159,6 +183,6 @@ where
 {
     let deadline = Instant::now() + wait;
     let lease = acquire_within(key, pool, wait).await?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = budget_left(deadline.saturating_duration_since(Instant::now()))?;
     run_leased(&lease, remaining, op).await
 }

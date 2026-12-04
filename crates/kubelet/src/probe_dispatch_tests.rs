@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::probes::{ProbeStatus, Tracker};
+use crate::probes::{ProbeDecl, ProbeStatus, Tracker};
 
 /// One-second-timeout probe with threshold 1 (so a single outcome decides).
 pub(super) fn fast_spec(handler: ProbeHandler) -> ProbeSpec {
@@ -263,4 +263,197 @@ async fn a_short_budget_leaves_a_slow_probe_in_flight_for_the_next_pass() {
     d.drain(&mut probes, 510);
     assert_eq!(d.in_flight(), 0);
     assert_eq!(tracker(&mut probes).status, ProbeStatus::Success);
+}
+
+// --- Startup gate + latch (bug sweep) ---------------------------------------------
+
+fn kind_key(kind: ProbeKind) -> ProbeKey {
+    ProbeKey {
+        pod_key: "ns/p".into(),
+        uid: "u1".into(),
+        container: "c0".into(),
+        kind,
+        container_id: "cid-1".into(),
+    }
+}
+
+fn kind_tracker(probes: &mut PodProbeState, kind: ProbeKind) -> Tracker {
+    probes.entry("ns/p", "c0").tracker(kind).clone()
+}
+
+/// The gate itself: liveness/readiness are held while a DECLARED startup
+/// probe has not Succeeded (no tracker yet, Unknown or Failure); startup is
+/// dispatched exactly then and never again after Success. An undeclared
+/// startup probe gates nothing.
+#[test]
+fn startup_gate_holds_liveness_and_readiness_until_startup_succeeds() {
+    let spec = fast_spec(ProbeHandler::Invalid("x".into()));
+    let mut state = ContainerProbeState::default();
+    // Declared, no tracker yet (the first pass): startup is due, the rest wait.
+    assert!(dispatchable(&state, ProbeKind::Startup, true));
+    assert!(!dispatchable(&state, ProbeKind::Liveness, true));
+    assert!(!dispatchable(&state, ProbeKind::Readiness, true));
+    // Undeclared: nothing is gated, and a Startup kind is never dispatched.
+    assert!(dispatchable(&state, ProbeKind::Liveness, false));
+    assert!(dispatchable(&state, ProbeKind::Readiness, false));
+    assert!(!dispatchable(&state, ProbeKind::Startup, false));
+
+    // Startup FAILS (threshold 1): the gate stays shut, startup keeps trying.
+    state.tracker(ProbeKind::Startup).observe(false, 100, &spec);
+    assert_eq!(
+        state.tracker(ProbeKind::Startup).status,
+        ProbeStatus::Failure
+    );
+    assert!(!dispatchable(&state, ProbeKind::Liveness, true));
+    assert!(!dispatchable(&state, ProbeKind::Readiness, true));
+    assert!(dispatchable(&state, ProbeKind::Startup, true));
+    assert!(!state.liveness_failed(), "a startup Failure never restarts");
+
+    // Startup SUCCEEDS: done for this incarnation, the other kinds flow.
+    state.tracker(ProbeKind::Startup).observe(true, 110, &spec);
+    assert!(state.is_startup_ok(true));
+    assert!(
+        !dispatchable(&state, ProbeKind::Startup, true),
+        "no startup dispatch after Success"
+    );
+    assert!(dispatchable(&state, ProbeKind::Liveness, true));
+    assert!(dispatchable(&state, ProbeKind::Readiness, true));
+}
+
+/// The restart hazard, tracker level: a slow-starting app under a DECLARED
+/// startup probe with a failing liveness endpoint. Before the gate, liveness
+/// ran from container start and reached Failure while startup was still
+/// pending -- `liveness_failed` fired the instant startup passed. Now the
+/// gated kinds are never armed behind the gate (no tracker, no failure
+/// recorded), so the final condition is never `liveness_failed` on account
+/// of the slow start; the liveness probe starts FRESH once startup passed.
+#[test]
+fn a_failing_liveness_probe_is_not_dispatched_behind_the_startup_gate() {
+    let spec = fast_spec(ProbeHandler::Invalid("x".into()));
+    let mut probes = tracked("cid-1", 0);
+    // Pass 1 (startup pending): the runner's loop arms only what the gate lets through.
+    for kind in [
+        ProbeKind::Startup,
+        ProbeKind::Readiness,
+        ProbeKind::Liveness,
+    ] {
+        let state = probes.entry("ns/p", "c0");
+        if !dispatchable(state, kind, true) {
+            continue;
+        }
+        state.tracker(kind).arm(100, &spec);
+    }
+    assert!(probes.has_tracker("ns/p", "c0", ProbeKind::Startup));
+    assert!(!probes.has_tracker("ns/p", "c0", ProbeKind::Liveness));
+    assert!(!probes.has_tracker("ns/p", "c0", ProbeKind::Readiness));
+
+    // The app is slow to come up: startup FAILS (threshold 1 -> Failure).
+    let mut d = ProbeDispatcher::default();
+    let seq = inject(
+        &mut d,
+        kind_key(ProbeKind::Startup),
+        0,
+        &spec,
+        Duration::ZERO,
+    );
+    d.tx.send(result(kind_key(ProbeKind::Startup), seq, false))
+        .unwrap();
+    d.drain(&mut probes, 100);
+    assert_eq!(
+        kind_tracker(&mut probes, ProbeKind::Startup).status,
+        ProbeStatus::Failure
+    );
+    assert!(
+        !probes.liveness_failed("ns/p", "c0"),
+        "a startup Failure never restarts"
+    );
+    assert!(!probes.is_ready("ns/p", "c0", ProbeDecl::new(true, true)));
+
+    // ...then SUCCEEDS: the liveness probe is armed NOW, Unknown, no restart.
+    let seq = inject(
+        &mut d,
+        kind_key(ProbeKind::Startup),
+        0,
+        &spec,
+        Duration::ZERO,
+    );
+    d.tx.send(result(kind_key(ProbeKind::Startup), seq, true))
+        .unwrap();
+    d.drain(&mut probes, 110);
+    assert!(probes.is_startup_ok("ns/p", "c0", true));
+    let state = probes.entry("ns/p", "c0");
+    assert!(!dispatchable(state, ProbeKind::Startup, true));
+    assert!(dispatchable(state, ProbeKind::Liveness, true));
+    state.tracker(ProbeKind::Liveness).arm(110, &spec);
+    assert_eq!(
+        kind_tracker(&mut probes, ProbeKind::Liveness).status,
+        ProbeStatus::Unknown
+    );
+    assert!(
+        !probes.liveness_failed("ns/p", "c0"),
+        "no restart the instant startup passes: the liveness tracker is fresh"
+    );
+}
+
+/// The latch: a Startup dispatch that raced the Success fold lands late as a
+/// Failure -- consumed, never observed (the tracker keeps its Success, no
+/// Unknown downgrade of the pod, `liveness_failed` stays possible). The
+/// same for a dispatch declared failed by expiry after the Success.
+#[test]
+fn a_late_startup_failure_after_success_is_ignored_by_fold_and_expiry() {
+    let spec = fast_spec(ProbeHandler::Invalid("x".into()));
+    let mut probes = tracked("cid-1", 0);
+    let mut d = ProbeDispatcher::default();
+    // The Success that closed the gate.
+    let seq = inject(
+        &mut d,
+        kind_key(ProbeKind::Startup),
+        0,
+        &spec,
+        Duration::ZERO,
+    );
+    d.tx.send(result(kind_key(ProbeKind::Startup), seq, true))
+        .unwrap();
+    d.drain(&mut probes, 100);
+    assert_eq!(
+        kind_tracker(&mut probes, ProbeKind::Startup).status,
+        ProbeStatus::Success
+    );
+    assert!(probes.is_startup_ok("ns/p", "c0", true));
+
+    // A late Failure of a dispatch that raced the Success...
+    let seq = inject(
+        &mut d,
+        kind_key(ProbeKind::Startup),
+        0,
+        &spec,
+        Duration::ZERO,
+    );
+    d.tx.send(result(kind_key(ProbeKind::Startup), seq, false))
+        .unwrap();
+    d.drain(&mut probes, 101);
+    assert_eq!(d.in_flight(), 0, "consumed");
+    let t = kind_tracker(&mut probes, ProbeKind::Startup);
+    assert_eq!(t.status, ProbeStatus::Success, "no Unknown downgrade");
+    assert_eq!(t.consecutive_failures, 0, "never observed");
+    assert_eq!(t.next_probe_at, Some(110), "the Success's schedule stands");
+
+    // ...and an overdue one that expiry would otherwise declare failed.
+    inject(
+        &mut d,
+        kind_key(ProbeKind::Startup),
+        0,
+        &spec,
+        Duration::from_secs(5),
+    );
+    d.expire(&mut probes, 102);
+    assert_eq!(d.in_flight(), 0, "forgotten");
+    assert_eq!(
+        kind_tracker(&mut probes, ProbeKind::Startup).status,
+        ProbeStatus::Success
+    );
+    assert!(
+        probes.is_startup_ok("ns/p", "c0", true),
+        "still Ready-eligible"
+    );
 }

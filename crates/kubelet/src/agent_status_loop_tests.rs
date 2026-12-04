@@ -24,9 +24,14 @@ const NODE: &str = "node-1";
 
 /// A bound record of `default/ag-1` on this node, `uid` + `phase` given.
 fn record(uid: &str, phase: &str) -> AgentRecord {
+    record_with_prompt(uid, phase, "do it")
+}
+
+/// [`record`] with an explicit `spec.prompt` (the empty-prompt fast-fail).
+fn record_with_prompt(uid: &str, phase: &str, prompt: &str) -> AgentRecord {
     let raw = json!({
         "metadata": {"name": "ag-1", "namespace": "default", "uid": uid},
-        "spec": {"prompt": "do it", "nodeName": NODE},
+        "spec": {"prompt": prompt, "nodeName": NODE},
         "status": {"phase": phase}
     });
     AgentRecord {
@@ -315,5 +320,137 @@ async fn legacy_attempt_has_nothing_to_patch_when_the_agent_was_deleted() {
     let live = api.live().await;
     assert_eq!(live.gets, 1, "one re-read, then gone");
     assert!(live.patches.is_empty());
+    drop(tx);
+}
+
+// --- Stale non-Pending claim forgotten at attempt start ---------------------------
+
+/// The deterministic `Running` body `run_attempt` writes (agent_exec.rs).
+fn running_body() -> Value {
+    objs::status_patch(
+        objs::PHASE_RUNNING,
+        &[objs::condition(
+            objs::COND_READY,
+            "True",
+            "Executing",
+            "runner started",
+        )],
+    )
+}
+
+/// A stand-in runner that records it was started AND exits 0 (the
+/// `agent_no_overlap_tests` shape): the shell-builtin redirect needs no
+/// PATH -- the runner's PATH is `<workspace>/tools` only, so an external
+/// `touch` would exit 127 and masquerade as a RunnerFailed.
+fn recording_runner(dir: &Path, tag: &str) -> (PathBuf, PathBuf) {
+    let runner = dir.join(format!("{tag}.sh"));
+    let marker = dir.join(format!("{tag}.started"));
+    std::fs::write(&runner, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&runner, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    (runner, marker)
+}
+
+/// A previous attempt's terminal `EmptyPrompt` body is still cached while
+/// the live object reads Pending again (user reset / cancelled attempt):
+/// the dedupe used to answer `Deduped` for the early Failed verdict BEFORE
+/// any GET, so the live object stayed Pending while `backoff.remove` saw a
+/// terminal outcome -- a re-attempt every scan, forever. The attempt now
+/// forgets the stale claim first: the verdict is a real fenced PATCH.
+#[tokio::test]
+async fn attempt_start_forgets_a_stale_terminal_claim_so_the_first_verdict_lands() {
+    let api = fake_agent_api(Live {
+        object: Some(Live::agent("ag-1", "uid-1", objs::PHASE_PENDING)),
+        rv: 2,
+        ..Live::default()
+    })
+    .await;
+    let dir = temp_dir("stale-terminal");
+    let (runner, marker) = marker_runner(&dir, "runner");
+    let cfg = legacy_cfg(dir, runner);
+    let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
+    let rec = record_with_prompt("uid-1", objs::PHASE_PENDING, "   ");
+    let stale = objs::status_patch(
+        objs::PHASE_FAILED,
+        &[fail_cond(
+            "EmptyPrompt",
+            "spec.prompt is empty; nothing to execute",
+        )],
+    );
+    written
+        .lock()
+        .await
+        .insert(dedupe_id(&rec.view), stale.clone());
+    let (tx, mut rx) = watch::channel(true);
+
+    let Some((phase, cond)) = run_attempt(&api.client(), &cfg, &written, &rec, &mut rx).await
+    else {
+        panic!("the empty-prompt verdict must be observable");
+    };
+    assert_eq!(phase, objs::PHASE_FAILED);
+    assert_eq!(cond["reason"], json!("EmptyPrompt"));
+    // Exactly what `execute_one` does with the verdict -- a REAL write.
+    let outcome = patch_if_changed(
+        &api.client(),
+        &written,
+        &rec.view,
+        &objs::status_patch(phase, &[cond]),
+    )
+    .await;
+    assert_eq!(outcome, PatchOutcome::Applied, "not silenced as Deduped");
+    let live = api.live().await;
+    assert_eq!(live.patches.len(), 1, "exactly one fenced PATCH");
+    assert_eq!(
+        live.patches[0]["status"], stale["status"],
+        "the very status that was stale a moment ago"
+    );
+    assert_eq!(
+        objs::phase_of(live.object.as_ref().unwrap()),
+        objs::PHASE_FAILED,
+        "live ends Failed"
+    );
+    assert!(!marker.exists(), "no execution for an empty prompt");
+    drop(tx);
+}
+
+/// Same hazard on the Running gate (the `agent_no_overlap_tests`
+/// Running-first shape): a previous attempt's `Running` echo is cached
+/// while the live object reads Pending. The gate used to answer `Deduped`
+/// -> `is_confirmed()` -> the runner spawned on an UNCONFIRMED status.
+/// Now the attempt's FIRST patch is the Running write.
+#[tokio::test]
+async fn attempt_start_forgets_a_stale_running_claim_so_running_is_really_written() {
+    let api = fake_agent_api(Live {
+        object: Some(Live::agent("ag-1", "uid-1", objs::PHASE_PENDING)),
+        rv: 2,
+        ..Live::default()
+    })
+    .await;
+    let dir = temp_dir("stale-running");
+    let (runner, marker) = recording_runner(&dir, "runner");
+    let cfg = legacy_cfg(dir, runner);
+    let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
+    let rec = record("uid-1", objs::PHASE_PENDING);
+    written
+        .lock()
+        .await
+        .insert(dedupe_id(&rec.view), running_body());
+    let (tx, mut rx) = watch::channel(true);
+
+    let outcome = run_attempt(&api.client(), &cfg, &written, &rec, &mut rx).await;
+
+    let patches = api.live().await.patches;
+    assert_eq!(
+        patches[0]["status"]["phase"],
+        json!(objs::PHASE_RUNNING),
+        "the attempt wrote Running first: {patches:?}"
+    );
+    assert!(
+        marker.exists(),
+        "the runner started on a confirmed Running status"
+    );
+    assert!(
+        matches!(outcome, Some((phase, _)) if phase == objs::PHASE_SUCCEEDED),
+        "the stand-in runner exits 0: {outcome:?}"
+    );
     drop(tx);
 }

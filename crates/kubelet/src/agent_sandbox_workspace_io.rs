@@ -36,6 +36,11 @@
 //!   step budget and is then refused ([`Refusal::Saturated`]), never
 //!   queued. A wedged workspace therefore can never block local staging,
 //!   and one NFS can never take the whole workspace pool ([`MAX_PER_KEY`]).
+//! * The one-call forms share ONE budget between the slot wait and the op:
+//!   when the wait leaves less than the dispatch floor
+//!   (`exec::MIN_DISPATCH_BUDGET`, re-exported for the tests), the dispatch
+//!   is refused the same way (`Saturated`, retryable) instead of spawning
+//!   a worker under a `timeout(≈0)` -- nothing ran, nothing is quarantined.
 //! * The worker carries PATHS and policy bytes only -- never the broker
 //!   config/credential or an attempt token. The async side owns the
 //!   cleanup: on a timeout the caller tears the attempt down (broker
@@ -62,6 +67,10 @@ mod kind;
 #[path = "agent_sandbox_workspace_io_exec.rs"]
 mod exec;
 
+/// The dispatch floor is an `exec` implementation detail; only the tests
+/// name it (to pin that their sub-floor budgets really are sub-floor).
+#[cfg(test)]
+pub(crate) use exec::MIN_DISPATCH_BUDGET;
 pub(crate) use exec::{acquire_within, run_isolated, run_isolated_exclusive, run_leased};
 pub(crate) use kind::{IoKind, IsolatedError, Refusal};
 
