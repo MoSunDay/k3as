@@ -7,6 +7,71 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## Follow-up — bug-sweep 收口: apiserver/kubelet/controllers 四修复 + scripts/docs 门禁加固 + all-gates face (2332/0; golden 75/0; probe 6/0; sandbox 38/0; netpol SKIP) (非 sprint; 无 TODO 状态变化; 2026-12-04)
+
+**Goal:** 收口本轮 bug-sweep: 评审范围 `24a79ee..8360693` 的代码面与复审暴露的既有缺陷,
+按 apiserver / kubelet / controllers / scripts-docs 四个区域落 4 个修复提交
+(`f08e25c` / `0854a26` / `4e17de9` / `eea3233`), 并以 HEAD (`eea3233`) 重跑全门禁登记
+可审计证据。无新 TODO、无 Q 语义变化; 仅缺陷修复与测试/文档加固。
+
+**apiserver (`f08e25c`):** tunnel `next()` 的 dry-run guard 移到 auth 之后、seat 取用之前,
+dryRun long-poll 不再消费 park seat; `propagationPolicy` 按
+`{Background, Foreground, Orphan}` 校验 (fail-closed, 非法值 400 InvalidValue), 且仅在未给
+policy 时把 `?orphanDependents=true|false` 映射为 `Orphan|Background`; Namespace finalizer
+在 POST/SSA/PUT/PATCH 全路径由服务端持有; `tunnel_registry` 的 pending entry 在发送失败时
+不再泄漏; 非 orphan 软删除会剥离陈旧 `ORPHAN` annotation; `nodes/status` PUT 对显式
+`resourceVersion` 作为 CAS 前置条件 (缺省仍走 read-revision CAS)。
+
+**kubelet (`0854a26`):** Agent attempt 启动时遗忘陈旧的 non-Pending dedupe claim, 首个
+verdict/Running 写入得以落地 (修复静默重试循环, 以及 live 读仍为 Pending 时 broker/engine
+已启动); 沙箱 workspace IO pool 增加 250 ms `MIN_DISPATCH_BUDGET` 下限 —— 低于下限的 op 以
+`Saturated` 拒绝并释放 key, 不 spawn worker、不进入 quarantine/backoff; probe startup gating:
+Liveness/Readiness 被声明的 Startup probe 阻挡至其 `Succeeds`, Startup 在 `Success` 后停止
+派发, Success 之后到达的迟到 Startup 结果被 latch 掉 (修复慢启动即时重启与
+Unknown/NotReady 降级); Agent 沙箱的陈旧 engine socket 检测改用 `UnixStream::connect`
+探测而非 `.exists()`。
+
+**controllers (`4e17de9`):** GC sweep 遇到单 kind LIST 错误继续执行 (首个错误记录,
+backstop 日志 debug→warn, 不 prune); `runner_worker` 把内层 reconcile handle 包进
+`AbortOnDrop`, abort worker 时取消在途 reconcile 而非将其 detach (消除每 key 双 reconcile)。
+
+**scripts/docs (`eea3233`):** `release-verify.sh` 暴露 malformed `link_repos.lock` 记录
+(`parse_lock` 失败不再被 `mapfile` 吞掉; 计数交叉校验; `--skip-build` 下空 lock sha 记为
+null); `netpol-e2e.sh` 增加 live init-pro agent/server `pgrep` 门并 drain 重复的 FORWARD
+jump; Dockerfile 设置 `RUSTUP_TOOLCHAIN=1.89.0`, 使离线构建遵守 toolchain pin
+(`rust-toolchain.toml` 的 `channel="stable"` 否则会强制 rustup 下载); 两份 README quickstart
+补 `--bind-address 0.0.0.0`, 让发布的 `-p 6443:6443` 真正可达; `delivery-e2e` server log
+写入 `$TMP`; `sandbox-e2e` 的 `no_leftovers` 调用点以 `|| true` 继续走到 summary。
+
+**门禁证据 (HEAD `eea3233`, 2026-12-04):**
+- `cargo build --workspace --locked`: **PASS**, exit 0.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS**, exit 0, zero warnings.
+- `cargo test --workspace --locked`: **2332 passed / 0 failed** (119 result lines, 0 ignored,
+  exit 0; 与 slices 基线一致)。
+- `scripts/multicall-selftest.sh`: **14/14 OK**, exit 0 (12 aliases + `engine-run --help` +
+  unknown→help)。
+- `scripts/golden-conformance.sh`: **75 passed / 0 failed**, exit 0,
+  `ALL golden conformance checks passed`。首跑 G23 extender placement 一次 FAIL (74/1, exit 1;
+  suite 自清理, 证据文件不可回读), 立即复跑同二进制全绿; G23 的 extender 启动/排位窗口
+  属前条目已登记的负载敏感族, 本条以复跑绿面为准。
+- `scripts/probe-e2e.sh`: **6 passed / 0 failed**, exit 0; P1-P5 全部 OK (startup gate 断言
+  通过)。宿主 cni0 `10.244.0.1/24` 复用 `10.244.0.0/16`; 外来 init-pro agent (`/root/k3as-d`,
+  PID 2438, cluster-cidr `10.244.0.0/16`) 全程未触碰并保持存活。
+- `scripts/sandbox-e2e.sh`: **38 passed / 0 failed**, exit 0; SA1-SA9h 全部 OK, 所有
+  `no_leftovers` 调用点均走到 summary (`|| true` 生效), summary 正常打印。
+- `scripts/netpol-e2e.sh`: **SKIP, exit 0** —— `SKIP netpol-e2e: host cni0 holds 10.244.0.1 -
+  stale CNI state from another cluster`; 外来 agent 的 netpol chains / iptables / netns /
+  filesystem 均未触碰。
+- `scripts/release-verify.sh`: `--skip-build --bin target/debug/init-pro --manifest /tmp/...`
+  register **PASS**, 随后 `--verify` **PASS**, 均 exit 0; manifest 已清理, 未留 repo 产物;
+  binary sha256 `2013bf99a0b6d5878599b0b609f5c5728b12efd6e1b8f87e99b1ca77c4f6ca17`,
+  size `1,040,368,664 B`, version `0.2.0`, git `v0.3.0-trial-4-geea3233`。
+- Dockerfile offline toolchain check: 本轮不重跑, 沿用 scripts slice 的 bind-mount +
+  `RUSTUP_TOOLCHAIN=1.89.0` 验证 **PASS**。
+
+**异常记录:** 除 golden 首跑 G23 的一次瞬态 FAIL (立即复跑 PASS 75/0) 外无意外 FAIL;
+netpol 的 SKIP 是预期结果 (宿主 stale cni0), 外来 agent 全程存活。
+
 ## Follow-up — 试用收口 (trial-closure): B0 证据/口径收口 + B1 试用加固: 动态 canary 翻回/过渡 e2e (DL12/DL13) + release-verify 注册门 + Dockerfile/License 收口 + TLC-8 README 真相对齐 + Q67/Q68 试用口径三件套 + all-gates face (2308/0; golden 97 OK; 46 suites / 321 cases) (非 sprint; T3.4 abandoned (user-adjudicated, Q67); 试用姿态 v0.3.0-trial) (2026-12-02)
 
 **Goal:** 登记 v0.3.0-trial 收尾批次 (B0 证据/口径 + B1 试用加固), 冻结试用姿态:
