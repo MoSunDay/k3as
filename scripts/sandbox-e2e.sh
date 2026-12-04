@@ -366,6 +366,9 @@ poll() {
 
 # no_leftovers LABEL DATADIR NAME: after 2 s teardown grace the attempt name
 # prefix has NO engine process, cgroup dir, or sockets (four-way AS4 face).
+# A leak is counted through `bad` and returns 1; call sites append `|| true`
+# so the first leak never aborts the suite under `set -e` (the summary at the
+# end still reports it and the run still exits 1).
 no_leftovers() {
   local label="$1" dd="$2" name="$3"
   sleep 2
@@ -441,7 +444,7 @@ if poll sa3-socket 40 Succeeded Completed; then
   else
     bad "SA3  env lacks the in-container broker endpoint: $(tr '\n' '|' < "$A1/agent-ws/sa3-socket/reports/sa3-env.txt" 2>/dev/null)"
   fi
-  no_leftovers SA3 "$A1" sa3-socket
+  no_leftovers SA3 "$A1" sa3-socket || true
 else
   bad "SA3  sa3-socket never Completed (POST $CODE)"
 fi
@@ -463,14 +466,14 @@ if poll sa4-kids 40 Succeeded Completed; then
   else
     ok "SA4b orphan sleep descendants reaped by the attempt teardown"
   fi
-  no_leftovers SA4b "$A2" sa4-kids
+  no_leftovers SA4b "$A2" sa4-kids || true
 else
   bad "SA4b run missing (POST $CODE)"
 fi
 CODE="$(post sa4-hang sbx-a2 sa4-hang || echo 000)"
 if poll sa4-hang 40 Failed ExecTimeout; then
   ok "SA4c hung runner (60 s) killed at the 5 s budget -> Failed/ExecTimeout"
-  no_leftovers SA4c "$A2" sa4-hang
+  no_leftovers SA4c "$A2" sa4-hang || true
 else
   bad "SA4c no ExecTimeout (POST $CODE)"
 fi
@@ -484,7 +487,7 @@ if poll sa4-cancel 40 Running; then
   done
   if [[ "$GONE" == "1" ]]; then
     ok "SA4d delete mid-run removed the object"
-    no_leftovers SA4d "$A1" sa4-cancel
+    no_leftovers SA4d "$A1" sa4-cancel || true
   else
     bad "SA4d object survived DELETE"
   fi
@@ -643,7 +646,7 @@ if grep -q "session sa9-chat-" "$TMP/obs-sa9-chat.json" 2>/dev/null; then
 else
   bad "SA9f no session id in the Completed message: $(grep -o '"message":"[^"]*"' "$TMP/obs-sa9-chat.json" 2>/dev/null | head -1)"
 fi
-no_leftovers SA9a "$A5" sa9-chat
+no_leftovers SA9a "$A5" sa9-chat || true
 CODE="$(post sa9-widen sbx-a5 sa9-widen ",\"policy\":{\"providerOperations\":[\"embeddings\"]}$SBX9" || echo 000)"
 if poll sa9-widen 40 Failed PolicyViolation && grep -q "policies may only narrow" "$TMP/obs-sa9-widen.json"; then
   ok "SA9b providerOperations [embeddings] widens the operator ops -> Failed/PolicyViolation (policies may only narrow)"
@@ -659,7 +662,7 @@ if poll sa9-narrow 120 Failed RunnerFailed && grep -q "exit 7" "$TMP/obs-sa9-nar
 else
   bad "SA9c narrowing to [] did not fail closed before egress (POST $CODE; provider lines $P9_BEFORE -> $P9_AFTER)"
 fi
-no_leftovers SA9c "$A5" sa9-narrow
+no_leftovers SA9c "$A5" sa9-narrow || true
 CODE="$(post sa9-raw sbx-a5 sa9-raw "$SBX9" || echo 000)"
 SOCK9=""; for _ in $(seq 1 240); do
   SOCK9="$(ls "$A5"/run/agent-broker/sa9-raw-*.sock 2>/dev/null | head -1 || true)"
@@ -690,7 +693,7 @@ if poll sa9-raw 120 Succeeded Completed; then
 else
   bad "SA9g sa9-raw never Completed (POST $CODE)"
 fi
-no_leftovers SA9d "$A5" sa9-raw
+no_leftovers SA9d "$A5" sa9-raw || true
 S9=0
 grep -rq "canary" "$A5/agent-ws/sa9-chat" "$A5/agent-ws/sa9-raw" 2>/dev/null && { bad "SA9e canary leaked into a sa9 workspace"; S9=1; }
 grep -rq "canary" "$A5/run/engine/" 2>/dev/null && { bad "SA9e canary leaked into an engine log"; S9=1; }
@@ -753,7 +756,7 @@ if poll sa9h-nobroker 60 Failed RunnerFailed && grep -q "exit 7" "$TMP/obs-sa9h-
 else
   bad "SA9h in-sandbox fail-closed broken (POST $CODE; $(grep -o '"reason":"[^"]*","message":"[^"]*"' "$TMP/obs-sa9h-nobroker.json" 2>/dev/null | head -c 300))"
 fi
-no_leftovers SA9h "$A6" sa9h-nobroker
+no_leftovers SA9h "$A6" sa9h-nobroker || true
 
 # --- summary -------------------------------------------------------------------
 echo; echo "sandbox e2e: $PASS passed, $FAIL failed"

@@ -189,7 +189,9 @@ e2e 套件**，外加一个独立的 **`INIT_PRO_EMBED=1` 打包作业**
 
 ```bash
 docker build -t init-pro .                 # 加 --build-arg EMBED=1 以内嵌 peer
-docker run --rm -p 6443:6443 init-pro server
+# 对外暴露始终是显式的运维覆盖（authn/TLS 为 opt-in，Q47/T5.5）：镜像缺省 CMD
+# 只绑 loopback，必须显式传 --bind-address 0.0.0.0，-p 6443:6443 才会生效。
+docker run --rm -p 6443:6443 init-pro server --bind-address 0.0.0.0
 ```
 
 ---
