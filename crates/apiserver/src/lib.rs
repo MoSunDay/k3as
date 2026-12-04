@@ -92,6 +92,13 @@ mod service_ip;
 mod tunnel_http;
 mod tunnel_registry;
 mod tunnel_wire;
+// T4.5 (Q65): the registry's unit tests live beside `tunnel_registry.rs`
+// (file-size cap; the `authz_tests` / `service_ip_tests` precedent) --
+// park-credential state machine vs. relay handoff, split by responsibility.
+#[cfg(test)]
+mod tunnel_registry_tests;
+#[cfg(test)]
+mod tunnel_relay_tests;
 pub use tunnel_registry::LONG_POLL_TIMEOUT;
 // S53 / Q65 (review P1-③): `RegisterAck` joins the re-exports because the
 // node-side dialer parses the register ack (park credential) with the

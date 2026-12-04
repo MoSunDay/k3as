@@ -250,7 +250,28 @@ async fn status_write_conflicts_surface_as_409() {
         .await
         .unwrap();
 
-    // ...but the subresource re-reads before CAS, so its write still lands.
+    // ...but the subresource re-reads before CAS, so the write of a caller
+    // WITHOUT a precondition (the in-tree status stubs carry no RV) still
+    // lands -- and the competing label survives (only `.status` is written).
+    let mut stub = first.clone();
+    stub["metadata"]
+        .as_object_mut()
+        .expect("metadata object")
+        .remove("resourceVersion");
+    let (code, body) = send(
+        "PUT",
+        "/api/v1/nodes/worker-5/status",
+        Some("application/json"),
+        stub,
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "body: {body}");
+    assert_eq!(body["metadata"]["labels"]["raced"], "yes");
+
+    // A body that ECHOES the earlier projected RV states a precondition
+    // (review fix, the `put_pod_status` rule): stale against the live
+    // revision -> the exact storage 409, zero writes.
     let (code, body) = send(
         "PUT",
         "/api/v1/nodes/worker-5/status",
@@ -259,8 +280,8 @@ async fn status_write_conflicts_surface_as_409() {
         store,
     )
     .await;
-    assert_eq!(code, StatusCode::OK, "body: {body}");
-    assert_eq!(body["metadata"]["labels"]["raced"], "yes");
+    assert_eq!(code, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(body["reason"], "Conflict", "{body}");
 }
 
 #[tokio::test]
@@ -344,4 +365,104 @@ async fn status_patch_drops_metadata_spec_and_type_meta_edits() {
     assert_eq!(body["metadata"]["labels"]["smuggled"], "yes");
     assert_eq!(body["metadata"]["annotations"]["x"], "y");
     assert_eq!(body["spec"]["providerID"], "evil://smuggled");
+}
+
+/// `status.phase` of the RAW stored blob (no RV projection).
+async fn stored_phase(store: &EmbeddedStorage, name: &str) -> Value {
+    store
+        .get(&storage::Key::new("", "nodes", "", name))
+        .await
+        .unwrap()
+        .unwrap()
+        .value["status"]["phase"]
+        .clone()
+}
+
+/// Review fix: an explicit `metadata.resourceVersion` on `PUT nodes/status`
+/// is a precondition (the `put_pod_status` rule, upstream status-write
+/// parity). It used to be silently ignored, so a stale status write landed
+/// on top of a newer one; a body WITHOUT one keeps the old behaviour (CAS
+/// on the revision just read) -- the in-tree status stubs carry none.
+#[tokio::test]
+async fn status_put_honours_the_caller_rv_precondition() {
+    let store = Arc::new(EmbeddedStorage::new());
+    let uri = "/api/v1/nodes/worker-rv/status";
+    create_node("worker-rv", store.clone()).await;
+    let (code, live) = send(
+        "PUT",
+        uri,
+        Some("application/json"),
+        json!({"status": {"phase": "Running"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{live}");
+    let rv = live["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Malformed RV: 400 Invalid before any read, zero writes.
+    let (code, resp) = send(
+        "PUT",
+        uri,
+        Some("application/json"),
+        json!({"status": {"phase": "Failed"},
+               "metadata": {"resourceVersion": "not-a-number"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["reason"], "Invalid", "{resp}");
+    assert_eq!(stored_phase(&store, "worker-rv").await, "Running");
+
+    // Stale RV: the exact storage 409 Conflict, zero writes.
+    let (code, resp) = send(
+        "PUT",
+        uri,
+        Some("application/json"),
+        json!({"status": {"phase": "Failed"},
+               "metadata": {"resourceVersion": "1"}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["reason"], "Conflict", "{resp}");
+    assert_eq!(stored_phase(&store, "worker-rv").await, "Running");
+
+    // Fresh RV: the precondition matches and the write lands.
+    let (code, resp) = send(
+        "PUT",
+        uri,
+        Some("application/json"),
+        json!({"status": {"phase": "Succeeded"},
+               "metadata": {"resourceVersion": rv}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["phase"], "Succeeded", "{resp}");
+    assert_eq!(stored_phase(&store, "worker-rv").await, "Succeeded");
+
+    // No RV (and the `""` / `null` zero values): no precondition -- the
+    // write is a CAS on the revision just read and lands as before.
+    for rv in [Value::Null, json!("")] {
+        let mut body = json!({"status": {"phase": "Idle"}});
+        if !rv.is_null() {
+            body["metadata"]["resourceVersion"] = rv;
+        }
+        let (code, resp) = send("PUT", uri, Some("application/json"), body, store.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{resp}");
+    }
+    // The literal `null` RV is "no precondition" too.
+    let (code, resp) = send(
+        "PUT",
+        uri,
+        Some("application/json"),
+        json!({"status": {"phase": "Idle"}, "metadata": {"resourceVersion": null}}),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{resp}");
+    assert_eq!(stored_phase(&store, "worker-rv").await, "Idle");
 }

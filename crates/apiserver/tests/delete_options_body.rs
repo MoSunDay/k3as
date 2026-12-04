@@ -330,6 +330,73 @@ async fn propagation_policy_and_dry_run_from_the_body() {
     );
 }
 
+/// Review fix: the `propagationPolicy` vocabulary is VALIDATED (an unknown
+/// value used to be read as "not Orphan" and took the default cascade) and
+/// the deprecated `?orphanDependents=` twin is honoured when no policy is
+/// given (`true` used to be never read -- a silent cascade). Malformed
+/// values answer `400 Invalid` BEFORE any read, from either transport.
+#[tokio::test]
+async fn propagation_policy_vocabulary_and_orphan_dependents_twin() {
+    let (backend, r) = fresh();
+    let path = seed_cm(&r, "do-policy", json!(["example.com/hold"])).await;
+    backend.reset(0, DeleteFault::Conflict);
+
+    // Unknown policy values (query AND body): 400 Invalid naming the set.
+    for query in ["propagationPolicy=orphan", "propagationPolicy=Bogus"] {
+        let (st, out) = delete_q(r.clone(), &path, query).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {out}");
+        assert_eq!(out["reason"], "Invalid", "{query}: {out}");
+        assert!(
+            out["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("must be one of Background, Foreground, Orphan")),
+            "{query}: {out}"
+        );
+    }
+    let (st, out) = delete_body(&r, &path, &json!({"propagationPolicy": "bogus"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+    assert_eq!(out["reason"], "Invalid", "{out}");
+    // A malformed twin is a 400 too (never a silently ignored option).
+    let (st, out) = delete_q(r.clone(), &path, "orphanDependents=yes").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+    assert_eq!(out["reason"], "Invalid", "{out}");
+    assert_eq!(
+        backend.counts(),
+        (0, 0, 0),
+        "every rejection precedes the read"
+    );
+
+    // The twin alone decides: `true` -> the Orphan marker rides the
+    // finalizer-gated soft-delete stamp (exactly like ?propagationPolicy=Orphan).
+    let (st, out) = delete_q(r.clone(), &path, "orphanDependents=true").await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert!(out["metadata"]["deletionTimestamp"].is_string(), "{out}");
+    assert_eq!(
+        out.pointer("/metadata/annotations")
+            .and_then(|a| a.get(MARKER)),
+        Some(&json!("Orphan")),
+        "{out}"
+    );
+
+    // An explicit policy wins over the twin: Foreground (simplified to
+    // Background by the delete loop) -> stamped, NO marker.
+    let path = seed_cm(&r, "do-policy-fg", json!(["example.com/hold"])).await;
+    let (st, out) = delete_q(
+        r.clone(),
+        &path,
+        "orphanDependents=true&propagationPolicy=Foreground",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert!(out["metadata"]["deletionTimestamp"].is_string(), "{out}");
+    assert!(
+        out.pointer("/metadata/annotations")
+            .and_then(|a| a.get(MARKER))
+            .is_none(),
+        "the policy wins over the twin: {out}"
+    );
+}
+
 #[tokio::test]
 async fn cluster_scoped_and_grouped_entries_accept_the_body() {
     let (backend, r) = fresh();

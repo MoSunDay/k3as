@@ -206,7 +206,8 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     }
     // Upstream apiserver parity (T3.1b, Q20): every Namespace is created with
     // the `kubernetes` finalizer so deletion is gated on the namespace
-    // controller draining all namespaced content first.
+    // controller draining all namespaced content first (the SAME
+    // membership-based injection re-runs on PUT / PATCH / SSA).
     if res.kind == "Namespace" {
         ensure_namespace_finalizer(&mut body);
     }
@@ -327,24 +328,39 @@ pub(crate) async fn do_list(st: &AppState, loc: &Loc, params: &ListParams) -> Re
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// Set `metadata.finalizers = ["kubernetes"]` when absent/empty (namespace
-/// creation; upstream injects this spec finalizer on every Namespace).
-fn ensure_namespace_finalizer(body: &mut Value) {
-    let already_set = body
-        .pointer("/metadata/finalizers")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if already_set {
-        return;
-    }
+/// The SERVER-OWNED Namespace finalizer (upstream injects it on every
+/// Namespace so deletion is gated on the namespace controller draining all
+/// namespaced content first). Re-added by every write path that can persist
+/// a Namespace -- POST here, PUT / PATCH in `item.rs`, SSA in `apply.rs`;
+/// the namespace controller clears it through the storage seam once the
+/// drain is complete, so a client omitting or removing it never
+/// short-circuits the drain.
+pub(crate) const NAMESPACE_FINALIZER: &str = "kubernetes";
+
+/// Membership-based: append [`NAMESPACE_FINALIZER`] when the
+/// `metadata.finalizers` list lacks it (absent / `null` / empty -> the
+/// list becomes `[kubernetes]`; a client's own finalizers are kept in
+/// order). Review fix: the old "non-empty list means done" test skipped
+/// the injection for a Namespace created with `["example.com/hold"]`.
+pub(crate) fn ensure_namespace_finalizer(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
     let meta = obj
         .entry("metadata")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if let Some(m) = meta.as_object_mut() {
-        m.insert("finalizers".into(), json!(["kubernetes"]));
+    let Some(m) = meta.as_object_mut() else {
+        return;
+    };
+    match m.get_mut("finalizers") {
+        Some(Value::Array(list)) => {
+            if !list.iter().any(|f| f.as_str() == Some(NAMESPACE_FINALIZER)) {
+                list.push(Value::String(NAMESPACE_FINALIZER.to_string()));
+            }
+        }
+        _ => {
+            m.insert("finalizers".into(), json!([NAMESPACE_FINALIZER]));
+        }
     }
 }
 

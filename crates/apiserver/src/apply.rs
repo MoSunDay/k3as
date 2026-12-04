@@ -302,6 +302,15 @@ pub(crate) async fn do_apply(
         }
     }
 
+    // The `kubernetes` finalizer is server-owned on a Namespace -- re-added
+    // on the SSA create AND update paths exactly like POST/PUT/PATCH
+    // (`collection::ensure_namespace_finalizer`): an apply that omits it,
+    // clears the list or stops managing it never skips the namespace
+    // controller's drain.
+    if res.kind == "Namespace" {
+        crate::collection::ensure_namespace_finalizer(&mut value);
+    }
+
     // Third-round review (P1): admission runs AGAIN on the FINAL merged
     // object. The early check above only sees the applied config; the merge
     // and the ownership prune act on the stored object, so a manager that

@@ -45,6 +45,13 @@ pub(crate) struct DeleteParams {
     /// graceful-termination timing, Q59).
     #[serde(default, rename = "gracePeriodSeconds")]
     pub grace_period_seconds: Option<String>,
+    /// `?orphanDependents=true|false` — the deprecated upstream twin of
+    /// `propagationPolicy` (review fix: it used to be never read, so
+    /// `?orphanDependents=true` silently cascaded). Parsed by
+    /// [`delete_orphan_dependents`]; applied ONLY when no
+    /// `propagationPolicy` was given (upstream lets the policy win).
+    #[serde(default, rename = "orphanDependents")]
+    pub orphan_dependents: Option<String>,
 }
 
 /// Upper bound on a client-asked `gracePeriodSeconds` (mirrors the
@@ -155,6 +162,28 @@ pub(crate) fn delete_grace_period(params: &DeleteParams) -> Result<Option<u64>, 
             })
             .and_then(bound_grace_period)
             .map(Some),
+    }
+}
+
+/// Parse `?orphanDependents=true|false` (upstream `v1.DeleteOptions.
+/// orphanDependents`, `*bool` -- deprecated in favour of
+/// `propagationPolicy` but still what older clients send). Review fix: the
+/// parameter used to be never read, so `?orphanDependents=true` silently
+/// cascaded. Strict wire typing: absent / empty = unspecified; the value
+/// must be a `bool` (`true` / `false`, case-insensitive); anything else is
+/// a `400 Invalid` BEFORE any read or write. The parsed value is applied
+/// ONLY when no `propagationPolicy` was given (upstream lets the policy
+/// win -- `item_delete_options::merge`).
+pub(crate) fn delete_orphan_dependents(params: &DeleteParams) -> Result<Option<bool>, String> {
+    match params.orphan_dependents.as_deref() {
+        None | Some("") => Ok(None),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(format!(
+                "orphanDependents: Invalid value: {raw:?}: must be true or false"
+            )),
+        },
     }
 }
 

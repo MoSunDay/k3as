@@ -9,7 +9,12 @@
 //! Semantics (upstream parity):
 //!  - node missing -> `404 nodes "<name>" not found`
 //!  - PUT body without a `.status` field -> `422 Invalid`
-//!  - concurrent writer between the read and the CAS -> `409 Conflict`.
+//!  - concurrent writer between the read and the CAS -> `409 Conflict`;
+//!  - PUT with an explicit `metadata.resourceVersion` (review fix, the
+//!    `put_pod_status` rule): the value must be the live revision -- stale
+//!    -> the exact storage `409 Conflict`, zero writes; a malformed value
+//!    -> `400 Invalid` before any read; `null` / `""` / absent -> no
+//!    precondition (the write stays a CAS on the revision just read).
 //!
 //! PATCH honours the standard content types (strategic-merge default,
 //! RFC 7386 merge, RFC 6902 json-patch; server-side-apply CTs ride the
@@ -81,6 +86,20 @@ pub(crate) async fn put_node_status(
         Ok(v) => v,
         Err(_) => return ApiError::BadRequest("invalid JSON".into()).into_response(),
     };
+    // Strict RV wire typing (the `put_pod_status` rule): a malformed
+    // `metadata.resourceVersion` is a `400 Invalid` BEFORE any read;
+    // `null` / `""` mean "no precondition".
+    let requested_rv = match resource_revision(&parsed) {
+        Ok(revision) => revision,
+        Err(message) => {
+            return ApiError::InvalidValue {
+                kind: NODE_STATUS_KIND.into(),
+                name: name.clone(),
+                message,
+            }
+            .into_response()
+        }
+    };
 
     let key = cluster_key("", "nodes", &name);
     let entry = match st.store.get(&key).await {
@@ -119,7 +138,29 @@ pub(crate) async fn put_node_status(
 
     // CAS on the revision just read, NOT the embedded resourceVersion:
     // written values are stored verbatim, so a stale embedded RV would 409
-    // forever after any client read-modify-write (T4.2 lesson).
+    // forever after any client read-modify-write (T1.2 lesson).
+    //
+    // Review fix: a caller that DOES carry an explicit
+    // `metadata.resourceVersion` states a precondition (the `put_pod_status`
+    // rule, upstream status-write parity) -- it must be the live revision,
+    // stale -> the exact storage `409 Conflict`, zero writes. Before, the
+    // value was silently ignored and a stale status write landed on top of
+    // a newer one. A body WITHOUT an RV (the in-tree flannel keeper's
+    // status stubs) is unchanged: CAS on the revision just read.
+    if let Some(expected) = requested_rv {
+        if expected != entry.mod_revision {
+            return storage_error(
+                storage::StorageError::Conflict {
+                    key: key.as_path(),
+                    expected: Some(expected),
+                    have: Some(entry.mod_revision),
+                },
+                NODE_STATUS_KIND,
+                &name,
+            )
+            .into_response();
+        }
+    }
     let cas_rev = Some(entry.mod_revision);
     let mut node = entry.value;
     node["status"] = new_status;
