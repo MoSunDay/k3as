@@ -174,7 +174,21 @@ pub async fn sweep(client: &Arc<dyn Client>, caches: &Arc<Caches>) -> Result<(),
     // at the end, and only an error-free (COMPLETE) pass may prune.
     let mut first_err: Option<ControllerError> = None;
     for (group, resource) in DEPENDENT_KINDS {
-        for obj in client.list(&KeyPrefix::new(group, resource, None)).await? {
+        // Same isolation PER KIND: a LIST failure skips THIS kind (nothing
+        // judged, nothing pruned) and fails the pass, but every other kind
+        // is still judged. A `?` here used to abort the whole sweep.
+        let listed = match client.list(&KeyPrefix::new(group, resource, None)).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::debug!(
+                    group, resource, error = %e,
+                    "gc: dependent LIST failed; kind skipped, the pass continues"
+                );
+                first_err.get_or_insert(e);
+                continue;
+            }
+        };
+        for obj in listed {
             let Some(owner) = controller_of(&obj) else {
                 continue; // not controlled: not GC-owned
             };
