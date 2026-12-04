@@ -596,7 +596,7 @@ pub(crate) fn spawn_set(
                 _ = gc_stop.cancelled() => return,
                 _ = tick.tick() => {
                     if let Err(e) = gc::sweep(&gc_client, &gc_caches).await {
-                        tracing::debug!(error = %e, "gc backstop sweep failed");
+                        tracing::warn!(error = %e, "gc backstop sweep failed");
                     }
                     // Orphan-vs-backstop ordering (Q20): a patch pass that
                     // ran out of its in-task attempts stays registered (the

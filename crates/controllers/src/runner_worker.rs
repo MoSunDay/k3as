@@ -8,10 +8,12 @@
 //! * [`spawn_gc_on_delete`] -- the fire-and-forget GC handoff on owner
 //!   DELETE events (Q20);
 //! * [`spawn_worker`] -- the worker loop: race `next()` against stop,
-//!   reconcile, then classify the error (benign not-found/already-exists,
-//!   Conflict -> rate-limited retry, anything else -> rate-limited
-//!   requeue); every per-kind config rides one [`WorkerConfig`] (Q34/Q36/
-//!   Q41/Q56) so the worker arity stays fixed;
+//!   reconcile (in a supervised task whose handle is abort-on-drop, so an
+//!   aborted worker cancels its reconcile instead of detaching it past the
+//!   term), then classify the error (benign not-found/already-exists,
+//!   Conflict -> rate-limited retry, anything else -> rate-limited requeue);
+//!   every per-kind config rides one [`WorkerConfig`] (Q34/Q36/Q41/Q56) so
+//!   the worker arity stays fixed;
 //! * the resync consts + [`reconcile_key`] -- the per-kind dispatch, where
 //!   self-terminating resyncs (`add_after`) keep time-driven controllers
 //!   (Deployment progress deadline, Workflow/CronWorkflow schedules)
@@ -98,6 +100,48 @@ pub(crate) struct WorkerConfig {
     pub(crate) pipeline: Arc<Option<pipeline::PipelineConfig>>,
 }
 
+/// A [`JoinHandle`] that ABORTS its task when dropped -- the `kill_on_drop`
+/// semantics the pipeline executor already relies on (T8.3, `executor.rs`),
+/// extended to the supervised reconcile. `runner::abort_set` (leadership
+/// hand-off / shutdown) aborts the WORKER while it is parked at `task.await`
+/// on the inner reconcile; dropping a bare `JoinHandle` DETACHES the task,
+/// so the reconcile kept running, `release_inflight` requeued its key and
+/// the next term's worker started a SECOND reconcile for it (double
+/// `docker build`, duplicate podCIDR allocation). With the wrapper the inner
+/// task is cancelled together with the worker that owns it, so a redelivered
+/// key is never reconciled twice. `Future`/`Deref` keep the `task.await`
+/// sites unchanged.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::ops::Deref for AbortOnDrop<T> {
+    type Target = JoinHandle<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for AbortOnDrop<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
 /// Worker loop for one queue. `WorkerConfig` carries every per-kind knob so
 /// the signature stays stable as controllers are added (Q34/Q36/Q41/Q56).
 pub(crate) fn spawn_worker(
@@ -128,8 +172,10 @@ pub(crate) fn spawn_worker(
             // reconciler used to kill this worker permanently (and with the
             // single-worker kinds -- NodeCidr, ServiceLb, Build -- the whole
             // controller silently died). Now the panic is contained, logged
-            // and the key requeued with backoff.
-            let task = {
+            // and the key requeued with backoff. The handle is abort-on-drop
+            // (`AbortOnDrop`): an aborted worker takes its reconcile with it
+            // instead of detaching it past the term.
+            let task = AbortOnDrop({
                 let client = client.clone();
                 let caches = caches.clone();
                 let queue = queue.clone();
@@ -139,7 +185,7 @@ pub(crate) fn spawn_worker(
                 tokio::spawn(async move {
                     reconcile_key(&client, &caches, &queue, kind, &cfg, &key, &now).await
                 })
-            };
+            });
             let outcome = match task.await {
                 Ok(outcome) => outcome,
                 Err(join) if join.is_panic() => {
