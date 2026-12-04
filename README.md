@@ -197,7 +197,10 @@ symlink installed:
 
 ```bash
 docker build -t init-pro .                 # add --build-arg EMBED=1 to bake peers
-docker run --rm -p 6443:6443 init-pro server
+# External exposure is ALWAYS an explicit operator override (authn/TLS are
+# opt-in, Q47/T5.5): the image's default CMD binds loopback only, so -p only
+# forwards once --bind-address 0.0.0.0 is passed explicitly.
+docker run --rm -p 6443:6443 init-pro server --bind-address 0.0.0.0
 ```
 
 ---

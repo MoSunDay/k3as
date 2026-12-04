@@ -19,8 +19,10 @@
 # Evidence feeds decision Q64 (fallback in-tree iptables data plane).
 #
 # SKIP semantics (Q25/G24 parity): without root, a vendored containerd
-# bundle, the cni tarball, /dev/net/tun, a C compiler, or iptables tools,
-# the suite prints a SKIP line and exits 0 - a missing build input is a
+# bundle, the cni tarball, /dev/net/tun, a C compiler, or iptables tools -
+# or with a foreign cni0 / a live init-pro agent/server on the host (its
+# netpol chains must never be wiped) - the suite prints a SKIP line and
+# exits 0 - a missing build input is a
 # configuration state, not a conformance break.
 set -euo pipefail
 
@@ -96,15 +98,30 @@ if [[ "$CNI0_PREEXISTS" == "1" ]]; then
   fi
 fi
 
+# The cni0 gate above only catches a foreign cluster on a non-default CIDR: a
+# live init-pro agent with the default 10.42.0.0/16 passes it, and the
+# pre-clean below would then wipe THAT agent's INIT-PRO-NPOL-* chains. Any
+# live init-pro agent/server on this host means the host is not ours - SKIP
+# before the first iptables mutation (still no output besides the SKIP line).
+# The pattern matches a real `<path>/init-pro agent|server ...` invocation
+# (or a cargo test binary `init-pro-<hash> agent|server`), not an ancestor
+# harness shell that merely mentions the words in its own command line.
+if pgrep -f '(^|[[:space:]/])init-pro(-[0-9a-f]+)?[[:space:]]+(agent|server)([[:space:]]|$)' >/dev/null 2>&1; then
+  skip "live init-pro agent/server on this host (its netpol chains would be wiped)"
+fi
+
 # T4.4 namespace hygiene: a leftover INIT-PRO-NPOL-* chain set from an
 # earlier crashed run would fake NP4. Only OUR chain namespace is touched.
-# Placed AFTER every SKIP-grade precondition (foreign-cni0 gate last) so a
-# foreign live-agent host is never touched and the leading-SKIP stdout
-# contract holds: no iptables mutation can precede a SKIP.
+# Placed AFTER every SKIP-grade precondition (foreign-cni0 gate, then the
+# live-agent gate, last) so a foreign live-agent host is never touched and
+# the leading-SKIP stdout contract holds: no iptables mutation can precede
+# a SKIP.
 npol_chain_count() { iptables-save -t filter 2>/dev/null | grep -c '^:INIT-PRO-NPOL-' || true; }
 if [[ "$(npol_chain_count)" != "0" ]]; then
   echo "netpol e2e: pre-cleaning $(npol_chain_count) leftover INIT-PRO-NPOL chains"
-  iptables -D FORWARD -j INIT-PRO-NPOL-FWD 2>/dev/null || true
+  # Drain EVERY duplicate FORWARD jump: a single -D leaves the second one
+  # behind, which keeps INIT-PRO-NPOL-FWD referenced and makes -X fail.
+  while iptables -D FORWARD -j INIT-PRO-NPOL-FWD 2>/dev/null; do :; done
   for c in $(iptables-save -t filter 2>/dev/null | sed -n 's/^:\(INIT-PRO-NPOL-[A-Za-z0-9-]*\).*/\1/p'); do
     iptables -F "$c" 2>/dev/null || true
     iptables -X "$c" 2>/dev/null || true

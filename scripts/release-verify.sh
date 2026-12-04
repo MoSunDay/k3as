@@ -156,9 +156,19 @@ parse_lock() { # name\tsha\tpath\tpatch_marker ('-' none); path defaults to link
 
 check_link_repos() {
   [[ -f "$LOCK" ]] || fail "link_repos.lock not found: $LOCK"
-  local pins=() rec name sha path marker target head bad=0
-  mapfile -t pins < <(parse_lock)
-  [[ ${#pins[@]} -gt 0 ]] || fail "no [[repo]] records parsed from $LOCK"
+  # parse_lock exits 2 on a [[repo]] record with an empty sha but still emits
+  # the records BEFORE it. Feeding it through a process substitution
+  # (mapfile < <(parse_lock)) swallowed that status: the prefix was verified,
+  # "N pinned repos verified" was logged and the run PASSed with the trailing
+  # pins unchecked. Capture first, fail on the status, then cross-check that
+  # every [[repo]] header yielded exactly one record.
+  local pins=() parsed nrec rec name sha path marker target head bad=0
+  parsed="$(parse_lock)" || fail "link_repos.lock has a malformed [[repo]] record (empty sha): $LOCK"
+  [[ -n "$parsed" ]] || fail "no [[repo]] records parsed from $LOCK"
+  mapfile -t pins <<< "$parsed"
+  nrec="$(grep -c '^\[\[repo\]\]' "$LOCK")" || true
+  [[ ${#pins[@]} -eq "$nrec" ]] \
+    || fail "link_repos.lock parse gap: ${#pins[@]} records parsed but $nrec [[repo]] headers found in $LOCK"
   for rec in "${pins[@]}"; do
     IFS=$'\t' read -r name sha path marker <<< "$rec"
     target="$ROOT/$path"
@@ -209,7 +219,8 @@ write_manifest() { # $1 manifest, then KEY=VALUE pairs via the globals below
     printf '  "built_at_utc": "%s",\n' "$(jstr "$M_BUILT_AT")"
     printf '  "toolchain_rustc": "%s",\n' "$(jstr "$M_RUSTC")"
     printf '  "toolchain_cargo": "%s",\n' "$(jstr "$M_CARGO")"
-    printf '  "link_repos_lock_sha256": "%s",\n' "$(jstr "$M_LOCK_SHA")"
+    if [[ -n "$M_LOCK_SHA" ]]; then printf '  "link_repos_lock_sha256": "%s",\n' "$(jstr "$M_LOCK_SHA")"
+    else printf '  "link_repos_lock_sha256": null,\n'; fi
     printf '  "binary": "%s",\n' "$(jstr "$BIN")"
     printf '  "size_bytes": %d,\n' "$M_SIZE"
     printf '  "sha256": "%s",\n' "$(jstr "$M_SHA")"
@@ -263,7 +274,10 @@ register_binary() { # $1 binary, $2 manifest, $3 mode
   M_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   M_RUSTC="$(rustc -V 2>/dev/null || echo unknown)"
   M_CARGO="$(cargo -V 2>/dev/null || echo unknown)"
+  # --skip-build never runs check_link_repos, so the lock can be absent here:
+  # record null explicitly (write_manifest) instead of an ambiguous "" string.
   M_LOCK_SHA="$(file_sha256 "$LOCK" 2>/dev/null || true)"
+  [[ -n "$M_LOCK_SHA" ]] || warn "link_repos.lock not found at $LOCK; link_repos_lock_sha256 recorded as null (--skip-build never checks the pins)"
   M_SIZE="$(file_size "$BIN")"
   M_SHA="$(file_sha256 "$BIN")"
   if [[ "$OFFLINE" -eq 1 ]]; then M_CMD="cargo build --workspace --locked --release --offline"; else M_CMD="cargo build --workspace --locked --release"; fi
@@ -288,6 +302,13 @@ verify_manifest() { # $1 manifest
   [[ -n "$bin" && -n "$sha" && -n "$size" && -n "$ver" ]] || fail "malformed manifest: binary/sha256/size_bytes/version missing in $1"
   [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "malformed manifest: sha256 is not 64 hex chars"
   [[ "$size" =~ ^[0-9]+$ ]] || fail "malformed manifest: size_bytes is not a number"
+  # link_repos_lock_sha256 is null when registered via --skip-build on a host
+  # without link_repos.lock (build mode always has it); it is provenance only
+  # and is never cross-checked against the live lock here.
+  local lsha; lsha="$(jget "$1" link_repos_lock_sha256)"
+  if [[ -n "$lsha" && "$lsha" != null ]]; then
+    [[ "$lsha" =~ ^[0-9a-f]{64}$ ]] || fail "malformed manifest: link_repos_lock_sha256 is neither null nor 64 hex chars"
+  fi
   [[ -f "$bin" ]] || fail "registered binary is missing: $bin"
   vsha="$(file_sha256 "$bin")"; vsize="$(file_size "$bin")"
   [[ "$vsha" == "$sha" ]] || fail "sha256 mismatch for $bin: registered $sha, computed $vsha"

@@ -241,7 +241,9 @@ BASE="http://127.0.0.1:$APORT"; REG="http://127.0.0.1:$RPORT"; REF="$REG/$REPO"
 cleanup() {
   trap - EXIT INT TERM
   stop_pid "$SRV_PID"
-  cat "$LOG1" "$LOG2" 2>/dev/null > /tmp/init-pro-delivery.log || true
+  # Combined server log lives under $TMP (kept with KEEP_TMP=1) - never a
+  # fixed /tmp path that would clobber a previous run's / concurrent evidence.
+  cat "$LOG1" "$LOG2" 2>/dev/null > "$TMP/server.log" || true
   if [[ "$KEEP_TMP" == "1" ]]; then echo "delivery-e2e: artifacts kept at $TMP (KEEP_TMP=1)"; return 0; fi
   rm -rf "$TMP" 2>/dev/null || true
 }
