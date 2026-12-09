@@ -32,7 +32,7 @@ use super::manifest::{
     parse_manifest, select_manifest, select_platform, sha256_digest, sha256_digest_of_hasher,
     Manifest, ParsedManifest, MANIFEST_TYPES,
 };
-use super::reference::{host_port, normalized, parse_ref};
+use super::reference::{host_port, normalized, parse_ref, valid_digest};
 use crate::http::get_raw;
 
 /// C2: overall budget for ONE image pull (manifest chain + every blob). A
@@ -148,7 +148,15 @@ impl Puller {
             .or_else(|| pr.tag.clone())
             .unwrap_or_default();
         let mut current = self
-            .fetch_manifest(&host, port, &repo, &target, &auth, deadline)
+            .fetch_manifest(
+                &host,
+                port,
+                &repo,
+                &target,
+                pr.digest.as_deref(),
+                &auth,
+                deadline,
+            )
             .await?;
         let single: Manifest;
         let mut depth = 0usize;
@@ -167,15 +175,35 @@ impl Puller {
                     }
                     let child = select_manifest(&idx, &select_platform())
                         .map_err(|e| format!("{image:?}: {e}"))?;
+                    if !valid_digest(&child.digest) {
+                        return Err(format!(
+                            "manifest index for {image:?} contains invalid child digest {:?}",
+                            child.digest
+                        ));
+                    }
                     target = child.digest;
                     current = self
-                        .fetch_manifest(&host, port, &repo, &target, &auth, deadline)
+                        .fetch_manifest(&host, port, &repo, &target, Some(&target), &auth, deadline)
                         .await?;
                 }
                 Err(e) => return Err(format!("manifest for {image:?}: {e}")),
             }
         }
         let digest = current.1;
+        if !valid_digest(&single.config.digest) {
+            return Err(format!(
+                "manifest for {image:?} contains invalid config digest {:?}",
+                single.config.digest
+            ));
+        }
+        for layer in &single.layers {
+            if !valid_digest(&layer.digest) {
+                return Err(format!(
+                    "manifest for {image:?} contains invalid layer digest {:?}",
+                    layer.digest
+                ));
+            }
+        }
         // T4.13 M5: the soft quota gates the EXPENSIVE part (blob/layer
         // downloads); the manifest round-trip above is tiny by design.
         // `incoming` counts only descriptors NOT already in the CAS, so a
@@ -222,15 +250,22 @@ impl Puller {
     /// `Docker-Content-Digest` against the body hash when present, commit
     /// the bytes into the CAS. Returns `(bytes, computed_digest,
     /// content_type)`.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_manifest(
         &self,
         host: &str,
         port: u16,
         repo: &str,
         target: &str,
+        expected_digest: Option<&str>,
         auth: &Option<String>,
         deadline: tokio::time::Instant,
     ) -> Result<(Vec<u8>, String, String), String> {
+        if let Some(exp) = expected_digest {
+            if !valid_digest(exp) {
+                return Err(format!("invalid expected manifest digest {exp:?}"));
+            }
+        }
         let path = format!("/v2/{repo}/manifests/{target}");
         let mut resp = get_raw(
             host,
@@ -264,6 +299,13 @@ impl Puller {
                 .map_err(|_| pull_timed_out(&format!("read manifest body ({path})")))?
                 .map_err(|e| format!("read manifest body ({path}): {e}"))?;
         let computed = sha256_digest(&bytes);
+        if let Some(exp) = expected_digest {
+            if exp != computed {
+                return Err(format!(
+                    "manifest digest verification failed ({path}): pinned digest is {exp}, bytes hash {computed}"
+                ));
+            }
+        }
         if let Some(d) = reported.as_deref() {
             if d != computed {
                 return Err(format!(
@@ -294,6 +336,9 @@ impl Puller {
         auth: &Option<String>,
         deadline: tokio::time::Instant,
     ) -> Result<(), String> {
+        if !valid_digest(digest) {
+            return Err(format!("invalid blob digest {digest:?}"));
+        }
         if self.store.has_blob(digest) {
             return Ok(());
         }
@@ -490,7 +535,7 @@ mod tests {
         );
         let (host, port) = one_shot_registry(head.into_bytes(), false).await;
         let err = puller
-            .fetch_manifest(&host, port, "repo", "latest", &None, deadline)
+            .fetch_manifest(&host, port, "repo", "latest", None, &None, deadline)
             .await
             .expect_err("an oversized manifest must not buffer");
         assert!(err.contains("exceeds"), "{err}");
@@ -503,7 +548,7 @@ mod tests {
         response.extend_from_slice(b"\r\n0\r\n\r\n");
         let (host, port) = one_shot_registry(response, false).await;
         let err = puller
-            .fetch_manifest(&host, port, "repo", "latest", &None, deadline)
+            .fetch_manifest(&host, port, "repo", "latest", None, &None, deadline)
             .await
             .expect_err("a chunked body past the cap must not buffer");
         assert!(err.contains("exceeds"), "{err}");
@@ -599,5 +644,57 @@ mod tests {
         assert_eq!(auth_header_for("reg.io"), None);
         std::env::remove_var("INIT_PRO_PULL_AUTH_127_0_0_1_15000");
         std::env::remove_var("INIT_PRO_PULL_AUTH_REG_IO");
+    }
+
+    #[tokio::test]
+    async fn pinned_manifest_digest_rejects_forged_bytes_even_without_header() {
+        let root = temp_root("pinned-digest");
+        let store = ImageStore::open(&root).unwrap();
+        let forged = b"{}";
+        let expected = format!("sha256:{}", "a".repeat(64));
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            forged.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(forged);
+        let (host, port) = one_shot_registry(wire, false).await;
+        let puller = Puller::new(&format!("{host}:{port}"), store);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let err = puller
+            .fetch_manifest(
+                &host,
+                port,
+                "repo",
+                &expected,
+                Some(&expected),
+                &None,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("pinned digest"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_rejects_traversal_digest_before_touching_disk() {
+        let root = temp_root("traversal-blob");
+        let store = ImageStore::open(&root).unwrap();
+        let puller = Puller::new("127.0.0.1:1", store);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let err = puller
+            .fetch_blob(
+                "127.0.0.1",
+                1,
+                "repo",
+                "sha256:../../../../etc/passwd",
+                &None,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid blob digest"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

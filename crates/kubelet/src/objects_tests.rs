@@ -366,7 +366,10 @@ fn node_object_shape() {
         n["status"]["addresses"][0],
         json!({"type": "InternalIP", "address": "10.0.0.7"})
     );
-    assert_eq!(n["status"]["nodeInfo"]["kubeletVersion"], "init-pro-0.2.0");
+    assert_eq!(
+        n["status"]["nodeInfo"]["kubeletVersion"],
+        concat!("init-pro-", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]

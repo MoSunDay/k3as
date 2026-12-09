@@ -146,7 +146,7 @@ pub(crate) fn container_spec(
     launch: MergedLaunch,
     host_root: bool,
 ) -> Result<ContainerSpec, String> {
-    let log = logs::log_file(&pending.pcfg.log_directory, &pending.ccfg.log_path);
+    let log = logs::log_file(&pending.pcfg.log_directory, &pending.ccfg.log_path)?;
     logs::ensure_parents(&log).map_err(|e| format!("create log dir {}: {e}", log.display()))?;
     let r = &pending.ccfg.linux.resources;
     Ok(ContainerSpec {

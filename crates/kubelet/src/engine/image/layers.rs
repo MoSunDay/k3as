@@ -55,6 +55,7 @@ impl ImageStore {
     /// dir either does not exist or is complete. Idempotent.
     pub fn ensure_layers(&self, img: &PulledImage) -> Result<(), String> {
         for layer in &img.layers {
+            super::cas::validate_digest_segments(&layer.digest)?;
             let dir = self.layer_dir(&layer.digest);
             if dir.is_dir() {
                 continue;
@@ -80,6 +81,10 @@ impl ImageStore {
     /// `merged/<manifest-hex>`: exists -> return, else stage + rename.
     /// The fallback path when per-container overlayfs views are off.
     pub fn ensure_merged_fused(&self, img: &PulledImage) -> Result<PathBuf, String> {
+        super::cas::validate_digest_segments(&img.digest)?;
+        for layer in &img.layers {
+            super::cas::validate_digest_segments(&layer.digest)?;
+        }
         let merged = self.merged_dir(&img.digest);
         if merged.is_dir() {
             return Ok(merged);

@@ -77,7 +77,7 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   SKIPs itself without a vendor bundle/cc),
   `scripts/flannel-e2e.sh` (flannel CNI, F1-F5).
 - `--locked` is mandatory for CI/release; dependencies are caret-only.
-- Toolchain: stable (`rust-toolchain.toml`), MSRV 1.89, edition 2021.
+- Toolchain: stable (`rust-toolchain.toml`), MSRV 1.95, edition 2021.
 - `crates/init-pro/build.rs` defaults to Auto acquire (no network) + empty
   embed registry so the dev loop and `cargo test` stay fast. Set
   `INIT_PRO_VENDOR=1` to download, `INIT_PRO_OFFLINE=1` to forbid network,

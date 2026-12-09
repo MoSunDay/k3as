@@ -75,24 +75,62 @@ pub fn kubeconfig_path(data_dir: &Path) -> PathBuf {
     data_dir.join("agent/flannel/kubeconfig.yaml")
 }
 
+/// Resolve the CA certificate path for an `https://` apiserver URL using the
+/// same precedence as `kubelet::HttpJson::load_ca_pem`: `INIT_PRO_SERVER_CA`
+/// env var first, then `<data-dir>/server/tls/server-ca.crt` if present.
+pub fn resolve_ca_path(data_dir: &Path, api_url: &str) -> Option<PathBuf> {
+    if !api_url.trim().starts_with("https://") {
+        return None;
+    }
+    if let Ok(path) = std::env::var("INIT_PRO_SERVER_CA") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let candidate = data_dir.join("server/tls/server-ca.crt");
+    candidate.is_file().then_some(candidate)
+}
+
 /// Render the minimal kubeconfig flannel-rust's `from_kubeconfig` accepts:
 /// one context/cluster/user, `token` auth ONLY (client certs error there).
-/// The explicit `--kube-api-url` still overrides the server field, so the
-/// token is the only thing this file actually contributes.
+#[cfg(test)]
 pub fn kubeconfig_body(api_url: &str, token: &str) -> String {
+    kubeconfig_body_with_ca(api_url, token, None)
+}
+
+/// [`kubeconfig_body`] with an optional `certificate-authority` path so
+/// flanneld verifies self-signed `--tls-san` HTTPS apiservers instead of
+/// failing TLS verification.
+pub fn kubeconfig_body_with_ca(api_url: &str, token: &str, ca_path: Option<&Path>) -> String {
+    let ca_line = match ca_path {
+        Some(p) => format!("    certificate-authority: {}\n", p.display()),
+        None => String::new(),
+    };
     format!(
         "apiVersion: v1\nkind: Config\ncurrent-context: init-pro\nclusters:\n- \
-         name: init-pro\n  cluster:\n    server: {api_url}\ncontexts:\n- \
+         name: init-pro\n  cluster:\n    server: {api_url}\n{ca_line}contexts:\n- \
          name: init-pro\n  context:\n    cluster: init-pro\n    user: init-pro\nusers:\n- \
          name: init-pro\n  user:\n    token: {token}\n"
     )
 }
 
 /// Write the flanneld kubeconfig when a token is present (idempotent,
-/// content-compared like [`ensure_net_conf`]). Tokens containing YAML/
-/// header-hostile bytes (whitespace, quotes, control chars) are rejected
-/// so the file can never parse into an unintended credential.
+/// content-compared like [`ensure_net_conf`]). Automatically embeds
+/// `certificate-authority` when `api_url` uses `https://` and a server CA is
+/// available via `INIT_PRO_SERVER_CA` or `<data-dir>/server/tls/server-ca.crt`.
 pub fn ensure_kubeconfig(data_dir: &Path, api_url: &str, token: &str) -> io::Result<PathBuf> {
+    let ca = resolve_ca_path(data_dir, api_url);
+    ensure_kubeconfig_with_ca(data_dir, api_url, token, ca.as_deref())
+}
+
+/// [`ensure_kubeconfig`] with an explicit optional CA path.
+pub fn ensure_kubeconfig_with_ca(
+    data_dir: &Path,
+    api_url: &str,
+    token: &str,
+    ca_path: Option<&Path>,
+) -> io::Result<PathBuf> {
     if token.is_empty()
         || token
             .chars()
@@ -102,11 +140,19 @@ pub fn ensure_kubeconfig(data_dir: &Path, api_url: &str, token: &str) -> io::Res
             "flannel kubeconfig: token contains unsupported characters",
         ));
     }
+    if let Some(ca) = ca_path {
+        let s = ca.to_string_lossy();
+        if s.is_empty() || s.chars().any(|c| c.is_control() || c == '"' || c == '\'') {
+            return Err(io::Error::other(
+                "flannel kubeconfig: certificate-authority path contains unsupported characters",
+            ));
+        }
+    }
     let path = kubeconfig_path(data_dir);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let body = kubeconfig_body(api_url, token);
+    let body = kubeconfig_body_with_ca(api_url, token, ca_path);
     let needs_write = match std::fs::read_to_string(&path) {
         Ok(existing) => existing != body,
         Err(_) => true,

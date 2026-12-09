@@ -16,7 +16,8 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::anyhome_vfs::{
-    ensure_within_root, validate_filename, CreateFSObject, FSMap, RefreshResult,
+    ensure_dir_within_root, ensure_within_root, validate_filename, CreateFSObject, FSMap,
+    RefreshResult,
 };
 
 /// Upper bound on bytes returned by a single NFS READ RPC (prevents a single
@@ -47,14 +48,15 @@ impl NFSFileSystem for DirFs {
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         let valid_name = validate_filename(filename)?;
         let mut fsmap = self.fsmap.lock().await;
+        let dirent = fsmap.find_entry(dirid)?;
+        let mut path = fsmap.sym_to_path(&dirent.name).await;
+        ensure_dir_within_root(&fsmap.root, &path)?;
         if let Ok(id) = fsmap.find_child(dirid, filename).await {
             if fsmap.id_to_path.contains_key(&id) {
                 return Ok(id);
             }
         }
         // Negative-lookup fast path: refresh the parent dir only if the name exists.
-        let dirent = fsmap.find_entry(dirid)?;
-        let mut path = fsmap.sym_to_path(&dirent.name).await;
         path.push(valid_name);
         if !exists_no_traverse(&path) {
             return Err(nfsstat3::NFS3ERR_NOENT);
@@ -118,6 +120,8 @@ impl NFSFileSystem for DirFs {
         if !matches!(entry.fsmeta.ftype, ftype3::NF3DIR) {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
+        let dir_path = fsmap.sym_to_path(&entry.name).await;
+        ensure_dir_within_root(&fsmap.root, &dir_path)?;
         let children = entry.children.ok_or(nfsstat3::NFS3ERR_IO)?;
         let mut ret = ReadDirResult {
             entries: Vec::new(),
@@ -214,6 +218,7 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(dirid)?;
         let mut path = fsmap.sym_to_path(&ent.name).await;
+        ensure_dir_within_root(&fsmap.root, &path)?;
         path.push(valid_name);
         if let Ok(meta) = path.symlink_metadata() {
             if meta.is_dir() {
@@ -259,12 +264,11 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let from_dirent = fsmap.find_entry(from_dirid)?;
         let mut from_path = fsmap.sym_to_path(&from_dirent.name).await;
+        ensure_dir_within_root(&fsmap.root, &from_path)?;
         from_path.push(valid_from);
         let to_dirent = fsmap.find_entry(to_dirid)?;
         let mut to_path = fsmap.sym_to_path(&to_dirent.name).await;
-        if !exists_no_traverse(&to_path) {
-            return Err(nfsstat3::NFS3ERR_NOENT);
-        }
+        ensure_dir_within_root(&fsmap.root, &to_path)?;
         to_path.push(valid_to);
         if !exists_no_traverse(&from_path) {
             return Err(nfsstat3::NFS3ERR_NOENT);
@@ -337,8 +341,14 @@ impl NFSFileSystem for DirFs {
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
         let fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(id)?;
+        let root = fsmap.root.clone();
         let path = fsmap.sym_to_path(&ent.name).await;
         drop(fsmap);
+        if !ent.name.is_empty() {
+            if let Some(parent) = path.parent() {
+                ensure_dir_within_root(&root, parent)?;
+            }
+        }
         if path.is_symlink() {
             if let Ok(target) = path.read_link() {
                 Ok(target.as_os_str().as_bytes().into())
@@ -532,6 +542,63 @@ mod tests {
         let (bytes, eof) = fs.read(fid, 0, 64).await.unwrap();
         assert_eq!(bytes, b"payload");
         assert!(eof);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rejects_remove_rename_lookup_create_through_symlink_dir() {
+        let root = tmp_root("symlink-dir-escape");
+        let outside_dir =
+            std::env::temp_dir().join(format!("init-pro-dirfs-outside-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let victim = outside_dir.join("victim.txt");
+        std::fs::write(&victim, b"do-not-touch").unwrap();
+
+        let fs = DirFs::new(root.clone());
+        let target: nfspath3 = outside_dir.to_string_lossy().as_bytes().into();
+        let (lid, _) = fs
+            .symlink(fs.root_dir(), &name("escape"), &target, &sattr3::default())
+            .await
+            .unwrap();
+        let (payload_id, _) = fs
+            .create(fs.root_dir(), &name("payload.txt"), sattr3::default())
+            .await
+            .unwrap();
+        fs.write(payload_id, 0, b"evil").await.unwrap();
+
+        assert!(matches!(
+            fs.lookup(lid, &name("victim.txt")).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert!(matches!(
+            fs.remove(lid, &name("victim.txt")).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert!(matches!(
+            fs.rename(
+                fs.root_dir(),
+                &name("payload.txt"),
+                lid,
+                &name("backdoor.txt")
+            )
+            .await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert!(matches!(
+            fs.rename(lid, &name("victim.txt"), fs.root_dir(), &name("exfil.txt"))
+                .await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+        assert!(matches!(
+            fs.create(lid, &name("new.txt"), sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        ));
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+        assert!(!outside_dir.join("backdoor.txt").exists());
+        assert!(!root.join("exfil.txt").exists());
+        let _ = std::fs::remove_dir_all(&outside_dir);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

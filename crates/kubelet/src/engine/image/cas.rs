@@ -43,6 +43,24 @@ pub(super) fn digest_parts(digest: &str) -> (&str, &str) {
     }
 }
 
+/// Path-segment safety guard for CAS digest components (`algo` and `hex`),
+/// ensuring a digest can never traverse outside `blobs/` / `layers/` / `merged/`.
+pub(super) fn validate_digest_segments(digest: &str) -> Result<(), String> {
+    let (algo, hex) = digest_parts(digest);
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    if safe(algo) && safe(hex) {
+        Ok(())
+    } else {
+        Err(format!("invalid CAS digest {digest:?}"))
+    }
+}
+
 /// Ref file key: sanitized reference (`/`, `:`, `@` -> `_`).
 fn refkey(reference: &str) -> String {
     reference.replace(['/', ':', '@'], "_").replace('\\', "_")
@@ -127,6 +145,7 @@ impl ImageStore {
     /// digest already exists the tmp is dropped and Ok returned —
     /// content-addressed dedupe (Q53).
     pub fn commit(&self, tmp: &Path, digest: &str) -> Result<(), String> {
+        validate_digest_segments(digest)?;
         let target = self.blob_path(digest);
         if target.exists() {
             let _ = std::fs::remove_file(tmp);

@@ -7,7 +7,7 @@
 
 **English** | [中文](README_zh.md)
 
-![Rust](https://img.shields.io/badge/Rust-stable%20(1.89)-ce422b?logo=rust)
+![Rust](https://img.shields.io/badge/Rust-stable%20(1.95)-ce422b?logo=rust)
 ![Edition](https://img.shields.io/badge/Edition-2021-orange)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/Phase%201-done%20%C2%B7%20Phase%202%20WIP-green)
@@ -192,7 +192,7 @@ build → the full e2e suite**, plus a separate **`INIT_PRO_EMBED=1` bundle job*
 (`stage-fresh-dir-test.sh`).
 
 A multi-stage [`Dockerfile`](Dockerfile) builds the single binary in a slim
-image (rust:1.89 builder → debian:bookworm-slim runtime) with every multicall
+image (rust:1.95 builder → debian:bookworm-slim runtime) with every multicall
 symlink installed:
 
 ```bash

@@ -66,12 +66,34 @@ fn collect_refs(c: &ContainerSpec, cms: &mut BTreeSet<String>, secs: &mut BTreeS
 /// definitive 404 (optional semantics apply), `Err` = the fetch itself
 /// failed (any non-404 HTTP status or transport error — resolution must
 /// error even for `optional: true` references, upstream parity).
+fn is_safe_api_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s != "."
+        && s != ".."
+        && !s.bytes().any(|b| {
+            b == b'/'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b.is_ascii_whitespace()
+                || b == 0
+                || b < 0x20
+                || b == 0x7f
+        })
+}
+
 async fn fetch_one(
     client: &HttpJson,
     namespace: &str,
     resource: &str,
     name: &str,
 ) -> Result<Option<Value>, String> {
+    if !is_safe_api_segment(namespace) || !is_safe_api_segment(name) {
+        return Err(format!(
+            "rejected invalid {resource} reference {namespace:?}/{name:?}"
+        ));
+    }
     let path = format!("/api/v1/namespaces/{namespace}/{resource}/{name}");
     match client.get_json(&path).await {
         Ok((200, body)) => Ok(Some(body)),
@@ -209,4 +231,27 @@ fn container_exists(snap: &Snapshot, pod_key: &str, container: &str) -> bool {
         c.name == container
             && crate::sync::container_pod_key(c, &snap.sandboxes).as_deref() == Some(pod_key)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_one_rejects_traversal_and_crlf_names_before_dialing() {
+        let client = HttpJson::parse_url("http://127.0.0.1:1").unwrap();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../kube-system/secrets/admin",
+            "x?watch=true",
+            "x HTTP/1.1\r\nX-Evil: 1",
+        ] {
+            let err = fetch_one(&client, "default", "secrets", bad)
+                .await
+                .unwrap_err();
+            assert!(err.contains("rejected invalid"), "got {err} for {bad:?}");
+        }
+    }
 }

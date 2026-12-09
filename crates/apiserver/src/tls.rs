@@ -50,8 +50,42 @@ impl TlsAcceptor {
     }
 }
 
+/// Convert days since 1970-01-01 to civil `(year, month, day)` (Howard Hinnant algorithm).
+fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u8, d as u8)
+}
+
+/// Ten-year validity window anchored to wall-clock UTC (`now - 1 day` to
+/// `now + 10 years`) instead of rcgen's `1975..4096` default.
+fn apply_ten_year_validity(params: &mut CertificateParams) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_704_067_200); // 2024-01-01 fallback if clock is pre-epoch
+    let today_days = secs.div_euclid(86_400);
+    let (by, bm, bd) = civil_from_days(today_days - 1);
+    let (ay, am, mut ad) = civil_from_days(today_days);
+    let expiry_year = ay + 10;
+    if am == 2 && ad == 29 {
+        ad = 28;
+    }
+    params.not_before = rcgen::date_time_ymd(by, bm, bd);
+    params.not_after = rcgen::date_time_ymd(expiry_year, am, ad);
+}
+
 fn build_ca_params() -> std::io::Result<CertificateParams> {
     let mut ca_params = CertificateParams::new(Vec::new()).map_err(io_err)?;
+    apply_ten_year_validity(&mut ca_params);
     let mut ca_dn = DistinguishedName::new();
     ca_dn.push(DnType::CommonName, "init-pro-ca");
     ca_params.distinguished_name = ca_dn;
@@ -87,6 +121,7 @@ fn sign_leaf(
         }
     }
     let mut leaf_params = CertificateParams::new(Vec::new()).map_err(io_err)?;
+    apply_ten_year_validity(&mut leaf_params);
     let mut leaf_dn = DistinguishedName::new();
     leaf_dn.push(DnType::CommonName, "init-pro-serving");
     leaf_params.distinguished_name = leaf_dn;
@@ -485,5 +520,22 @@ mod tests {
         .expect("verify timeout");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_params_use_ten_year_validity_window_not_rcgen_4096_default() {
+        let ca = build_ca_params().expect("ca params");
+        assert!(
+            ca.not_before.year() >= 2024 && ca.not_before.year() <= 2100,
+            "unexpected not_before year: {}",
+            ca.not_before.year()
+        );
+        let span_years = ca.not_after.year() - ca.not_before.year();
+        assert!(
+            span_years == 10 || span_years == 11,
+            "expected ~10-year validity, got {}..{}",
+            ca.not_before.year(),
+            ca.not_after.year()
+        );
     }
 }

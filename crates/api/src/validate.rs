@@ -101,9 +101,11 @@ pub fn validate_pod_spec(spec: Option<&Value>, path: &str) -> Result<(), String>
         if let Some(containers) = spec.get(list).and_then(Value::as_array) {
             for (i, container) in containers.iter().enumerate() {
                 let cpath = format!("{path}/{list}[{i}]");
+                validate_container_name(container, &cpath)?;
                 validate_pull_policy(container, &cpath)?;
                 validate_gpu_quantities(container, &cpath)?;
                 validate_gpu_env_conflict(container, &cpath)?;
+                validate_env_refs(container, &cpath)?;
             }
         }
     }
@@ -223,17 +225,71 @@ fn validate_gpu_env_conflict(container: &Value, path: &str) -> Result<(), String
     Ok(())
 }
 
-/// Safe single path-component check for Pod volume / ConfigMap / Secret names
-/// that the kubelet projects onto `<log-root>/<uid>/volumes/<kind>/<name>` or
+/// Safe single path-component check for Pod container / volume / ConfigMap /
+/// Secret names that the kubelet projects onto log/volume host paths or
 /// interpolates into API paths.
 fn is_safe_path_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s != "."
         && s != ".."
-        && !s
-            .bytes()
-            .any(|b| b == b'/' || b == b'\\' || b == 0 || b < 0x20 || b == 0x7f)
+        && !s.bytes().any(|b| {
+            b == b'/'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b.is_ascii_whitespace()
+                || b == 0
+                || b < 0x20
+                || b == 0x7f
+        })
+}
+
+fn validate_container_name(container: &Value, path: &str) -> Result<(), String> {
+    if let Some(name) = container.get("name").and_then(Value::as_str) {
+        if !is_safe_path_segment(name) {
+            return Err(format!(
+                "{path}/name: Invalid value: {name:?}: must be a safe single path segment"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_refs(container: &Value, path: &str) -> Result<(), String> {
+    if let Some(envs) = container.get("env").and_then(Value::as_array) {
+        for (i, entry) in envs.iter().enumerate() {
+            for field in ["configMapKeyRef", "secretKeyRef"] {
+                if let Some(name) = entry
+                    .pointer(&format!("/valueFrom/{field}/name"))
+                    .and_then(Value::as_str)
+                {
+                    if !is_safe_path_segment(name) {
+                        return Err(format!(
+                            "{path}/env[{i}]/valueFrom/{field}/name: Invalid value: {name:?}: must be a safe single path segment"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(env_from) = container.get("envFrom").and_then(Value::as_array) {
+        for (i, entry) in env_from.iter().enumerate() {
+            for field in ["configMapRef", "secretRef"] {
+                if let Some(name) = entry
+                    .pointer(&format!("/{field}/name"))
+                    .and_then(Value::as_str)
+                {
+                    if !is_safe_path_segment(name) {
+                        return Err(format!(
+                            "{path}/envFrom[{i}]/{field}/name: Invalid value: {name:?}: must be a safe single path segment"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_volumes(spec: &Value, path: &str) -> Result<(), String> {
@@ -582,6 +638,39 @@ mod tests {
                     {"name": "sec", "secret": {"secretName": "app-secret"}},
                     {"name": "ws", "nfs": {"server": "127.0.0.1:11111", "path": "/workspaces/w1"}}
                 ]
+            }
+        });
+        assert!(admit("", "Pod", &good).is_ok());
+    }
+
+    #[test]
+    fn container_name_and_env_ref_admission_reject_traversal_and_crlf() {
+        let bad_cases = [
+            json!({"spec": {"containers": [{"name": "/etc/cron.d/evil", "image": "i"}]}}),
+            json!({"spec": {"containers": [{"name": "../../pwn", "image": "i"}]}}),
+            json!({"spec": {"containers": [{"name": "ok", "image": "i"}], "initContainers": [{"name": "../init", "image": "i"}]}}),
+            json!({"spec": {"containers": [{"name": "ok", "image": "i", "env": [{"name": "S", "valueFrom": {"secretKeyRef": {"name": "../kube-system/secrets/s", "key": "k"}}}]}]}}),
+            json!({"spec": {"containers": [{"name": "ok", "image": "i", "env": [{"name": "C", "valueFrom": {"configMapKeyRef": {"name": "a HTTP/1.1\r\nX: 1", "key": "k"}}}]}]}}),
+            json!({"spec": {"containers": [{"name": "ok", "image": "i", "envFrom": [{"secretRef": {"name": "s?watch=true"}}]}]}}),
+            json!({"spec": {"containers": [{"name": "ok", "image": "i", "envFrom": [{"configMapRef": {"name": "../other"}}]}]}}),
+        ];
+        for body in &bad_cases {
+            assert!(admit("", "Pod", body).is_err(), "must reject: {body}");
+        }
+        let good = json!({
+            "spec": {
+                "containers": [{
+                    "name": "app-1",
+                    "image": "i",
+                    "env": [
+                        {"name": "S", "valueFrom": {"secretKeyRef": {"name": "my-secret", "key": "k"}}},
+                        {"name": "C", "valueFrom": {"configMapKeyRef": {"name": "my-cm", "key": "k"}}}
+                    ],
+                    "envFrom": [
+                        {"secretRef": {"name": "sec-all"}},
+                        {"configMapRef": {"name": "cm-all"}}
+                    ]
+                }]
             }
         });
         assert!(admit("", "Pod", &good).is_ok());

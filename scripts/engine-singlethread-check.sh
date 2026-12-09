@@ -23,7 +23,7 @@ else
   bad "(1) engine closure pulls threaded crates:"; echo "$BAD_DEPS" | sed 's/^/      /'
 fi
 for dep in nsrun engine-proto; do
-  if printf '%s\n' "$TREE" | grep -q "^$dep v0.2.0"; then
+  if printf '%s\n' "$TREE" | grep -qE "^$dep v[0-9]+\.[0-9]+\.[0-9]+"; then
     ok "(1) engine closure includes $dep"
   else
     bad "(1) engine closure is missing $dep"

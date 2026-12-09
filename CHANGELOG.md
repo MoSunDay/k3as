@@ -7,6 +7,28 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## `v0.3.2-trial` — 第二轮对抗审计安全收口与工具链对齐 (2370/0; clippy 0w; golden 75/0; 12/12 core e2e PASS; 2026-12-09)
+
+**Goal:** 关闭 `v0.3.1-trial` 第二轮深度对抗审计检出的 4 项 P0 漏洞、3 项 P1 缺口与 3 项 P2 卫生项，确保 `Dockerfile` / `Cargo.toml` 工具链锁钉、TLS 模式 `flanneld` 验签、Anyhome NFSv3 目录边界、kubelet 中继/日志/镜像拉取全链路无逃逸与绕过（新增 12 条回归用例，总数 2358 → **2370 passed / 0 failed**）。
+
+**P0 安全修复：**
+- **Anyhome NFSv3 目录符号链接逃逸 (`cli/src/{anyhome_vfs,anyhome_dirfs,anyhome_keeper}.rs`):** 新增 `ensure_dir_within_root`，在 `lookup`/`readdir`/`remove`/`rename`/`create_object`/`readlink` 入口强制要求父目录为导出根内的真实目录（拒绝经由符号链接目录删除、覆写或迁出宿主机文件）；`anyhome_keeper` 改为逐段检查真实目录并用 `create_new` 创建 `prompt.md`，防止预置符号链接引导服务端写出。
+- **Apiserver `pods/log` 与 `pods/exec` 代理防 CRLF/请求走私 (`apiserver/src/{pod_io,kubelet_hop}.rs`):** `validate_container_name` 校验 `?container=` 必须为 `-` 或安全单段名；`pod_uid` 与 `internal_ip`（强制解析为 `IpAddr`）拒绝非法载荷；`call_kubelet_with_auth` 在发包前对 `method`/`target`/`host_port`/`content_type`/`bearer_token` 做纵深防 CRLF 与控制字符校验。
+- **Pod `containers[].name` 日志路径穿越防护 (`api/src/validate.rs`, `kubelet/src/engine/{logs,spec}.rs`):** 准入阶段对 `containers[].name` / `initContainers[].name` 施加安全单段路径校验；builtin 引擎 `logs::log_file` 改为返回 `Result` 并拒绝绝对路径、`..` 与路径分隔符，杜绝借 `LogWriter` 写宿主机任意 `.log`。
+- **Builtin 镜像拉取 Digest 固定与恶意 Registry 路径穿越防护 (`kubelet/src/engine/image/{reference,pull,cas,layers}.rs`):** `fetch_manifest` 强制比对实际内容 SHA-256 与请求固定摘要（`@sha256:...` 与 OCI Index 子项 `child.digest`），不再仅依赖远端响应头；`pull.rs` 在任何本地 CAS 探查前校验 `child.digest`/`config.digest`/`layer.digest` 必须为严格 `sha256:<64hex>`；`cas.rs`/`layers.rs` 增加路径段安全校验。
+
+**P1 功能/构建修复：**
+- **Dockerfile 与 MSRV 对齐 (`Dockerfile`, `Cargo.toml`, `README*.md`, `agents.md`):** 实际依赖树中 `wasmtime 48.0.1` 等 29 个 crate 要求 `rustc >= 1.95.0`，将 `Dockerfile` 升至 `rust:1.95-bookworm` + `RUSTUP_TOOLCHAIN=1.95.0`，`Cargo.toml` 同步更新 `rust-version = "1.95"` 与 `version = "0.3.2"`（同步 `kubeletVersion` 使用 `CARGO_PKG_VERSION`、`scripts/engine-singlethread-check.sh` 改为正则匹配工作区版本）。
+- **TLS 模式 `flanneld` 自动注入 CA (`cli/src/flannel.rs`):** `ensure_kubeconfig` 面向 `https://` Apiserver 自动解析 `INIT_PRO_SERVER_CA` 或 `<data-dir>/server/tls/server-ca.crt` 写入 `certificate-authority:`（保持 `0600` 权限并拒绝控制字符），修复 `--tls-san` 模式下 `flanneld` 证书校验失败循环重启的问题。
+- **`env` / `envFrom` Secret/ConfigMap 名称校验 (`api/src/validate.rs`, `kubelet/src/env_fetch.rs`):** 准入与 kubelet 运行时双重校验 `configMapKeyRef`/`secretKeyRef`/`configMapRef`/`secretRef` 名称及命名空间，阻断路径分隔符、`?`/`#` 与 CRLF。
+
+**P2 加固与脚本卫生：**
+- **kubelet HTTP 客户端内存上限与防 CRLF (`kubelet/src/http/client.rs`):** `request_ct` 强制 `MAX_RESPONSE_BYTES = 32 MiB`，`watch` 强制 `MAX_WATCH_HEADER_BYTES = 64 KiB`，请求前校验 `method`/`path`/`content_type`/`token` 不含控制字符与空白。
+- **TLS 证书显式 10 年有效期 (`apiserver/src/tls.rs`):** 为 CA 与叶证书显式设置基于当前 UTC 的 `not_before`（前移 1 天防时钟偏移）与 `not_after`（+10 年），取代 `rcgen` 的 `1975..4096` 默认值。
+- **e2e 脚本宿主机活体 agent 保护 (`scripts/{probe,pod-env,resources}-e2e.sh`):** 临时测试 agent 启动参数补充 `--disable-network-policy`，避免误跑清空宿主机存活集群的 `INIT-PRO-NPOL-*` iptables 链。
+
+**验证记录：** `cargo fmt --check` PASS、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 warnings、`scripts/unsafe-audit.sh` PASS、`scripts/engine-singlethread-check.sh` PASS、`cargo test --workspace --locked` **2370 passed / 0 failed / 0 ignored**、`scripts/e2e-coverage.sh` PASS (46/321/0)、`scripts/cli-flag-parity-test.sh` PASS (32/32)、`scripts/golden-conformance.sh` PASS (75/0)、12 项核心安全/运行时 e2e 全数 PASS，发布构建与清单核验见 `docs/release-notes-v0.3.2-trial.md`。
+
 ## `v0.3.1-trial` — 上线前安全加固与发布闭环 (2358/0; clippy 0w; golden 75/0; 16 PASS / 3 SKIP host-safe e2e; 2026-12-09)
 
 **Goal:** 关闭上线前全面安全/稳定性审计暴露的全部 P0 阻塞项及核心 P1/P2 缺陷，收敛 `link_repos` 锁钉并打通真实 `--release` 构建与 `release-verify.sh` 清单核验闭环。无新 CLI flag、无破坏性线协议变更（所有新增安全回归用例 +26，总数 2332 → **2358 passed / 0 failed**）。
