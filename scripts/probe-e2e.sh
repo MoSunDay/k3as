@@ -137,7 +137,7 @@ grep -q "discovery listening" "$SRV_LOG" || { echo "error: server never reported
 KUBELET_PORT="$(pick_port)"
 INIT_PRO_SANDBOX_IMAGE="$PAUSE_REF" "$BIN" agent --data-dir "$DD/agent" --token dev \
     --server "$BASE" --node-name "$NODE_NAME" --cluster-cidr "$CLUSTER_CIDR" \
-    --node-ip 127.0.0.1 --kubelet-port "$KUBELET_PORT" >"$AG_LOG" 2>&1 &
+    --node-ip 127.0.0.1 --kubelet-port "$KUBELET_PORT" --disable-network-policy >"$AG_LOG" 2>&1 &
 AGENT_PID=$!
 for _ in $(seq 1 300); do grep -q "containerd healthy" "$AG_LOG" && break; sleep 0.1; done
 grep -q "containerd healthy" "$AG_LOG" || { echo "error: containerd never healthy"; cat "$AG_LOG" >&2; exit 1; }

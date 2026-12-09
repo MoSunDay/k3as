@@ -291,3 +291,48 @@ async fn https_client_verifies_apiserver_tls_and_rejects_untrusted_ca() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn client_rejects_crlf_inputs_and_caps_response_and_watch_headers() {
+    let client = HttpJson::parse_url("http://127.0.0.1:1")
+        .unwrap()
+        .with_token(Some("bad\r\ntok".into()));
+    let err = client.get_json("/api").await.unwrap_err().to_string();
+    assert!(err.contains("invalid HTTP request"), "{err}");
+
+    let clean = HttpJson::parse_url("http://127.0.0.1:1").unwrap();
+    let err_path = clean
+        .get_json("/api/v1/pods HTTP/1.1\r\nX: 1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_path.contains("invalid HTTP request"), "{err_path}");
+
+    // Capped reader rejects oversized responses before OOM.
+    let mut big: &[u8] = &[b'a'; 2048];
+    let cap_err = super::client::read_response_capped(&mut big, Duration::from_secs(1), 512)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(cap_err.contains("exceeds 512-byte limit"), "{cap_err}");
+
+    // Watch rejects headers exceeding MAX_WATCH_HEADER_BYTES without CRLFCRLF.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf).await;
+            let junk = vec![b'X'; super::client::MAX_WATCH_HEADER_BYTES + 4096];
+            let _ = s.write_all(&junk).await;
+        }
+    });
+    let wclient = HttpJson::parse_url(&format!("http://127.0.0.1:{port}")).unwrap();
+    let werr = match wclient.watch("/api/v1/pods?watch=1").await {
+        Ok(_) => panic!("oversized watch header must fail"),
+        Err(e) => e.to_string(),
+    };
+    assert!(werr.contains("watch response headers exceed"), "{werr}");
+    srv.await.unwrap();
+}

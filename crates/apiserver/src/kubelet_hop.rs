@@ -196,6 +196,31 @@ pub async fn call_kubelet(
     call_kubelet_with_auth(ip, port, method, request_target, content_type, body, None).await
 }
 
+fn has_ctl_or_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn validate_hop_inputs(
+    method: &str,
+    request_target: &str,
+    host_port: &str,
+    content_type: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<(), String> {
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || !request_target.starts_with('/')
+        || request_target.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || host_port.is_empty()
+        || host_port.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || content_type.is_some_and(has_ctl_or_crlf)
+        || bearer_token.is_some_and(has_ctl_or_crlf)
+    {
+        return Err("invalid kubelet hop request parameters".to_string());
+    }
+    Ok(())
+}
+
 /// [`call_kubelet`] with an optional `Authorization: Bearer <token>` header.
 pub async fn call_kubelet_with_auth(
     ip: &str,
@@ -207,6 +232,13 @@ pub async fn call_kubelet_with_auth(
     bearer_token: Option<&str>,
 ) -> Result<KubeletReply, String> {
     let host_port = format!("{ip}:{port}");
+    validate_hop_inputs(
+        method,
+        request_target,
+        &host_port,
+        content_type,
+        bearer_token,
+    )?;
     let request = build_hop_request_with_auth(
         method,
         request_target,
@@ -543,5 +575,34 @@ mod relay_tests {
         );
         let s = String::from_utf8(raw).unwrap();
         assert!(s.contains("Authorization: Bearer secret-tok\r\n"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn call_kubelet_with_auth_rejects_crlf_and_space_injection() {
+        let err = call_kubelet_with_auth(
+            "127.0.0.1",
+            DEAD_PORT,
+            "GET",
+            "/pods/u/containers/a HTTP/1.1\r\nX-Smuggled: 1",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid kubelet hop"), "{err}");
+
+        let err_tok = call_kubelet_with_auth(
+            "127.0.0.1",
+            DEAD_PORT,
+            "GET",
+            "/pods/u/containers/a/log",
+            None,
+            None,
+            Some("tok\r\nX-Evil: 1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_tok.contains("invalid kubelet hop"), "{err_tok}");
     }
 }

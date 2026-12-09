@@ -159,3 +159,37 @@ fn ensure_kubeconfig_writes_mode_0600() {
     assert_eq!(mode, 0o600, "kubeconfig carrying bearer token must be 0600");
     let _ = std::fs::remove_dir_all(&dd);
 }
+
+#[test]
+fn ensure_kubeconfig_embeds_server_ca_for_https_and_rejects_bad_ca_path() {
+    let dd = tmp_dir("https-ca");
+    let tls_dir = dd.join("server/tls");
+    std::fs::create_dir_all(&tls_dir).unwrap();
+    let ca_file = tls_dir.join("server-ca.crt");
+    std::fs::write(
+        &ca_file,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let path = ensure_kubeconfig(&dd, "https://127.0.0.1:6443", "node-tok").unwrap();
+    let rendered = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        rendered.contains(&format!("certificate-authority: {}", ca_file.display())),
+        "{rendered}"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Control characters / newlines in explicit CA path are rejected.
+    assert!(ensure_kubeconfig_with_ca(
+        &dd,
+        "https://127.0.0.1:6443",
+        "node-tok",
+        Some(Path::new("/tmp/ca.crt\ninsecure-skip-tls-verify: true")),
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&dd);
+}

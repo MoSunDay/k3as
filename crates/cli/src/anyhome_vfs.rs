@@ -81,11 +81,27 @@ pub(crate) fn validate_filename(name: &filename3) -> Result<&OsStr, nfsstat3> {
     Ok(OsStr::from_bytes(bytes))
 }
 
+/// Guard a directory path before `lookup`, `readdir`, `create`, `remove`, or
+/// `rename`: the directory itself must be a real directory (never a symlink)
+/// whose canonical path stays within the canonical export root.
+pub(crate) fn ensure_dir_within_root(root: &Path, dir: &Path) -> Result<(), nfsstat3> {
+    let canon_root = std::fs::canonicalize(root).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(nfsstat3::NFS3ERR_NOTDIR);
+    }
+    let canon = std::fs::canonicalize(dir).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
+    if !canon.starts_with(&canon_root) {
+        return Err(nfsstat3::NFS3ERR_ACCES);
+    }
+    Ok(())
+}
+
 /// Guard a resolved path before `read`, `write`, or `setattr`: reject symlinks
 /// outright (preventing symlink-to-host-file reads/writes outside the export
 /// root) and verify the canonical parent stays under the canonical export root.
 pub(crate) fn ensure_within_root(root: &Path, path: &Path) -> Result<(), nfsstat3> {
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = std::fs::canonicalize(root).map_err(|_| nfsstat3::NFS3ERR_IO)?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(nfsstat3::NFS3ERR_BADTYPE);
@@ -97,10 +113,7 @@ pub(crate) fn ensure_within_root(root: &Path, path: &Path) -> Result<(), nfsstat
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        let canon_parent = std::fs::canonicalize(parent).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err(nfsstat3::NFS3ERR_ACCES);
-        }
+        ensure_dir_within_root(root, parent)?;
     }
     Ok(())
 }
@@ -356,6 +369,7 @@ impl FSMap {
         let valid_name = validate_filename(objectname)?;
         let ent = self.find_entry(dirid)?;
         let mut path = self.sym_to_path(&ent.name).await;
+        ensure_dir_within_root(&self.root, &path)?;
         let objectname_osstr = valid_name.to_os_string();
         path.push(&objectname_osstr);
         ensure_within_root(&self.root, &path)?;

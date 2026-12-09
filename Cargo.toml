@@ -31,9 +31,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.2"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["init-pro"]
 repository = "https://github.com/MoSunDay/k3as"

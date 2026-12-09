@@ -7,7 +7,8 @@ use serde_json::json;
 
 use crate::kubelet_hop::{build_hop_request, parse_hop_response};
 use crate::pod_io::{
-    exec_target, internal_ip, kubelet_port, log_target, parse_tail_lines, validate_exec_command,
+    exec_target, internal_ip, kubelet_port, log_target, parse_tail_lines, validate_container_name,
+    validate_exec_command,
 };
 
 fn node_with_port(port_json: &str) -> serde_json::Value {
@@ -151,4 +152,33 @@ fn hop_response_framing_content_length_and_chunked() {
     // Truncation / garbage are hard errors -> surfaced as 502 relay failures.
     assert!(parse_hop_response(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nshort").is_err());
     assert!(parse_hop_response(b"nope").is_err());
+}
+
+#[test]
+fn container_name_and_internal_ip_reject_smuggling_and_traversal() {
+    assert!(validate_container_name("-").is_ok());
+    assert!(validate_container_name("app-1_a.b").is_ok());
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../other",
+        "a/b",
+        "a?tailLines=1",
+        "a HTTP/1.1\r\nX-Evil: 1",
+        "a\nb",
+    ] {
+        assert!(
+            validate_container_name(bad).is_err(),
+            "container {bad:?} must be rejected"
+        );
+    }
+
+    let bad_ip_node = json!({
+        "status": {"addresses": [
+            {"type": "InternalIP", "address": "127.0.0.1\r\nX-Evil: 1"},
+            {"type": "InternalIP", "address": "evil.example.com"},
+        ]}
+    });
+    assert_eq!(internal_ip(&bad_ip_node), None);
 }

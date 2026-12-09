@@ -18,6 +18,63 @@ use crate::watch::WatchConn;
 
 use super::{tcp_connect, HttpError, CONNECT_TIMEOUT, READ_TIMEOUT};
 
+/// Hard upper bound on a single buffered HTTP response from the apiserver
+/// (matches `kubectl` and `apiserver::kubelet_hop`, guarding against OOM).
+pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Hard upper bound on watch response headers before `\r\n\r\n`.
+pub(super) const MAX_WATCH_HEADER_BYTES: usize = 64 * 1024;
+
+fn validate_request_inputs(
+    method: &str,
+    path: &str,
+    content_type: &str,
+    token: Option<&str>,
+) -> Result<(), HttpError> {
+    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || path.is_empty()
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || has_ctl(content_type)
+        || token.is_some_and(has_ctl)
+    {
+        return Err(HttpError::BadResponse(
+            "invalid HTTP request parameters (control characters or whitespace)".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn read_response_capped<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
+    let mut raw: Vec<u8> = Vec::with_capacity(4096);
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some((start, Some(len))) = response_shape(&raw) {
+            if raw.len() >= start + len as usize {
+                break;
+            }
+        }
+        let n = tokio::time::timeout(read_timeout, stream.read(&mut buf))
+            .await
+            .map_err(|_| HttpError::Io("timed out reading response".to_string()))?
+            .map_err(|e| HttpError::Io(format!("read response: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if raw.len() > max_bytes {
+            return Err(HttpError::BadResponse(format!(
+                "response exceeds {max_bytes}-byte limit"
+            )));
+        }
+    }
+    Ok(raw)
+}
+
 /// Underlying transport stream for [`HttpJson`] and [`WatchConn`]: plain TCP
 /// or rustls-verified TLS.
 pub enum KubeStream {
@@ -318,6 +375,7 @@ impl HttpJson {
         body: Option<&Value>,
         content_type: &str,
     ) -> Result<(u16, Vec<u8>), HttpError> {
+        validate_request_inputs(method, path, content_type, self.token.as_deref())?;
         let mut stream = self.connect().await?;
         let payload = body.map(|v| v.to_string());
         let req = self.request_head_ct(method, path, payload.as_deref(), content_type);
@@ -330,23 +388,7 @@ impl HttpJson {
             .await
             .map_err(|e| HttpError::Io(format!("flush request: {e}")))?;
 
-        let mut raw: Vec<u8> = Vec::with_capacity(4096);
-        let mut buf = [0u8; 8192];
-        loop {
-            if let Some((start, Some(len))) = response_shape(&raw) {
-                if raw.len() >= start + len as usize {
-                    break;
-                }
-            }
-            let n = tokio::time::timeout(self.read_timeout, stream.read(&mut buf))
-                .await
-                .map_err(|_| HttpError::Io("timed out reading response".to_string()))?
-                .map_err(|e| HttpError::Io(format!("read response: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&buf[..n]);
-        }
+        let raw = read_response_capped(&mut stream, self.read_timeout, MAX_RESPONSE_BYTES).await?;
         parse_response(&raw)
     }
 
@@ -428,6 +470,7 @@ impl HttpJson {
     /// Open a watch stream (`GET` with the connection kept open). The caller
     /// consumes events via [`WatchConn::next_line`] until it returns `None`.
     pub async fn watch(&self, path: &str) -> Result<WatchConn<KubeStream>, HttpError> {
+        validate_request_inputs("GET", path, "application/json", self.token.as_deref())?;
         let mut stream = self.connect().await?;
         let req = self.request_head("GET", path, None);
         stream
@@ -454,6 +497,11 @@ impl HttpJson {
                 return Err(HttpError::BadResponse("watch closed before headers".into()));
             }
             head.extend_from_slice(&buf[..n]);
+            if head.len() > MAX_WATCH_HEADER_BYTES {
+                return Err(HttpError::BadResponse(format!(
+                    "watch response headers exceed {MAX_WATCH_HEADER_BYTES}-byte limit"
+                )));
+            }
         };
         let (code, content_length, chunked) = parse_head(&head[..boundary])?;
         if code != 200 {

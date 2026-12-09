@@ -12,13 +12,13 @@
 #  containerd/runc/cni into the binary, which needs network during build.)
 ARG EMBED=0
 
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.95-bookworm AS builder
 ARG EMBED
 # rust-toolchain.toml says `channel = "stable"`; RUSTUP_TOOLCHAIN overrides it
-# so rustup uses the image's preinstalled 1.89.0 instead of downloading
+# so rustup uses the image's preinstalled 1.95.0 instead of downloading
 # "stable" (which fails in an offline build and would silently track the
 # latest stable online, defeating the pin). Keep in lock-step with FROM.
-ENV RUSTUP_TOOLCHAIN=1.89.0
+ENV RUSTUP_TOOLCHAIN=1.95.0
 WORKDIR /src
 # librocksdb-sys (rdb storage backend) runs bindgen in its build script,
 # which needs libclang present at build time. Hoisted above every COPY so

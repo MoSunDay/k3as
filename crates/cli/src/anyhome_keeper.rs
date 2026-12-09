@@ -139,9 +139,7 @@ pub fn sync_workspaces(
                 // Invalid id shape: skip, do not fail the batch.
                 None => continue,
             };
-            let dir = workspace_dir(fs_root, &export_path);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("workspace dir {}: {e}", dir.display()))?;
+            let dir = ensure_real_dir_under(fs_root, &export_path)?;
             // Agent workspaces additionally get the shared persona/tools
             // bytes (Q37): `skills/`, `tools/`, `mem/` plus a `prompt.md`
             // template -- created ONLY when absent, never overwritten (the
@@ -149,31 +147,121 @@ pub fn sync_workspaces(
             // node-local `prepare_workspace` only adds the per-node
             // `.opencoder` symlink on top).
             if kind == "agent" {
-                scaffold_agent_workspace(&dir)?;
+                scaffold_agent_workspace(fs_root, &dir)?;
             }
         }
     }
     // Pod workspaces and custom shared paths (T7.5, Q43): plain mkdir -p,
     // no scaffold -- the bytes belong to the pod/container, not the keeper.
     for export_path in pod_dirs {
-        let dir = workspace_dir(fs_root, export_path);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("pod workspace dir {}: {e}", dir.display()))?;
+        ensure_real_dir_under(fs_root, export_path)?;
     }
     Ok(())
 }
 
-/// Lay down the shared agent-workspace bytes (create-if-absent). Fails the
-/// batch on a real I/O error, like the directory materialization above.
-fn scaffold_agent_workspace(dir: &Path) -> Result<(), String> {
-    for sub in ["skills", "tools", "mem"] {
-        std::fs::create_dir_all(dir.join(sub))
-            .map_err(|e| format!("agent workspace dir {}: {e}", dir.join(sub).display()))?;
+/// Create `fs_root/<export_path>` component-by-component, rejecting any symlink
+/// or parent-traversal segment so an NFS client cannot redirect the server-side
+/// workspace keeper onto a host path outside `fs_root`.
+fn ensure_real_dir_under(fs_root: &Path, export_path: &str) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(fs_root)
+        .map_err(|e| format!("workspace root {}: {e}", fs_root.display()))?;
+    let rel = Path::new(export_path.trim_start_matches('/'));
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "workspace dir {} is not a real directory",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&cur)
+                            .map_err(|ce| format!("workspace dir {}: {ce}", cur.display()))?;
+                    }
+                    Err(e) => return Err(format!("workspace dir {}: {e}", cur.display())),
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "rejected invalid workspace export path {export_path:?}"
+                ))
+            }
+        }
     }
-    let prompt = dir.join("prompt.md");
-    if !prompt.exists() {
-        std::fs::write(&prompt, AGENT_PROMPT_TEMPLATE)
-            .map_err(|e| format!("agent workspace {}: {e}", prompt.display()))?;
+    let canon =
+        std::fs::canonicalize(&cur).map_err(|e| format!("workspace dir {}: {e}", cur.display()))?;
+    if !canon.starts_with(&canon_root) {
+        return Err(format!(
+            "workspace dir {} escapes export root {}",
+            cur.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(canon)
+}
+
+/// Lay down the shared agent-workspace bytes (create-if-absent), never
+/// following symlinks placed inside the workspace tree.
+fn scaffold_agent_workspace(fs_root: &Path, dir: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let canon_root = std::fs::canonicalize(fs_root)
+        .map_err(|e| format!("workspace root {}: {e}", fs_root.display()))?;
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("agent workspace dir {}: {e}", dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(format!(
+            "agent workspace dir {} escapes root",
+            dir.display()
+        ));
+    }
+    for sub in ["skills", "tools", "mem"] {
+        let sub_path = canon_dir.join(sub);
+        match std::fs::symlink_metadata(&sub_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "agent workspace dir {} is not a real directory",
+                        sub_path.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&sub_path)
+                    .map_err(|ce| format!("agent workspace dir {}: {ce}", sub_path.display()))?;
+            }
+            Err(e) => return Err(format!("agent workspace dir {}: {e}", sub_path.display())),
+        }
+    }
+    let prompt = canon_dir.join("prompt.md");
+    match std::fs::symlink_metadata(&prompt) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "agent workspace {} must not be a symlink",
+                    prompt.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&prompt)
+            {
+                Ok(mut file) => file
+                    .write_all(AGENT_PROMPT_TEMPLATE.as_bytes())
+                    .map_err(|we| format!("agent workspace {}: {we}", prompt.display()))?,
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(format!("agent workspace {}: {ce}", prompt.display())),
+            }
+        }
+        Err(e) => return Err(format!("agent workspace {}: {e}", prompt.display())),
     }
     Ok(())
 }
@@ -186,9 +274,7 @@ const AGENT_PROMPT_TEMPLATE: &str = "# Agent persona
 Edit this file to define the agent persona (system prompt). It is passed to the runner via --prompt-file; spec.prompt remains the per-run task.
 ";
 
-/// Join an export path (`/workflow/<id>`) onto the fs root. The export path
-/// always starts at `/`, so the join replaces the root instead of climbing
-/// out of it.
+#[cfg(test)]
 fn workspace_dir(fs_root: &Path, export_path: &str) -> PathBuf {
     fs_root.join(export_path.trim_start_matches('/'))
 }
@@ -486,6 +572,25 @@ mod tests {
         assert!(ws.join("memory.txt").is_file());
         assert!(root.join("team/shared").is_dir());
         assert!(root.join("pod/default/next").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_symlinked_agent_workspace_dir() {
+        let root = tmp_dir("symlink-agent");
+        let outside =
+            std::env::temp_dir().join(format!("init-pro-keeper-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join("agent")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("agent/evil")).unwrap();
+
+        let err = sync_workspaces(&root, &[], &["evil".to_string()], &[]).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(!outside.join("skills").exists());
+        assert!(!outside.join("prompt.md").exists());
+
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

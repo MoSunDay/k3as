@@ -30,22 +30,50 @@ const DEFAULT_KUBELET_PORT: u16 = 10250;
 
 // ---------------------------------------------------------------- pure parts
 
-/// Read `metadata.uid`; missing/empty -> `None` (upstream always sets it,
-/// but hand-written fixtures may not -> explicit 404, not a panic).
+/// Validate a single URI path segment for `container` (`-` sentinel or safe
+/// container name) so a `?container=` query value can never inject HTTP
+/// request lines, headers, query parameters, or path traversals into the
+/// kubelet hop.
+pub(crate) fn validate_container_name(container: &str) -> Result<(), String> {
+    if container == "-" {
+        return Ok(());
+    }
+    let valid = !container.is_empty()
+        && container.len() <= 253
+        && container != "."
+        && container != ".."
+        && container
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid container name {container:?}: must be '-' or a safe single path segment"
+        ))
+    }
+}
+
+/// Read `metadata.uid`; missing/empty/malformed -> `None` (upstream always sets
+/// it, but hand-written fixtures may not -> explicit 404, not a panic or CRLF).
 pub(crate) fn pod_uid(pod: &Value) -> Option<String> {
     pod.pointer("/metadata/uid")
         .and_then(Value::as_str)
-        .filter(|uid| !uid.is_empty())
+        .filter(|uid| !uid.is_empty() && validate_container_name(uid).is_ok())
         .map(str::to_string)
 }
 
-/// First `status.addresses[]` entry of type `InternalIP`.
+/// First valid `status.addresses[]` entry of type `InternalIP` (parsed as an
+/// [`std::net::IpAddr`] so arbitrary hostnames or CRLF payloads can never reach
+/// the kubelet hop).
 pub(crate) fn internal_ip(node: &Value) -> Option<String> {
     let addresses = node.pointer("/status/addresses")?.as_array()?;
     for address in addresses {
         if address.get("type").and_then(Value::as_str) == Some("InternalIP") {
             if let Some(ip) = address.get("address").and_then(Value::as_str) {
-                return Some(ip.to_string());
+                if let Ok(parsed) = ip.trim().parse::<std::net::IpAddr>() {
+                    return Some(parsed.to_string());
+                }
             }
         }
     }
@@ -253,6 +281,9 @@ pub(crate) async fn pod_log(
         .map(String::as_str)
         .unwrap_or("-")
         .to_string();
+    if let Err(msg) = validate_container_name(&container) {
+        return status_failure(StatusCode::BAD_REQUEST, "BadRequest", msg);
+    }
     relay(
         &st,
         &namespace,
@@ -287,6 +318,9 @@ pub(crate) async fn pod_exec(
         .map(String::as_str)
         .unwrap_or("-")
         .to_string();
+    if let Err(msg) = validate_container_name(&container) {
+        return status_failure(StatusCode::BAD_REQUEST, "BadRequest", msg);
+    }
     relay(
         &st,
         &namespace,

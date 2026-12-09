@@ -15,7 +15,7 @@ pub struct ParsedRef {
 }
 
 /// `sha256:` + 64 lowercase hex only (docker's v2 rule).
-fn valid_digest(d: &str) -> bool {
+pub(crate) fn valid_digest(d: &str) -> bool {
     match d.strip_prefix("sha256:") {
         Some(hex) => {
             hex.len() == 64

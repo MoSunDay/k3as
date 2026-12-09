@@ -423,7 +423,7 @@ pub fn node_object(
             }],
             "addresses": [{"type": "InternalIP", "address": node_ip}],
             "nodeInfo": {
-                "kubeletVersion": "init-pro-0.2.0",
+                "kubeletVersion": concat!("init-pro-", env!("CARGO_PKG_VERSION")),
                 "containerRuntimeVersion": runtime_version,
                 "operatingSystem": "linux",
                 "architecture": "amd64",

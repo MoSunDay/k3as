@@ -6,7 +6,7 @@
 
 [English](README.md) | **中文**
 
-![Rust](https://img.shields.io/badge/Rust-stable%20(1.89)-ce422b?logo=rust)
+![Rust](https://img.shields.io/badge/Rust-stable%20(1.95)-ce422b?logo=rust)
 ![Edition](https://img.shields.io/badge/Edition-2021-orange)
 ![License](https://img.shields.io/badge/License-Apache--2.0-blue)
 ![Status](https://img.shields.io/badge/Phase%201-done%20%C2%B7%20Phase%202%20WIP-green)
@@ -185,7 +185,7 @@ e2e 套件**，外加一个独立的 **`INIT_PRO_EMBED=1` 打包作业**
 （`stage-fresh-dir-test.sh`）。
 
 多阶段 [`Dockerfile`](Dockerfile) 在一个精简镜像中构建单一二进制
-（rust:1.89 构建器 → debian:bookworm-slim 运行时），并安装每个 multicall 符号链接：
+（rust:1.95 构建器 → debian:bookworm-slim 运行时），并安装每个 multicall 符号链接：
 
 ```bash
 docker build -t init-pro .                 # 加 --build-arg EMBED=1 以内嵌 peer
