@@ -95,6 +95,7 @@ fn build_ca_params() -> std::io::Result<CertificateParams> {
         KeyUsagePurpose::KeyCertSign,
         KeyUsagePurpose::CrlSign,
     ];
+    ca_params.use_authority_key_identifier_extension = true;
     Ok(ca_params)
 }
 
@@ -132,6 +133,9 @@ fn sign_leaf(
         KeyUsagePurpose::KeyEncipherment,
     ];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // RFC 5280 / OpenSSL 3.2+ (Python 3.13 VERIFY_X509_STRICT) requires
+    // Authority Key Identifier on leaf certs signed by a CA.
+    leaf_params.use_authority_key_identifier_extension = true;
     let leaf_cert = leaf_params
         .signed_by(&leaf_key, ca_cert, ca_key)
         .map_err(io_err)?;
@@ -536,6 +540,34 @@ mod tests {
             "expected ~10-year validity, got {}..{}",
             ca.not_before.year(),
             ca.not_after.year()
+        );
+    }
+
+    #[test]
+    fn generated_certs_carry_ski_and_aki_extensions() {
+        let mat = generate_self_signed(&["127.0.0.1".to_string()]).expect("generate");
+        let ca_der = rustls_pemfile::certs(&mut mat.ca_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("ca der");
+        let leaf_der = rustls_pemfile::certs(&mut mat.cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("leaf der");
+        assert_eq!(ca_der.len(), 1);
+        assert_eq!(leaf_der.len(), 1);
+        // OID 2.5.29.14 (Subject Key Identifier): 06 03 55 1d 0e
+        const OID_SKI: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x0e];
+        // OID 2.5.29.35 (Authority Key Identifier): 06 03 55 1d 23
+        const OID_AKI: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
+        assert!(
+            ca_der[0]
+                .as_ref()
+                .windows(OID_SKI.len())
+                .any(|w| w == OID_SKI),
+            "CA cert must carry Subject Key Identifier (RFC 5280)"
+        );
+        assert!(
+            leaf_der[0].as_ref().windows(OID_AKI.len()).any(|w| w == OID_AKI),
+            "serving leaf cert must carry Authority Key Identifier (OpenSSL 3.2+ VERIFY_X509_STRICT)"
         );
     }
 }

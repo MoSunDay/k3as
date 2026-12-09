@@ -360,6 +360,7 @@ F4=""
 if [[ -n "$B_UID" && -n "$A_IP" ]]; then
   for _ in $(seq 1 60); do
     R="$(curl -s --max-time 35 -X POST -H 'Content-Type: application/json' \
+      -H 'Authorization: Bearer dev' \
       -d "{\"command\":[\"/netpod\",\"get\",\"$A_IP\",\"8080\"]}" \
       "http://127.0.0.1:$KUBELET_PORT/pods/$B_UID/containers/netpod/exec" 2>/dev/null || true)"
     grep -q "netpod-ok ping" <<<"$R" && { F4=1; break; }
@@ -625,6 +626,7 @@ sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv
         A2_UID="${A2%% *}"
         for _ in $(seq 1 60); do
           R="$(curl -s --max-time 35 -X POST -H 'Content-Type: application/json' \
+            -H 'Authorization: Bearer dev' \
             -d "{\"command\":[\"/netpod\",\"get\",\"$B2_IP\",\"8080\"]}" \
             "http://127.0.0.1:$KUBELET2_PORT/pods/$A2_UID/containers/netpod/exec" 2>/dev/null || true)"
           grep -q "netpod-ok ping" <<<"$R" && { F8=1; break; }

@@ -11,8 +11,7 @@
 //! `ClusterRoleBinding` with `PolicyRule`/`Subject`/`RoleRef` semantics —
 //! enough for the apiserver authz middleware (`apiserver::authz`) to do
 //! verbs × apiGroups × resources × resourceNames matching. No
-//! `aggregationRule`, no escalation/overlap tooling, no subresources in
-//! rules (the base resource matches). Wire format is JSON-only (Q10).
+//! `aggregationRule`, no escalation/overlap tooling, subresources are matched explicitly (e.g. `pods/log`, `pods/exec`). Wire format is JSON-only (Q10).
 
 use kube_core::metadata::{ListMeta, ObjectMeta, TypeMeta};
 use serde::{Deserialize, Serialize};
@@ -84,8 +83,7 @@ pub struct PolicyRule {
     /// API groups; `""` = core, `"*"` = all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_groups: Vec<String>,
-    /// Resources (plural); `"*"` = all. Subresources are not matched
-    /// separately in this subset (the base resource covers them).
+    /// Resources (plural); `"*"` = all. Subresources are matched explicitly (`pods` does not grant `pods/exec`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<String>,
     /// Restrict to named objects; empty = all names.
@@ -174,6 +172,7 @@ pub struct ClusterRoleBindingList {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleRef {
+    #[serde(default)]
     pub api_group: String,
     pub kind: String,
     pub name: String,
@@ -185,6 +184,7 @@ pub struct RoleRef {
 #[serde(rename_all = "camelCase")]
 pub struct Subject {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_group: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

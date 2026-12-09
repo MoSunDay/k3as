@@ -98,6 +98,7 @@ BATTERY=(
   sandbox-e2e.sh
   inference-fake-e2e.sh
   auth-e2e.sh
+  security-e2e.sh
   soak-e2e.sh
 )
 # Battery profile knobs (exported for the children only): soak-e2e.sh runs a

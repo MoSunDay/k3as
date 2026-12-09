@@ -265,7 +265,18 @@ else
       -- "$@" >"$TMP/sig$signo.out" 2>"$TMP/sig$signo.err" &
     epid=$!
     if cpid="$(holder_pid "$epid")"; then
-      kill "-$signo" "$cpid"
+      # Retry briefly: PID 1 in a fresh pid-ns silently ignores SIGTERM until
+      # execve + shell `trap` installation finish; bounded so a real bug fails
+      # fast instead of hanging forever.
+      local i
+      for i in $(seq 1 50); do
+        kill "-$signo" "$cpid" 2>/dev/null || break
+        kill -0 "$epid" 2>/dev/null || break
+        sleep 0.1
+      done
+      if kill -0 "$epid" 2>/dev/null; then
+        kill -9 "$cpid" 2>/dev/null || true
+      fi
       set +e
       wait "$epid"
       RC=$?
@@ -299,7 +310,7 @@ else
     else
       bad "E9 --netns (holder [$HOLDER_NET] joiner [$JOIN_NET])"
     fi
-    kill "$CPID" 2>/dev/null || true
+    kill -9 "$CPID" 2>/dev/null || true
     set +e
     wait "$HOLD" 2>/dev/null
     set -e

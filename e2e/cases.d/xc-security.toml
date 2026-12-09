@@ -1,0 +1,17 @@
+# Cross-cutting security hardening gate (v0.3.1-trial / v0.3.2-trial closure):
+# real-wire security boundaries exercised end-to-end against the live `init-pro`
+# binary (TLS concurrency/CA/key-perms, RBAC subresource & tunnel isolation,
+# Pod admission & log/exec validation, HTTPS agent + kubelet :10250 Bearer auth
+# & tunnel fallback + Secret 0600/prune + exec NoNewPrivs, live Anyhome NFSv3
+# symlink/traversal/OOM hardening, Registry wire checks, TLS flannel CA
+# kubeconfig, and builtin image puller digest-pinning & traversal rejection).
+
+[[suite]]
+id = "security-e2e"
+script = "scripts/security-e2e.sh"
+runner = "battery"
+layer = 9
+todos = []
+cases = ["SEC1", "SEC2", "SEC3", "SEC4", "SEC5", "SEC6", "SEC7", "SEC8"]
+skip = ["no-binary", "no-curl", "no-python3", "no-openssl", "no-root", "no-busybox"]
+title = "security hardening wire e2e (TLS slowloris/CA/0600, RBAC subresource/tunnel, admission/CRLF, HTTPS agent + :10250 Bearer/Secret 0600/exec, Anyhome NFSv3 symlink escape, Registry, TLS flannel CA, builtin image digest-pinning)"
