@@ -43,6 +43,8 @@ pub struct KubeletConfig {
     /// `--token`/`INIT_PRO_TOKEN` passthrough — `None` keeps the v1
     /// default of anonymous plain-HTTP access.
     pub server_token: Option<String>,
+    /// Optional PEM-encoded CA bundle for `https://` apiserver endpoints.
+    pub server_ca_pem: Option<Vec<u8>>,
 }
 
 impl KubeletConfig {
@@ -68,6 +70,7 @@ impl KubeletConfig {
             builtin_rootfs: crate::engine::RootfsMode::Host,
             gpu_inventory: crate::gpu::GpuInventorySource::Auto,
             server_token: None,
+            server_ca_pem: None,
         }
     }
 
@@ -93,6 +96,12 @@ impl KubeletConfig {
     /// Attach the apiserver bearer token (T1.3a, Q47 P3).
     pub fn with_server_token(mut self, token: Option<String>) -> Self {
         self.server_token = token;
+        self
+    }
+
+    /// Attach an explicit CA PEM bundle for `https://` apiserver URLs.
+    pub fn with_server_ca_pem(mut self, ca_pem: Option<Vec<u8>>) -> Self {
+        self.server_ca_pem = ca_pem;
         self
     }
 

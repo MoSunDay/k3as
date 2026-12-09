@@ -148,3 +148,14 @@ fn c8_restart_streak_resets_after_a_stable_run() {
         "saturating, never wraps into a short delay"
     );
 }
+
+#[test]
+fn ensure_kubeconfig_writes_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dd = std::env::temp_dir().join(format!("init-pro-flannel-kc-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dd);
+    let path = ensure_kubeconfig(&dd, "https://127.0.0.1:6443", "tok-secret").unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "kubeconfig carrying bearer token must be 0600");
+    let _ = std::fs::remove_dir_all(&dd);
+}

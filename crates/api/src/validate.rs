@@ -107,6 +107,7 @@ pub fn validate_pod_spec(spec: Option<&Value>, path: &str) -> Result<(), String>
             }
         }
     }
+    validate_volumes(spec, path)?;
     Ok(())
 }
 
@@ -217,6 +218,82 @@ fn validate_gpu_env_conflict(container: &Value, path: &str) -> Result<(), String
                 "{path}/env[{i}]: Forbidden: {name} is set by the platform from the GPU \
                  allocation ledger (Q61): remove the explicit entry"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Safe single path-component check for Pod volume / ConfigMap / Secret names
+/// that the kubelet projects onto `<log-root>/<uid>/volumes/<kind>/<name>` or
+/// interpolates into API paths.
+fn is_safe_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s != "."
+        && s != ".."
+        && !s
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b == 0 || b < 0x20 || b == 0x7f)
+}
+
+fn validate_volumes(spec: &Value, path: &str) -> Result<(), String> {
+    let Some(volumes) = spec.get("volumes").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (i, vol) in volumes.iter().enumerate() {
+        let vpath = format!("{path}/volumes[{i}]");
+        if let Some(name) = vol.get("name").and_then(Value::as_str) {
+            if !is_safe_path_segment(name) {
+                return Err(format!(
+                    "{vpath}/name: Invalid value: {name:?}: must be a safe single path segment"
+                ));
+            }
+        }
+        if let Some(cm_name) = vol.pointer("/configMap/name").and_then(Value::as_str) {
+            if !is_safe_path_segment(cm_name) {
+                return Err(format!(
+                    "{vpath}/configMap/name: Invalid value: {cm_name:?}: must be a safe single path segment"
+                ));
+            }
+        }
+        if let Some(sec_name) = vol.pointer("/secret/secretName").and_then(Value::as_str) {
+            if !is_safe_path_segment(sec_name) {
+                return Err(format!(
+                    "{vpath}/secret/secretName: Invalid value: {sec_name:?}: must be a safe single path segment"
+                ));
+            }
+        }
+        if let Some(nfs) = vol.get("nfs").and_then(Value::as_object) {
+            if let Some(server) = nfs.get("server").and_then(Value::as_str) {
+                let bad_server = server.is_empty()
+                    || server.starts_with('-')
+                    || server.bytes().any(|b| {
+                        b.is_ascii_whitespace()
+                            || b < 0x20
+                            || b == 0x7f
+                            || matches!(b, b',' | b'/' | b'\\' | 0)
+                    });
+                if bad_server {
+                    return Err(format!(
+                        "{vpath}/nfs/server: Invalid value: {server:?}: invalid NFS server address"
+                    ));
+                }
+            }
+            if let Some(nfs_path) = nfs.get("path").and_then(Value::as_str) {
+                let has_parent = std::path::Path::new(nfs_path)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+                let bad_path = !nfs_path.starts_with('/')
+                    || has_parent
+                    || nfs_path
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f || b == 0);
+                if bad_path {
+                    return Err(format!(
+                        "{vpath}/nfs/path: Invalid value: {nfs_path:?}: must be a clean absolute path without '..'"
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -480,5 +557,33 @@ mod tests {
         assert!(admit("argoproj.io", "Workflow", &json!({"spec": {}})).is_ok());
         assert!(admit("", "Pod", &json!({"metadata": {"name": "p"}})).is_ok());
         assert!(admit("apps", "Deployment", &json!({"metadata": {"name": "d"}})).is_ok());
+    }
+
+    #[test]
+    fn volume_admission_rejects_traversal_and_nfs_flag_injection() {
+        let bad_cases = [
+            json!({"spec": {"containers": [], "volumes": [{"name": "/", "emptyDir": {}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "../etc", "emptyDir": {}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "ok", "configMap": {"name": "../kube-system/configmaps/x"}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "ok", "secret": {"secretName": "../other/secrets/s"}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "ok", "nfs": {"server": "-o", "path": "/"}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "ok", "nfs": {"server": "127.0.0.1:2049", "path": "/a/../etc"}}]}}),
+            json!({"spec": {"containers": [], "volumes": [{"name": "ok", "nfs": {"server": "127.0.0.1:2049", "path": "relative/path"}}]}}),
+        ];
+        for body in &bad_cases {
+            assert!(admit("", "Pod", body).is_err(), "must reject: {body}");
+        }
+        let good = json!({
+            "spec": {
+                "containers": [],
+                "volumes": [
+                    {"name": "scratch", "emptyDir": {}},
+                    {"name": "cfg", "configMap": {"name": "app-config"}},
+                    {"name": "sec", "secret": {"secretName": "app-secret"}},
+                    {"name": "ws", "nfs": {"server": "127.0.0.1:11111", "path": "/workspaces/w1"}}
+                ]
+            }
+        });
+        assert!(admit("", "Pod", &good).is_ok());
     }
 }

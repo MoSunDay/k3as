@@ -379,3 +379,28 @@ fn push_retry_counter_caps_at_max() {
     assert_eq!(next_push_retry(&json!({"pushRetries": "x"})), Some(1));
     assert_eq!(next_push_retry(&json!({"pushRetries": -1})), Some(1));
 }
+
+#[test]
+fn validate_build_spec_blocks_flag_injection_and_remote_urls() {
+    let ok = json!({
+        "spec": {
+            "source": {"context": "/src/app/", "dockerfile": "/abs/Dockerfile"},
+            "args": ["ENV=prod"]
+        }
+    });
+    assert!(validate_build_spec(&ok, "127.0.0.1:5000/app:v1").is_ok());
+
+    for bad in [
+        json!({"spec": {"source": {"context": "--network=host"}}}),
+        json!({"spec": {"source": {"context": "https://evil.example/repo.git"}}}),
+        json!({"spec": {"source": {"context": "git://evil.example/repo.git"}}}),
+        json!({"spec": {"source": {"context": "/src/app", "dockerfile": "--file=/etc/shadow"}}}),
+        json!({"spec": {"source": {"context": "/src/app"}, "args": ["--add-host=x:1.2.3.4"]}}),
+    ] {
+        assert!(
+            validate_build_spec(&bad, "127.0.0.1:5000/app:v1").is_err(),
+            "must reject {bad}"
+        );
+    }
+    assert!(validate_build_spec(&ok, "--tag=evil").is_err());
+}

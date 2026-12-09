@@ -24,7 +24,23 @@ use crate::api::{respond, v2_error, RegState, PUSH_SEQ};
 use crate::store;
 use crate::validate;
 
+/// Hard upper bound on a single staged blob upload (8 GiB).
+const MAX_BLOB_UPLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 fn new_uuid() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok()
+    {
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        return out;
+    }
     format!(
         "{}-{:x}",
         crate::now_millis(),
@@ -77,7 +93,11 @@ pub(crate) fn query_map(q: Option<&str>) -> HashMap<String, String> {
 /// orphan that only the boot sweep (or the hourly sweep in gc.rs) would
 /// reclaim.
 async fn append_body(body: Body, path: &Path) -> io::Result<u64> {
-    match append_chunks(body, path).await {
+    append_body_with_limit(body, path, MAX_BLOB_UPLOAD_BYTES).await
+}
+
+async fn append_body_with_limit(body: Body, path: &Path, limit: u64) -> io::Result<u64> {
+    match append_chunks_with_limit(body, path, limit).await {
         Ok(n) => Ok(n),
         Err(e) => {
             // Best-effort: the IO error is the one worth reporting, a
@@ -95,18 +115,28 @@ async fn append_body(body: Body, path: &Path) -> io::Result<u64> {
     }
 }
 
-/// The append itself: open (create) the staging file, stream the body,
-/// flush. Every error path is the caller's cue to unlink.
-async fn append_chunks(body: Body, path: &Path) -> io::Result<u64> {
+/// The append itself: open (create) the staging file, stream the body up to
+/// `limit` total staged bytes, flush. Every error path is the caller's cue to unlink.
+async fn append_chunks_with_limit(body: Body, path: &Path, limit: u64) -> io::Result<u64> {
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .await?;
+    let existing = file.metadata().await.map(|m| m.len()).unwrap_or(0);
     let mut stream = body.into_data_stream();
     let mut n = 0u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(io::Error::other)?;
+        let next_total = existing
+            .saturating_add(n)
+            .saturating_add(chunk.len() as u64);
+        if next_total > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("blob upload exceeds {limit} byte limit"),
+            ));
+        }
         file.write_all(&chunk).await?;
         n += chunk.len() as u64;
     }
@@ -161,6 +191,13 @@ pub(crate) async fn create(st: &RegState, repo: &str, query: Option<&str>, body:
         let uuid = new_uuid();
         let staged = store::upload_file(&st.root, &uuid);
         if let Err(e) = append_body(body, &staged).await {
+            if e.kind() == io::ErrorKind::FileTooLarge {
+                return v2_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "SIZE_INVALID",
+                    "blob upload exceeds maximum allowed size",
+                );
+            }
             tracing::warn!(target: "init-pro", error = %e, "registry: monolithic upload failed");
             return v2_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -229,6 +266,13 @@ async fn current_len(st: &RegState, uuid: &str) -> Option<u64> {
 
 /// PATCH `/v2/<name>/blobs/uploads/<uuid>` — append streamed chunks.
 pub(crate) async fn patch(st: &RegState, repo: &str, uuid: &str, req: Request) -> Response {
+    if !validate::valid_repo_name(repo) {
+        return v2_error(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "invalid repository name",
+        );
+    }
     let (parts, body) = req.into_parts();
     let Some(cur) = current_len(st, uuid).await else {
         return v2_error(
@@ -265,6 +309,11 @@ pub(crate) async fn patch(st: &RegState, repo: &str, uuid: &str, req: Request) -
             headers.push(("Docker-Upload-UUID", uuid.to_string()));
             respond(StatusCode::ACCEPTED, &headers, "")
         }
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => v2_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "SIZE_INVALID",
+            "blob upload exceeds maximum allowed size",
+        ),
         Err(e) => {
             tracing::warn!(target: "init-pro", error = %e, "registry: upload append failed");
             v2_error(
@@ -284,6 +333,13 @@ pub(crate) async fn finish(
     query: Option<&str>,
     req: Request,
 ) -> Response {
+    if !validate::valid_repo_name(repo) {
+        return v2_error(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "invalid repository name",
+        );
+    }
     let q = query_map(query);
     let Some(digest) = q.get("digest") else {
         return v2_error(
@@ -323,6 +379,13 @@ pub(crate) async fn finish(
     }
     let staged = store::upload_file(&st.root, uuid);
     if let Err(e) = append_body(body, &staged).await {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            return v2_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "SIZE_INVALID",
+                "blob upload exceeds maximum allowed size",
+            );
+        }
         tracing::warn!(target: "init-pro", error = %e, "registry: upload finalize append failed");
         return v2_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -443,5 +506,28 @@ mod tests {
         assert_eq!(q.get("mount").unwrap(), "sha256:bb");
         assert_eq!(q.get("empty").unwrap(), "");
         assert!(query_map(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_enforces_upload_size_limit_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("init-pro-reg-limit-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let staged = dir.join("upload-oversize");
+        let err = append_body_with_limit(Body::from("0123456789"), &staged, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        assert!(!staged.exists(), "oversized upload must be cleaned up");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn new_uuid_is_unpredictable_and_valid() {
+        let a = new_uuid();
+        let b = new_uuid();
+        assert_ne!(a, b);
+        assert!(valid_uuid(&a) && valid_uuid(&b));
+        assert_eq!(a.len(), 32);
     }
 }

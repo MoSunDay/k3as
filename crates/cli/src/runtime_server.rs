@@ -340,18 +340,10 @@ pub(crate) async fn spawn_server_plane(
     let tls = if b.tls_san.is_empty() {
         None
     } else {
-        match apiserver::generate_self_signed(&b.tls_san).and_then(|m| {
-            let ca_path = cfg
-                .data_dir
-                .join("server")
-                .join("tls")
-                .join("server-ca.crt");
-            if let Some(dir) = ca_path.parent() {
-                std::fs::create_dir_all(dir)?;
-                std::fs::write(&ca_path, &m.ca_pem)?;
-            }
-            apiserver::acceptor(&m)
-        }) {
+        let tls_dir = cfg.data_dir.join("server").join("tls");
+        match apiserver::load_or_generate_self_signed(&tls_dir, &b.tls_san)
+            .and_then(|m| apiserver::acceptor(&m))
+        {
             Ok(a) => {
                 tracing::info!(target: "init-pro", role,
                     sans = ?b.tls_san, "serving TLS armed (T1.3a, Q47)");

@@ -85,6 +85,30 @@ pub(crate) fn fused_layers(
     Ok(())
 }
 
+/// Hard upper bound on decompressed bytes unpacked from a single image layer
+/// (guards against gzip/zstd decompression bombs exhausting node disk).
+const MAX_LAYER_UNPACK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+struct CappedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::other(format!(
+                "layer exceeds unpacked size limit ({} bytes)",
+                self.limit
+            )));
+        }
+        Ok(n)
+    }
+}
+
 /// Open + decode one blob, run the guarded entry loop over dest.
 fn apply_archive(
     blob: &Path,
@@ -92,17 +116,32 @@ fn apply_archive(
     comp: Compression,
     mode: WhiteoutMode,
 ) -> Result<(), String> {
+    apply_archive_with_limit(blob, dest, comp, mode, MAX_LAYER_UNPACK_BYTES)
+}
+
+fn apply_archive_with_limit(
+    blob: &Path,
+    dest: &Path,
+    comp: Compression,
+    mode: WhiteoutMode,
+    max_bytes: u64,
+) -> Result<(), String> {
     // `dest` must exist: the on-disk symlink guard resolves the layer root
     // canonically, and a root that does not exist yet cannot be resolved.
     std::fs::create_dir_all(dest).map_err(|e| format!("create layer dir: {e}"))?;
     let file = std::fs::File::open(blob).map_err(|e| format!("open layer: {e}"))?;
-    let mut arch: tar::Archive<Box<dyn Read>> = match comp {
-        Compression::Gzip => tar::Archive::new(Box::new(flate2::read::GzDecoder::new(file))),
-        Compression::Zstd => tar::Archive::new(Box::new(
+    let inner: Box<dyn Read> = match comp {
+        Compression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+        Compression::Zstd => Box::new(
             zstd::stream::read::Decoder::new(file).map_err(|e| format!("zstd layer: {e}"))?,
-        )),
-        Compression::Raw => tar::Archive::new(Box::new(file)),
+        ),
+        Compression::Raw => Box::new(file),
     };
+    let mut arch = tar::Archive::new(CappedReader {
+        inner,
+        read: 0,
+        limit: max_bytes,
+    });
     let entries = arch.entries().map_err(|e| format!("read layer: {e}"))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("read layer entry: {e}"))?;
@@ -290,7 +329,8 @@ fn write_entry<R: Read>(
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
     let header = entry.header();
-    let perm = header.mode().unwrap_or(0o644) & 0o7777;
+    // Strip SUID/SGID bits (`0o6000`) while keeping sticky + rwx permissions.
+    let perm = header.mode().unwrap_or(0o644) & 0o1777;
     match header.entry_type() {
         tar::EntryType::Directory => {
             std::fs::create_dir_all(&target).map_err(|e| format!("mkdir: {e}"))?;
@@ -311,10 +351,11 @@ fn write_entry<R: Read>(
                 .flatten()
                 .unwrap_or_default()
                 .into_owned();
-            if header.entry_type() == tar::EntryType::Symlink && link.is_absolute() {
-                // An absolute link target leaves the layer root by
-                // construction (C1): the link itself is the escape hatch a
-                // later layer would write through.
+            if header.entry_type() == tar::EntryType::Symlink
+                && (link.is_absolute() || symlink_escapes_root(name, &link))
+            {
+                // An absolute or root-escaping relative symlink leaves the
+                // layer root by construction (C1): reject before it lands.
                 return Err(format!(
                     "layer entry escapes root: symlink {} -> {}",
                     target.display(),
@@ -344,6 +385,33 @@ fn write_entry<R: Read>(
         }
         _ => Ok(()), // fifos/sockets/etc: images should not ship them
     }
+}
+
+/// True when a relative symlink placed at `entry_name` inside the layer root
+/// lexically traverses above the layer root via `..`.
+fn symlink_escapes_root(entry_name: &Path, link: &Path) -> bool {
+    let mut depth: usize = entry_name
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    for comp in link.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
 }
 
 fn list_children(dir: &Path) -> Result<Vec<String>, String> {

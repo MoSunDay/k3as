@@ -9,6 +9,9 @@
 //! full CRUD + watch + discovery for the group. Wire format is JSON-only
 //! (decision **Q10**).
 
+pub use workflow_model::cron::{
+    CronWorkflow, CronWorkflowList, CronWorkflowSpec, CronWorkflowStatus, StopStrategy,
+};
 pub use workflow_model::*;
 
 use crate::schema::{SchemaRegistry, Scope};

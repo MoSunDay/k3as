@@ -46,9 +46,14 @@ ENV INIT_PRO_VENDOR=${EMBED} \
 RUN cargo build --workspace --locked --release
 
 FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates iproute2 iptables nfs-common \
+    && rm -rf /var/lib/apt/lists/*
 # The binary is a multicall dispatcher; install it under every alias so
 # `docker exec <ctr> kubectl ...` and symlink-style invocation both work.
+# Also ship the dedicated hardened agent-runner binary (T7.7/Q63).
 COPY --from=builder /src/target/release/init-pro /usr/local/bin/init-pro
+COPY --from=builder /src/target/release/agent-runner /usr/local/bin/agent-runner
 RUN for a in server agent kubectl ctr crictl containerd etcd flannel; do \
         ln -s init-pro /usr/local/bin/$a; \
     done

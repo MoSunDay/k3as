@@ -317,6 +317,41 @@ pub(super) fn set_container_image(obj: &mut Value, container: &str, image: &str)
 /// `docker build` argv for `build`, tagged with `reference` and labeled with
 /// the owning pipeline so the host daemon can be pruned back to
 /// [`BUILD_IMAGE_RETENTION`] images (T8.3 bug fix B8).
+/// Reject CLI option injection (leading `-`), control chars, or remote URL
+/// build contexts (`http://`, `https://`, `git://`, `ssh://`, `://`) before
+/// invoking the host `docker build` daemon. Local absolute paths remain allowed.
+pub(super) fn validate_build_spec(build: &Value, reference: &str) -> Result<(), String> {
+    let bad_chars = |s: &str| s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r');
+    let context = str_at(build, "/spec/source/context").trim();
+    if context.starts_with('-') || bad_chars(context) {
+        return Err(format!("invalid build context {context:?}"));
+    }
+    let ctx_lower = context.to_ascii_lowercase();
+    if ctx_lower.contains("://")
+        || ctx_lower.starts_with("github.com/")
+        || ctx_lower.starts_with("git@")
+    {
+        return Err(format!(
+            "remote URL build context is forbidden: {context:?}"
+        ));
+    }
+    let dockerfile = str_at(build, "/spec/source/dockerfile").trim();
+    if dockerfile.starts_with('-') || bad_chars(dockerfile) {
+        return Err(format!("invalid dockerfile path {dockerfile:?}"));
+    }
+    let reference = reference.trim();
+    if reference.is_empty() || reference.starts_with('-') || bad_chars(reference) {
+        return Err(format!("invalid image reference {reference:?}"));
+    }
+    for arg in string_array(build.pointer("/spec/args")) {
+        let trimmed = arg.trim();
+        if trimmed.starts_with('-') || bad_chars(trimmed) {
+            return Err(format!("invalid build arg {trimmed:?}"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_args(build: &Value, reference: &str) -> Vec<String> {
     let context = str_at(build, "/spec/source/context").trim();
     let mut args = vec!["build".to_string()];

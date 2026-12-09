@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use intaglio::osstr::SymbolTable;
@@ -66,6 +66,45 @@ pub(crate) enum CreateFSObject {
     Symlink((sattr3, nfspath3)),
 }
 
+/// Validate a single NFS filename component: reject empty, `.`, `..`, any `/`
+/// or NUL byte so client-supplied wire filenames can never escape the export root.
+pub(crate) fn validate_filename(name: &filename3) -> Result<&OsStr, nfsstat3> {
+    let bytes: &[u8] = name.as_ref();
+    if bytes.is_empty()
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return Err(nfsstat3::NFS3ERR_INVAL);
+    }
+    Ok(OsStr::from_bytes(bytes))
+}
+
+/// Guard a resolved path before `read`, `write`, or `setattr`: reject symlinks
+/// outright (preventing symlink-to-host-file reads/writes outside the export
+/// root) and verify the canonical parent stays under the canonical export root.
+pub(crate) fn ensure_within_root(root: &Path, path: &Path) -> Result<(), nfsstat3> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(nfsstat3::NFS3ERR_BADTYPE);
+        }
+        let canon = std::fs::canonicalize(path).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
+        if !canon.starts_with(&canon_root) {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let canon_parent = std::fs::canonicalize(parent).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
+    }
+    Ok(())
+}
+
 impl FSMap {
     pub(crate) fn new(root: PathBuf) -> FSMap {
         // create root entry
@@ -87,16 +126,40 @@ impl FSMap {
     pub(crate) async fn sym_to_path(&self, symlist: &[Symbol]) -> PathBuf {
         let mut ret = self.root.clone();
         for i in symlist.iter() {
-            ret.push(self.intern.get(*i).unwrap());
+            if let Some(seg) = self.intern.get(*i) {
+                ret.push(seg);
+            }
         }
         ret
     }
 
     pub(crate) async fn sym_to_fname(&self, symlist: &[Symbol]) -> OsString {
         if let Some(x) = symlist.last() {
-            self.intern.get(*x).unwrap().into()
+            self.intern.get(*x).map(Into::into).unwrap_or_default()
         } else {
-            "".into()
+            OsString::new()
+        }
+    }
+
+    /// Rewrite cached `name` and `path_to_id` mappings for `fileid` and every
+    /// cached descendant after a rename so directory renames never leave stale
+    /// pre-rename paths in the VFS map.
+    pub(crate) fn rename_subtree(&mut self, old_prefix: &[Symbol], new_prefix: &[Symbol]) {
+        let ids: Vec<fileid3> = self
+            .id_to_path
+            .iter()
+            .filter_map(|(&id, ent)| ent.name.starts_with(old_prefix).then_some(id))
+            .collect();
+        for id in ids {
+            let Some(ent) = self.id_to_path.get_mut(&id) else {
+                continue;
+            };
+            let old_name = ent.name.clone();
+            let mut updated = new_prefix.to_vec();
+            updated.extend_from_slice(&old_name[old_prefix.len()..]);
+            ent.name = updated.clone();
+            self.path_to_id.remove(&old_name);
+            self.path_to_id.insert(updated, id);
         }
     }
 
@@ -290,10 +353,12 @@ impl FSMap {
         objectname: &filename3,
         object: &CreateFSObject,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
+        let valid_name = validate_filename(objectname)?;
         let ent = self.find_entry(dirid)?;
         let mut path = self.sym_to_path(&ent.name).await;
-        let objectname_osstr = OsStr::from_bytes(objectname).to_os_string();
+        let objectname_osstr = valid_name.to_os_string();
         path.push(&objectname_osstr);
+        ensure_within_root(&self.root, &path)?;
 
         match object {
             CreateFSObject::Directory => {

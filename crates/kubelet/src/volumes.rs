@@ -69,6 +69,20 @@ fn is_safe_uid(uid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Volume / ConfigMap / Secret names become single path segments under
+/// `<log-root>/<uid>/volumes/<kind>/<name>` and API URL segments: reject
+/// empties, `.`, `..`, path separators, NULs, and control characters so a
+/// malicious Pod spec can never mount `/` or traverse across namespaces.
+fn is_safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 253
+        && seg != "."
+        && seg != ".."
+        && !seg
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b == 0 || b < 0x20 || b == 0x7f)
+}
+
 /// Directory of one emptyDir volume.
 pub fn empty_dir_path(log_root: &Path, uid: &str, name: &str) -> PathBuf {
     volume_dir(log_root, uid, "emptyDir", name)
@@ -129,6 +143,12 @@ async fn ensure_one_volume(
     vol: &VolumeSpec,
     log_root: &Path,
 ) -> Result<(), String> {
+    if !is_safe_uid(&view.uid) {
+        return Err(format!("rejected invalid pod uid {:?}", view.uid));
+    }
+    if !is_safe_segment(&vol.name) {
+        return Err(format!("rejected invalid volume name {:?}", vol.name));
+    }
     match &vol.kind {
         VolumeKind::EmptyDir => {
             tokio::fs::create_dir_all(empty_dir_path(log_root, &view.uid, &vol.name))
@@ -136,12 +156,18 @@ async fn ensure_one_volume(
                 .map_err(|e| format!("create emptyDir {}: {e}", vol.name))
         }
         VolumeKind::ConfigMap { name } => {
+            if !is_safe_segment(name) {
+                return Err(format!("rejected invalid configMap name {name:?}"));
+            }
             let path = format!("/api/v1/namespaces/{}/configmaps/{name}", view.namespace);
-            refresh_files(client, &path, view, log_root, "configMap", name).await
+            refresh_files(client, &path, view, log_root, "configMap", name, 0o644).await
         }
         VolumeKind::Secret { name } => {
+            if !is_safe_segment(name) {
+                return Err(format!("rejected invalid secret name {name:?}"));
+            }
             let path = format!("/api/v1/namespaces/{}/secrets/{name}", view.namespace);
-            refresh_files(client, &path, view, log_root, "secret", name).await
+            refresh_files(client, &path, view, log_root, "secret", name, 0o600).await
         }
         VolumeKind::Nfs { server, path, .. } => {
             let dir = nfs_volume_path(log_root, &view.uid, &vol.name);
@@ -171,6 +197,7 @@ async fn refresh_files(
     log_root: &Path,
     kind: &str,
     object_name: &str,
+    file_mode: u32,
 ) -> Result<(), String> {
     let (code, body) = client
         .get_json(path)
@@ -180,15 +207,27 @@ async fn refresh_files(
         return Err(format!("GET {path} -> HTTP {code}"));
     }
     let dir = volume_dir(log_root, &view.uid, kind, object_name);
-    apply_if_changed(&dir, &data_map(&body)).await.map(|_| ())
+    apply_if_changed_with_mode(&dir, &data_map(&body), file_mode)
+        .await
+        .map(|_| ())
 }
 
 /// Compare the fingerprint of `data` against the `.fingerprint` marker and
 /// (re)write the key files + marker when it differs. Returns true when
-/// files were written; `Ok(false)` is the steady-state no-op. The
-/// fingerprint covers only safe keys — unsafe entries never land on disk,
-/// so they must not drive rewrites either.
+/// files were written; `Ok(false)` is the steady-state no-op.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn apply_if_changed(dir: &Path, data: &BTreeMap<String, String>) -> Result<bool, String> {
+    apply_if_changed_with_mode(dir, data, 0o644).await
+}
+
+/// [`apply_if_changed`] with explicit file mode (`0o600` for Secrets, `0o644`
+/// for ConfigMaps) plus stale-key pruning so deleted keys never linger on disk.
+async fn apply_if_changed_with_mode(
+    dir: &Path,
+    data: &BTreeMap<String, String>,
+    file_mode: u32,
+) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
     let safe: BTreeMap<String, String> = data
         .iter()
         .filter(|(k, _)| is_safe_key(k))
@@ -207,9 +246,24 @@ async fn apply_if_changed(dir: &Path, data: &BTreeMap<String, String>) -> Result
         .await
         .map_err(|e| format!("create volume dir {}: {e}", dir.display()))?;
     for (key, value) in &safe {
-        tokio::fs::write(dir.join(key), value.as_bytes())
+        let key_path = dir.join(key);
+        tokio::fs::write(&key_path, value.as_bytes())
             .await
-            .map_err(|e| format!("write {}: {e}", dir.join(key).display()))?;
+            .map_err(|e| format!("write {}: {e}", key_path.display()))?;
+        let _ =
+            tokio::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(file_mode)).await;
+    }
+    // Prune stale key files left behind by an earlier revision of the object.
+    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str != FINGERPRINT_FILE && !safe.contains_key(name_str) {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
     }
     tokio::fs::write(&marker, &fp)
         .await
@@ -233,7 +287,13 @@ fn data_map(body: &Value) -> BTreeMap<String, String> {
 /// Keys become file names under the volume dir: reject empties, path
 /// separators, NULs, and the marker name itself (traversal/overwrite guard).
 fn is_safe_key(key: &str) -> bool {
-    !key.is_empty() && key != FINGERPRINT_FILE && !key.contains('/') && !key.contains('\0')
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key != FINGERPRINT_FILE
+        && !key.contains('/')
+        && !key.contains('\\')
+        && !key.contains('\0')
 }
 
 /// Remove one pod's whole per-pod dir, `volumes/` included; NotFound is
@@ -328,16 +388,31 @@ pub fn resolve_mounts(
     uid: &str,
     log_root: &Path,
 ) -> Vec<Mount> {
+    if !is_safe_uid(uid) {
+        return Vec::new();
+    }
+    let root = volume_root(log_root, uid);
     spec.volume_mounts
         .iter()
         .filter_map(|m| {
             let vol = volumes.iter().find(|v| v.name == m.name)?;
+            if !is_safe_segment(&vol.name) {
+                return None;
+            }
             let (host_path, readonly) = match &vol.kind {
                 VolumeKind::EmptyDir => (empty_dir_path(log_root, uid, &vol.name), m.read_only),
                 VolumeKind::ConfigMap { name } => {
+                    if !is_safe_segment(name) {
+                        return None;
+                    }
                     (volume_dir(log_root, uid, "configMap", name), true)
                 }
-                VolumeKind::Secret { name } => (volume_dir(log_root, uid, "secret", name), true),
+                VolumeKind::Secret { name } => {
+                    if !is_safe_segment(name) {
+                        return None;
+                    }
+                    (volume_dir(log_root, uid, "secret", name), true)
+                }
                 // nfs honors BOTH flags (unlike configMap/secret, which
                 // force true): the mount-level readOnly ORs with the
                 // volume-source readOnly (T-anyhome, Q36).
@@ -346,6 +421,9 @@ pub fn resolve_mounts(
                     m.read_only || *read_only,
                 ),
             };
+            if !host_path.starts_with(&root) {
+                return None;
+            }
             Some(Mount {
                 container_path: m.mount_path.clone(),
                 host_path: host_path.to_string_lossy().into_owned(),

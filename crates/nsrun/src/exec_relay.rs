@@ -23,6 +23,8 @@ pub(crate) struct RelayIo {
     pub(crate) status_w: RawFd,
     pub(crate) root: RawFd,
     pub(crate) devnull: RawFd,
+    /// Open `<cgroup_dir>/cgroup.procs` fd (-1 when container has no dedicated cgroup).
+    pub(crate) cgroup_procs: RawFd,
     /// mnt, ipc, uts, net, cgroup (-1 when the kernel has none), pid.
     pub(crate) ns: [RawFd; 6],
     /// Parent-side ends relay A must close.
@@ -61,13 +63,10 @@ pub(crate) fn relay_a(spec: &ExecSpec, io: RelayIo) -> ! {
         "join net namespace",
         libc::CLONE_NEWNET as libc::c_int,
     );
-    if io.ns[4] >= 0 {
-        join(
-            io.ns[4],
-            "join cgroup namespace",
-            libc::CLONE_NEWCGROUP as libc::c_int,
-        );
-    }
+    // NOTE: cgroup membership (`cgroup.procs`) and `CLONE_NEWCGROUP` are
+    // applied inside relay B so relay A stays in the engine's cgroup (does not
+    // consume container `pids.max`/memory) and relay B migrates from the host
+    // cgroup namespace before entering the container's cgroup namespace.
     // pid LAST: it only takes effect for relay B, the fork below.
     join(
         io.ns[5],
@@ -91,6 +90,12 @@ pub(crate) fn relay_a(spec: &ExecSpec, io: RelayIo) -> ! {
             for fd in [io.stdout_w, io.stderr_w, io.pid_w, io.status_w] {
                 sys::close_fd(fd);
             }
+            if io.cgroup_procs >= 0 {
+                sys::close_fd(io.cgroup_procs);
+            }
+            if io.ns[4] >= 0 {
+                sys::close_fd(io.ns[4]);
+            }
             // Same decode rule as the engine's waitpid helpers
             // (WIFEXITED -> code, WIFSIGNALED -> 128+WTERMSIG, else 255).
             sys::exit_raw(sys::waitpid_blocking(b).unwrap_or(255));
@@ -107,8 +112,27 @@ pub(crate) fn relay_b(spec: &ExecSpec, io: RelayIo) -> ! {
     sys::dup2(io.devnull, 0).unwrap_or_else(|e| fail("stdio", e));
     sys::dup2(io.stdout_w, 1).unwrap_or_else(|e| fail("stdio", e));
     sys::dup2(io.stderr_w, 2).unwrap_or_else(|e| fail("stdio", e));
-    caps::apply(caps::DEFAULT_CAPS);
-    sys::set_no_new_privs().unwrap_or_else(|e| fail("no_new_privs", e));
+    // Join the target container's cgroup BEFORE entering its cgroup namespace
+    // and BEFORE dropping capabilities/uid so limits (memory/cpu/pids) apply
+    // identically to the container's main process.
+    if io.cgroup_procs >= 0 {
+        sys::write_all(io.cgroup_procs, b"0\n")
+            .unwrap_or_else(|e| fail("join container cgroup", e));
+    }
+    if io.ns[4] >= 0 {
+        sys::setns(io.ns[4], libc::CLONE_NEWCGROUP as libc::c_int)
+            .unwrap_or_else(|e| fail("join cgroup namespace", e));
+    }
+    caps::apply(spec.caps);
+    if spec.no_new_privs {
+        sys::set_no_new_privs().unwrap_or_else(|e| fail("no_new_privs", e));
+    }
+    sys::setgroups_empty().unwrap_or_else(|e| fail("groups", e));
+    sys::setgid(spec.gid).unwrap_or_else(|e| fail("switch user", e));
+    sys::setuid(spec.uid).unwrap_or_else(|e| fail("switch user", e));
+    // Re-arm PR_SET_PDEATHSIG after setgid/setuid (commit_creds clears it on
+    // non-root credential transitions, mirroring child.rs C10).
+    sys::set_pdeathsig().unwrap_or_else(|e| fail("parent-death signal (pre-exec)", e));
     let cstring = |items: &[String], what: &str| -> Vec<CString> {
         items
             .iter()

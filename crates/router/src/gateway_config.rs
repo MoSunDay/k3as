@@ -42,11 +42,46 @@ fn passive_health() -> HealthConfig {
 /// on demand because openrusty's hot-reload `discover` treats a *missing*
 /// dir as a hard IO error (only `bootstrap` tolerates it), which would make
 /// every Ingress config apply fail on a fresh host.
+fn plugins_noop_dir() -> &'static std::path::Path {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::OnceLock;
+    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0u32..16 {
+            let name = if attempt == 0 {
+                format!("init-pro-router-no-plugins-{pid}")
+            } else {
+                format!("init-pro-router-no-plugins-{pid}-{attempt}")
+            };
+            let candidate = base.join(name);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    return candidate;
+                }
+                Ok(_) => continue, // symlink or non-dir pre-planted by another user
+                Err(_) => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    if builder.create(&candidate).is_ok() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        let fallback = base.join(format!("init-pro-router-no-plugins-{pid}"));
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    })
+}
+
 fn plugins_noop() -> PluginsConfig {
-    let dir = std::env::temp_dir().join("init-pro-router-no-plugins");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(dir = %dir.display(), error = %e, "cannot create plugin no-op dir");
-    }
+    let dir = plugins_noop_dir();
     PluginsConfig {
         dir: dir.to_string_lossy().into_owned(),
         order: Vec::new(),
@@ -315,12 +350,7 @@ mod tests {
         assert_eq!(cfg.routes.len(), 1);
         assert_eq!(cfg.routes[0].path_prefix, "/");
         assert!(cfg.routes[0].host.is_none());
-        assert_eq!(
-            cfg.plugins.dir,
-            std::env::temp_dir()
-                .join("init-pro-router-no-plugins")
-                .to_string_lossy()
-        );
+        assert_eq!(cfg.plugins.dir, plugins_noop_dir().to_string_lossy());
     }
 
     #[test]

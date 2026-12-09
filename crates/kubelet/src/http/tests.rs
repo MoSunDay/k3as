@@ -236,3 +236,58 @@ fn body_read_budgets_are_declared() {
     assert_eq!(BODY_READ_TIMEOUT, Duration::from_secs(30));
     assert_eq!(READ_TIMEOUT, Duration::from_secs(10));
 }
+
+#[tokio::test]
+async fn https_client_verifies_apiserver_tls_and_rejects_untrusted_ca() {
+    let mat = apiserver::generate_self_signed(&["127.0.0.1".to_string()]).expect("tls");
+    let acc = apiserver::acceptor(&mat).expect("acceptor");
+    // Grab an ephemeral port, drop listener, and hand the SocketAddr to apiserver::serve.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let store: std::sync::Arc<dyn storage::StorageBackend> =
+        std::sync::Arc::new(storage::EmbeddedStorage::new());
+    let handle = tokio::spawn(async move {
+        let _ = apiserver::serve(
+            api::SchemaRegistry::with_core_v1(),
+            store,
+            addr,
+            addr.to_string(),
+            apiserver::ServeOptions {
+                tls: Some(acc),
+                ..Default::default()
+            },
+            std::future::pending(),
+        )
+        .await;
+    });
+
+    // Wait briefly for apiserver::serve to bind the port.
+    let url = format!("https://127.0.0.1:{}", addr.port());
+    let good = HttpJson::parse_url_with_ca(&url, Some(mat.ca_pem.as_bytes().to_vec())).unwrap();
+    let mut last_err = None;
+    let mut got = None;
+    for _ in 0..40 {
+        match good.get_json("/api").await {
+            Ok(v) => {
+                got = Some(v);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+    let (code, body) = got.unwrap_or_else(|| panic!("https GET /api failed: {last_err:?}"));
+    assert_eq!(code, 200);
+    assert_eq!(body["kind"], "APIVersions");
+
+    // Wrong CA must fail TLS verification (never skips cert validation).
+    let other_mat = apiserver::generate_self_signed(&["127.0.0.1".to_string()]).expect("other");
+    let bad =
+        HttpJson::parse_url_with_ca(&url, Some(other_mat.ca_pem.as_bytes().to_vec())).unwrap();
+    assert!(bad.get_json("/api").await.is_err(), "wrong CA must fail");
+
+    handle.abort();
+}

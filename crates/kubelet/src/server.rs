@@ -38,8 +38,8 @@ use std::time::Duration;
 // (`std::path::Path` is spelled fully-qualified below — `Path` here is the
 // axum route-param extractor.)
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -55,6 +55,13 @@ pub(crate) const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Literal `{container}` token meaning "auto-pick" (see module docs).
 const AUTO_PICK: &str = "-";
+
+/// Cap request bodies on the local kubelet listener (exec command JSON is tiny).
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Cap bytes read from a single container log file (matches apiserver relay cap)
+/// so an unrotated multi-GB log can never OOM the kubelet.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Immutable shared handler state (`pub(crate)` so the in-crate test
 /// module can mount the same router on an ephemeral loopback port).
@@ -108,7 +115,55 @@ pub(crate) fn router(state: ServerState) -> Router {
             "/pods/{pod_uid}/containers/{container}/exec",
             post(exec_handler),
         )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Enforce `Authorization: Bearer <server_token>` on `:10250` whenever the
+/// agent was started with a bearer token (closing unauthenticated LAN RCE on
+/// `/exec` and secret leakage on `/log`). When `server_token` is `None`,
+/// dev/no-auth mode remains untouched.
+fn check_auth(cfg: &KubeletConfig, headers: &HeaderMap) -> Option<Response> {
+    let expected = cfg.server_token.as_deref().filter(|t| !t.is_empty())?;
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    match provided {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => None,
+        _ => Some(failure(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token for kubelet local API",
+        )),
+    }
+}
+
+/// Read up to the last `max_bytes` of a container log file (bounded memory).
+pub(crate) async fn read_log_capped(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    if len > max_bytes {
+        file.seek(std::io::SeekFrom::Start(len - max_bytes)).await?;
+    }
+    let cap = len.min(max_bytes) as usize;
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    file.take(max_bytes).read_to_end(&mut out).await?;
+    Ok(out)
 }
 
 // ---- pure helpers (unit-tested without spawning; see server_tests.rs) ------
@@ -170,6 +225,14 @@ pub(crate) fn resolve_log_path(
     pod_uid: &str,
     container: &str,
 ) -> Option<PathBuf> {
+    if pod_uid.is_empty()
+        || pod_uid == "."
+        || pod_uid == ".."
+        || pod_uid.contains('/')
+        || pod_uid.contains('\0')
+    {
+        return None;
+    }
     let pod_dir = log_root.join(pod_uid);
     // Dated layout first: max over every date dir by (attempt, date).
     let mut best: Option<(u32, String, PathBuf)> = None;
@@ -309,8 +372,12 @@ fn log_success(bytes: Vec<u8>) -> Response {
 async fn log_handler(
     State(st): State<ServerState>,
     Path((pod_uid, container)): Path<(String, String)>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    if let Some(unauth) = check_auth(&st.cfg, &headers) {
+        return unauth;
+    }
     let tail = match parse_tail_lines(query.as_deref()) {
         Ok(t) => t,
         Err(msg) => return failure(StatusCode::BAD_REQUEST, &msg),
@@ -339,7 +406,7 @@ async fn log_handler(
             ),
         );
     };
-    match tokio::fs::read(&path).await {
+    match read_log_capped(&path, MAX_LOG_BYTES).await {
         Ok(bytes) => log_success(match tail {
             None => bytes,
             Some(n) => tail_lines(&bytes, n).into_owned(),
@@ -356,8 +423,12 @@ async fn log_handler(
 async fn exec_handler(
     State(st): State<ServerState>,
     Path((pod_uid, container)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(unauth) = check_auth(&st.cfg, &headers) {
+        return unauth;
+    }
     let command = match parse_exec_command(&body) {
         Ok(cmd) => cmd,
         Err(msg) => return failure(StatusCode::BAD_REQUEST, &msg),

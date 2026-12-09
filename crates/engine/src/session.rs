@@ -313,9 +313,8 @@ fn run_one(
     fb: &mut FrameBuffer,
 ) -> io::Result<Outcome> {
     let id = spec.id.clone();
-    // T4.13 M4 (Q53): execs with an empty env inherit the CONTAINER's
-    // merged env (image env + pod env) — k8s exec semantics.
-    let container_env = spec.env.clone();
+    // T4.13 M4 (Q53): execs inherit the container's merged env + security
+    // identity (uid/gid/caps/no_new_privs/cgroup).
     let mut log = match spec
         .log_path
         .as_deref()
@@ -342,6 +341,14 @@ fn run_one(
             send_error(stream, &format!("spawn {}: {e}", spec.id))?;
             return Ok(Outcome::Continue);
         }
+    };
+    let exec_ctx = exec::ExecContext {
+        env: spec.env.clone(),
+        uid: run.uid,
+        gid: run.gid,
+        caps: run.caps,
+        no_new_privs: run.no_new_privs,
+        cgroup_dir: child.cgroup_dir().map(std::path::Path::to_path_buf),
     };
     send_event(
         stream,
@@ -378,7 +385,7 @@ fn run_one(
                     &mut child,
                     &mut live_exec,
                     &mut exec_seq,
-                    &container_env,
+                    &exec_ctx,
                 )? {
                     let _ = log.as_mut().map(|l| l.finish());
                     return Ok(Outcome::Exit);
@@ -435,7 +442,7 @@ fn peer_request(
     child: &mut Child,
     live_exec: &mut Option<(String, nsrun::ExecProc)>,
     exec_seq: &mut u64,
-    container_env: &[String],
+    exec_ctx: &exec::ExecContext,
 ) -> io::Result<Option<Outcome>> {
     if frame.kind == FrameKind::Stdin {
         send_error(stream, "stdin frames are refused (Q50)")?;
@@ -472,14 +479,7 @@ fn peer_request(
             } else if live_exec.is_some() {
                 send_error(stream, "exec busy: one in-flight exec per engine (Q50)")?;
             } else {
-                // T4.13 M4 (Q53): an empty exec env means "the container's
-                // merged env" (the kubelet pump sends none).
-                let env = if env.is_empty() {
-                    container_env.to_vec()
-                } else {
-                    env
-                };
-                match exec::start(child.pid(), argv, env, workdir) {
+                match exec::start(child.pid(), argv, env, workdir, exec_ctx) {
                     Ok(mut proc) => {
                         let exec_id = exec::next_exec_id(exec_seq);
                         // The relay writes its pid report before execve, so

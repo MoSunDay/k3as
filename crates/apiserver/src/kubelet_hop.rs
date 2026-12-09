@@ -35,8 +35,25 @@ pub fn build_hop_request(
     content_type: Option<&str>,
     body: Option<&[u8]>,
 ) -> Vec<u8> {
+    build_hop_request_with_auth(method, target, host_port, content_type, body, None)
+}
+
+/// [`build_hop_request`] with an optional `Authorization: Bearer <token>`
+/// header used by the agent's local tunnel dialer when authenticating to the
+/// node's kubelet `:10250` endpoint.
+pub fn build_hop_request_with_auth(
+    method: &str,
+    target: &str,
+    host_port: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+) -> Vec<u8> {
     let mut head =
         format!("{method} {target} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
+        head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
     match (content_type, body) {
         (Some(ct), Some(payload)) => head.push_str(&format!(
             "Accept: application/json\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n",
@@ -176,13 +193,27 @@ pub async fn call_kubelet(
     content_type: Option<&str>,
     body: Option<Vec<u8>>,
 ) -> Result<KubeletReply, String> {
+    call_kubelet_with_auth(ip, port, method, request_target, content_type, body, None).await
+}
+
+/// [`call_kubelet`] with an optional `Authorization: Bearer <token>` header.
+pub async fn call_kubelet_with_auth(
+    ip: &str,
+    port: u16,
+    method: &str,
+    request_target: &str,
+    content_type: Option<&str>,
+    body: Option<Vec<u8>>,
+    bearer_token: Option<&str>,
+) -> Result<KubeletReply, String> {
     let host_port = format!("{ip}:{port}");
-    let request = build_hop_request(
+    let request = build_hop_request_with_auth(
         method,
         request_target,
         &host_port,
         content_type,
         body.as_deref(),
+        bearer_token,
     );
     let raw = tokio::time::timeout(HOP_TIMEOUT, hop_exchange((ip.to_string(), port), request))
         .await
@@ -282,6 +313,30 @@ pub(crate) async fn call_kubelet_relayed(
 ) -> Result<KubeletReply, String> {
     let direct = call_kubelet(ip, port, method, request_target, content_type, body.clone()).await;
     match direct {
+        // When the kubelet enforces bearer auth on `:10250`, an unauthenticated
+        // direct hop receives 401; transparently route via the authenticated
+        // agent's live reverse tunnel (which presents the agent's kubelet token).
+        Ok(reply) if reply.code == 401 && tunnels.is_live(node_name) => {
+            let relayed = tunnels
+                .submit(
+                    node_name,
+                    method,
+                    request_target,
+                    content_type,
+                    body.as_deref(),
+                )
+                .await
+                .map_err(|relay_err| {
+                    format!("direct kubelet returned 401; reverse tunnel fallback: {relay_err}")
+                })?;
+            tracing::debug!(
+                target: "init-pro",
+                node = node_name,
+                method,
+                "kubelet hop served via authenticated reverse tunnel after direct 401"
+            );
+            Ok(relayed)
+        }
         Ok(reply) => Ok(reply),
         Err(direct_err) => {
             if !tunnels.is_live(node_name) {
@@ -426,5 +481,67 @@ mod relay_tests {
             "tunnel never consulted for HTTP-level answers"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_direct_response_falls_back_to_live_tunnel() {
+        let reg = TunnelRegistry::new_shared();
+        spawn_fake_agent(
+            &reg,
+            KubeletReply {
+                code: 200,
+                content_type: Some("text/plain".into()),
+                body: b"authed-via-tunnel\n".to_vec(),
+            },
+        );
+        for _ in 0..50 {
+            if reg.is_live("n1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let reply = call_kubelet_relayed(
+            "127.0.0.1",
+            port,
+            "n1",
+            &reg,
+            "GET",
+            "/pods/u/containers/c/log",
+            None,
+            None,
+        )
+        .await
+        .expect("tunnel fallback after 401");
+        assert_eq!(reply.code, 200);
+        assert_eq!(reply.body, b"authed-via-tunnel\n");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn build_hop_request_with_auth_includes_bearer_header() {
+        let raw = build_hop_request_with_auth(
+            "GET",
+            "/pods/u/containers/c/log",
+            "127.0.0.1:10250",
+            None,
+            None,
+            Some("secret-tok"),
+        );
+        let s = String::from_utf8(raw).unwrap();
+        assert!(s.contains("Authorization: Bearer secret-tok\r\n"), "{s}");
     }
 }
