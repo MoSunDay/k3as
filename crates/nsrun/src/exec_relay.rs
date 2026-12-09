@@ -133,6 +133,7 @@ pub(crate) fn relay_b(spec: &ExecSpec, io: RelayIo) -> ! {
     // Re-arm PR_SET_PDEATHSIG after setgid/setuid (commit_creds clears it on
     // non-root credential transitions, mirroring child.rs C10).
     sys::set_pdeathsig().unwrap_or_else(|e| fail("parent-death signal (pre-exec)", e));
+    sys::reset_shutdown_dispositions();
     let cstring = |items: &[String], what: &str| -> Vec<CString> {
         items
             .iter()

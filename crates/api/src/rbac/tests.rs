@@ -119,3 +119,24 @@ fn bindings_wire_camelform_pinned() {
     assert_eq!(back.role_ref.name, "r");
     assert_eq!(back.subjects[0].name, "alice");
 }
+
+#[test]
+fn role_binding_accepts_subjects_without_api_group() {
+    // Standard Kubernetes RoleBindings frequently omit `subjects[].apiGroup`
+    // (especially for `ServiceAccount` and `User`); omitting it must not drop
+    // the binding during authz deserialization.
+    let rb: RoleBinding = serde_json::from_value(serde_json::json!({
+        "apiVersion": API_VERSION,
+        "kind": "RoleBinding",
+        "metadata": {"name": "no-apigroup", "namespace": "default"},
+        "roleRef": {"kind": "Role", "name": "pod-reader"},
+        "subjects": [
+            {"kind": "User", "name": "pod-reader"},
+            {"kind": "ServiceAccount", "name": "ci", "namespace": "default"}
+        ],
+    }))
+    .expect("RoleBinding without subjects[].apiGroup must deserialize");
+    assert_eq!(rb.subjects.len(), 2);
+    assert!(rb.subjects[0].matches("pod-reader", &[]));
+    assert!(rb.subjects[1].matches("sa", &["system:serviceaccount:default:ci".into()]));
+}

@@ -177,12 +177,19 @@ pub fn signal_pid(pid: libc::pid_t, signo: libc::c_int) {
     unsafe { libc::kill(pid, signo) };
 }
 
-/// Restores SIG_DFL for the shutdown trio (T4.12, Q49). The engine
-/// installs handlers before cloning; the pause sandbox never execves, so
-/// without this reset a SIGTERM would only flip a dead flag and the
-/// sandbox would ignore its own termination.
+/// Restores SIG_DFL for standard termination/pipe signals (T4.12, Q49).
+/// POSIX `execve(2)` preserves `SIG_IGN` across exec (for example Rust's
+/// `SIGPIPE = SIG_IGN`, or an ancestor supervisor/unshare that ignored
+/// `SIGTERM`/`SIGINT`), and pause sandboxes never execve at all. Resetting
+/// these before exec/pause matches OCI runtimes (`runc`/`crun`).
 pub fn reset_shutdown_dispositions() {
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+    for sig in [
+        libc::SIGTERM,
+        libc::SIGINT,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGPIPE,
+    ] {
         // SAFETY: plain integer arguments; SIG_DFL is the kernel default.
         unsafe { libc::signal(sig, libc::SIG_DFL) };
     }

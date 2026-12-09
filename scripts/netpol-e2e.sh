@@ -215,6 +215,7 @@ ok "NP0 pods Running+Ready (web=$WEB_IP srv2=$SRV2_IP)"
 probe() {
   local body
   body="$(curl -s --max-time 35 -X POST -H 'Content-Type: application/json' \
+    -H 'Authorization: Bearer dev' \
     -d "{\"command\":[\"/netpod\",\"get\",\"$2\",\"$3\"]}" \
     "http://127.0.0.1:$KUBELET_PORT/pods/$1/containers/netpod/exec" 2>/dev/null || true)"
   PROBE_CODE="$(python3 -c 'import json,sys

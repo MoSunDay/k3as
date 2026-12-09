@@ -7,6 +7,29 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## `v0.3.3-trial` — 全量 e2e 门禁闭环、安全真线测试与兼容性修复 (2372/0; clippy 0w; golden 97/0; all-gates 34/34 0-fail 0-skip; 2026-12-10)
+
+**Goal:** 补齐 `v0.3.1-trial` / `v0.3.2-trial` 安全加固项的端到端真线回归测试（`scripts/security-e2e.sh` `SEC1`–`SEC8`），在隔离 Linux 命名空间中不扰动宿主机活体租户 agent 的前提下跑通全部 11 道 `scripts/all-gates.sh` 门禁（补齐此前因宿主机 `cni0`/活体 agent 跳过的全部网络、CNI、NetworkPolicy、Service VIP 与真实栈 golden 断言），并同步闭环 e2e 过程新检出的 3 项真实兼容性/运行时缺陷（新增 2 条回归单测，总数 2370 → **2372 passed / 0 failed**）。
+
+**新增安全 e2e 门禁：**
+- **`scripts/security-e2e.sh` (`SEC1`–`SEC8`) 并接入 `e2e/cases.d/xc-security.toml` 与 `scripts/all-gates.sh` (`BATTERY` 22 → 23):**
+  - `SEC1`: TLS 慢速连接并发（6 条挂起 TCP 零字节慢连接不阻塞正常 TLS 请求）、`0600` 私钥权限、显式 ~10 年有效期、`openssl verify -x509_strict` 与 Python 3.13 严格验签、重启后持久 CA 复用；
+  - `SEC2`: RBAC 子资源隔离（仅授 `pods` 的 `get/list` 拒绝 `pods/log` 与 `pods/exec`）、`watch=true` 拦截（403）、tunnel 深度路径 fail-closed、`system:node:<name>` 节点归属隔离；
+  - `SEC3`: Pod 准入拒绝 8 类路径穿越/NFS 参数注入/容器名/env 引用载荷（422），`pods/log` 与 `pods/exec` 拒绝 `?container=` CRLF/穿越（400）；
+  - `SEC4`: 全链路 HTTPS+Token builtin agent 注册、`:10250` Bearer 鉴权（匿名/错 token → 401，正确 token → 200）及 Apiserver 自动 401 反向隧道回退、Secret 落盘 `0600` 与过期 key 自动清理、`pods/exec` 继承 `NoNewPrivs=1`；
+  - `SEC5`: Anyhome NFSv3 真线 ONC-RPC 协议测试——拒绝 `..`/`../etc`/`a/b` 查找（`NFS3ERR_INVAL`）、指向宿主机文件/目录的符号链接读写删改逃逸（`BADTYPE`/`NOTDIR`）及 `READ(u64::MAX, u32::MAX)` 零 OOM；
+  - `SEC6`: 内嵌 Registry 随机 32 位十六进制 upload UUID、PATCH/PUT 非法仓库名拦截（400）、超 4 MiB manifest 拒绝（413）；
+  - `SEC7`: HTTPS 模式 `flannel` kubeconfig 嵌入 `certificate-authority` 且权限为 `0600`；
+  - `SEC8`: Builtin 镜像拉取器拒绝 `@sha256:...` 伪造 manifest（digest-pinning 校验）与恶意 registry 穿越 `layer.digest`。
+
+**e2e 真线检出并闭环的 3 项真实缺陷与脚本修复：**
+- **TLS 证书补齐 RFC 5280 `Authority Key Identifier` (`apiserver/src/tls.rs`):** `rcgen 0.13` 缺省不写 AKI 扩展，导致 OpenSSL 3.2+ / Python 3.13 `VERIFY_X509_STRICT` 客户端报 `Missing Authority Key Identifier`；为 CA 与叶证书显式启用 `use_authority_key_identifier_extension = true`，新增 `generated_certs_carry_ski_and_aki_extensions` 单测。
+- **RBAC `Subject`/`RoleRef` 兼容省略 `apiGroup` (`api/src/rbac/mod.rs`):** 补齐 `Subject.api_group` 与 `RoleRef.api_group` 的 `#[serde(default)]`，修复标准 K8s `RoleBinding`/`ClusterRoleBinding` 省略 `subjects[].apiGroup`（如 `ServiceAccount` 或简写 `User`）时在鉴权反序列化阶段被静默丢弃导致误报 403 的问题，新增 `role_binding_accepts_subjects_without_api_group` 单测。
+- **`nsrun` 容器启动/exec 前统一复位继承的 `SIG_IGN` (`nsrun/src/{sys/process,child,exec_relay}.rs`):** POSIX `execve(2)` 保留 `SIG_IGN`（含 Rust 进程默认的 `SIGPIPE` 及父监督进程/unshare 忽略的 `SIGTERM`/`SIGINT`），现参照 `runc`/`crun` 在 pause、`execve` 与 `exec_relay` 前无条件复位 `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`/`SIGPIPE` 为 `SIG_DFL`（零新增 `unsafe`）。
+- **e2e 脚本适配与去抖 (`scripts/{netpol,flannel}-e2e.sh`, `scripts/engine-selftest.sh`):** 为 `netpol-e2e.sh` 和 `flannel-e2e.sh` 直连 kubelet `:10250` 的 `exec` 探针补充 `Authorization: Bearer dev` 匹配 `--token dev`；修复 `engine-selftest.sh` E11 `SIGTERM` 投递与 PID 1 trap 安装竞态及 E9 `sleep 30` 清理延迟。
+
+**验证记录：** 在隔离命名空间中执行完整 `scripts/all-gates.sh`：**11 gates / 34 rows / 0 fails / 0 skips**（`cargo test` **2372/0/0**、`clippy` 0 warnings、`unsafe-audit` PASS、`engine-singlethread` PASS、`golden-conformance` **97/0**、`BATTERY` **23/23 PASS** 含 `netpol` 13/0、`flannel` 10/0、`service-traffic` 11/0、`resources` 12/0、`probe` 6/0、`pod-env` 5/0、`security-e2e` 8/0、`soak-e2e` 45s PASS、`e2e-coverage --logs` **47 suites / 329 cases / 36 logs verified / 0 skipped suites**、`cli-flag-parity` 32/0、S40c CNI 零残留守卫 PASS）。
+
 ## `v0.3.2-trial` — 第二轮对抗审计安全收口与工具链对齐 (2370/0; clippy 0w; golden 75/0; 12/12 core e2e PASS; 2026-12-09)
 
 **Goal:** 关闭 `v0.3.1-trial` 第二轮深度对抗审计检出的 4 项 P0 漏洞、3 项 P1 缺口与 3 项 P2 卫生项，确保 `Dockerfile` / `Cargo.toml` 工具链锁钉、TLS 模式 `flanneld` 验签、Anyhome NFSv3 目录边界、kubelet 中继/日志/镜像拉取全链路无逃逸与绕过（新增 12 条回归用例，总数 2358 → **2370 passed / 0 failed**）。

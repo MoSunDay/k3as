@@ -182,12 +182,11 @@ pub fn run_child(spec: &RunSpec, io: ChildIo) -> ! {
         Err(e) => fail2("start gate", e),
     }
 
-    // T4.12 (Q49): the pause sandbox parks instead of exec'ing. Signal
-    // dispositions are reset first — the engine installed handlers before
-    // cloning and execve never runs to clear them — so SIGTERM/SIGKILL
-    // terminate with the standard 128+WTERMSIG encoding.
+    // Reset inherited SIG_IGN / engine shutdown handlers unconditionally
+    // before pause OR execve: POSIX execve preserves SIG_IGN (e.g. Rust's
+    // SIGPIPE or an ancestor supervisor/unshare ignoring SIGTERM/SIGINT).
+    sys::reset_shutdown_dispositions();
     if spec.pause {
-        sys::reset_shutdown_dispositions();
         sys::pause_forever();
     }
 
