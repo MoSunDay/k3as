@@ -35,13 +35,14 @@ const INTERVAL: Duration = Duration::from_secs(5);
 /// Spawned ONLY on non-builtin nodes with flannel enabled (Q52: builtin
 /// pods share the host netns; the gate lives in `runtime.rs`).
 pub(crate) fn spawn_netpol_keeper(
+    data_dir: &std::path::Path,
     api_url: &str,
     node_name: &str,
     // T1.3a (Q47 P3): the keeper's LISTs authenticate like the kubelet.
     token: Option<&str>,
     shutdown: Shutdown,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let client = match HttpJson::parse_url(api_url) {
+    let client = match HttpJson::parse_for_agent(api_url, Some(data_dir), None) {
         Ok(c) => Arc::new(c.with_token(token.map(str::to_string))),
         Err(e) => {
             tracing::warn!(target: "init-pro", error = %e, "netpol keeper: bad api url");

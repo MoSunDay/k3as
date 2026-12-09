@@ -73,12 +73,50 @@ fn reject_dry_run(q: &ParkQuery) -> Option<Response> {
     crate::dry_run::reject(q.dry_run.values())
 }
 
+/// Enforce node-scoped caller authorization on tunnel endpoints whenever the
+/// API server's authentication plane is armed (`st.auth.is_some()`).
+///
+/// Only `system:masters` and `system:nodes` may touch tunnel endpoints. When
+/// the caller uses the standard `system:node:<node-name>` username convention,
+/// `<node-name>` MUST equal `{name}` so one compromised node cannot hijack or
+/// rotate another node's `parkToken`.
+fn check_tunnel_caller(
+    st: &AppState,
+    node_name: &str,
+    identity: Option<&axum::Extension<crate::authn::Identity>>,
+) -> Option<Response> {
+    st.auth.as_ref()?;
+    let allowed = match identity.map(|ext| &ext.0) {
+        Some(id) if id.groups.iter().any(|g| g == "system:masters") => true,
+        Some(id) if id.groups.iter().any(|g| g == "system:nodes") => {
+            match id.user.strip_prefix("system:node:") {
+                Some(own_node) => own_node == node_name,
+                None => true,
+            }
+        }
+        _ => false,
+    };
+    if allowed {
+        None
+    } else {
+        Some(status_failure(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!("forbidden to access reverse tunnel for node \"{node_name}\""),
+        ))
+    }
+}
+
 /// `POST /api/v1/nodes/{name}/tunnel/register` — heartbeat ack.
 pub(crate) async fn register(
     State(st): State<AppState>,
     Path(name): Path<String>,
     Query(q): Query<ParkQuery>,
+    identity: Option<axum::Extension<crate::authn::Identity>>,
 ) -> Response {
+    if let Some(response) = check_tunnel_caller(&st, &name, identity.as_ref()) {
+        return response;
+    }
     if let Some(response) = reject_dry_run(&q) {
         return response;
     }
@@ -104,7 +142,11 @@ pub(crate) async fn next(
     State(st): State<AppState>,
     Path(name): Path<String>,
     Query(q): Query<ParkQuery>,
+    identity: Option<axum::Extension<crate::authn::Identity>>,
 ) -> Response {
+    if let Some(response) = check_tunnel_caller(&st, &name, identity.as_ref()) {
+        return response;
+    }
     // S53 / Q65 (review P1-③): auth stays FIRST (the 401 shape is unchanged
     // for a bad credential) -- but as a seat-free ownership check; the
     // `?dryRun=All` guard runs next, BEFORE the seat is taken, and
@@ -148,8 +190,12 @@ pub(crate) async fn respond(
     State(st): State<AppState>,
     Path((name, id)): Path<(String, String)>,
     Query(q): Query<ParkQuery>,
+    identity: Option<axum::Extension<crate::authn::Identity>>,
     axum::Json(response): axum::Json<RelayResponse>,
 ) -> Response {
+    if let Some(response) = check_tunnel_caller(&st, &name, identity.as_ref()) {
+        return response;
+    }
     // The dry-run guard is purely query-based (no lookup, no state change),
     // so running it first leaks nothing: a `?dryRun=All` response relay is
     // refused with ZERO side effects instead of resolving the waiter.

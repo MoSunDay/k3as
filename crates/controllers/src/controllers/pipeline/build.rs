@@ -45,8 +45,8 @@ use crate::object::{name, namespace};
 use super::executor;
 use super::plan::{
     blank, build_args, image_label_value, is_promoted, join_logs, list_images_args,
-    next_push_retry, phase_of, prune_targets, rmi_args, str_at, timeout_for, BUILD_IMAGE_RETENTION,
-    MAX_PUSH_RETRIES,
+    next_push_retry, phase_of, prune_targets, rmi_args, str_at, timeout_for, validate_build_spec,
+    BUILD_IMAGE_RETENTION, MAX_PUSH_RETRIES,
 };
 use super::publish;
 use super::status::{bounded_log, condition, now, status_of, write_status};
@@ -128,6 +128,11 @@ async fn build_phase(
         // Archive-only (Q56 docker-free path): nothing to build locally.
         String::new()
     } else {
+        if let Err(msg) = validate_build_spec(&current, reference) {
+            let outcome = Outcome::failed(reference, msg, "");
+            finalize(client, key, &current, &outcome).await?;
+            return Ok(None);
+        }
         // B8: keep the host's copy of this pipeline bounded BEFORE adding
         // one more image (best effort, never fatal).
         prune_before_build(cfg, &current).await;

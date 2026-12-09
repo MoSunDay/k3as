@@ -407,3 +407,77 @@ async fn route_x_validates_body_and_reports_missing_crictl_as_502() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn armed_server_token_rejects_unauthenticated_log_and_exec_with_401() {
+    let data_dir = std::env::temp_dir().join(format!(
+        "kubelet-srv-auth-{}-{}",
+        std::process::id(),
+        LOOP_DIR.fetch_add(1, Ordering::SeqCst)
+    ));
+    write_log(&data_dir, "u-auth", "web.0.log", b"secret-log\n");
+    let cfg = KubeletConfig::new("http://s", "n1", data_dir.clone())
+        .with_server_token(Some("node-secret-tok".into()));
+    let state = ServerState {
+        cfg: Arc::new(cfg),
+        backend: Arc::new(FixedContainers(vec![container("web", "u-auth")])),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    // Missing token -> 401 on both log and exec.
+    let (code, _, _) = roundtrip(
+        port,
+        "GET /pods/u-auth/containers/web/log HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 401);
+    let body = "{\"command\":[\"id\"]}";
+    let (code, _, _) = roundtrip(
+        port,
+        &format!(
+            "POST /pods/u-auth/containers/web/exec HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(code, 401);
+
+    // Wrong token -> 401.
+    let (code, _, _) = roundtrip(
+        port,
+        "GET /pods/u-auth/containers/web/log HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 401);
+
+    // Valid token -> 200 with log body.
+    let (code, _, got) = roundtrip(
+        port,
+        "GET /pods/u-auth/containers/web/log HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer node-secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(got, "secret-log\n");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn read_log_capped_reads_only_tail_window_of_large_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "kubelet-logcap-{}-{}",
+        std::process::id(),
+        LOOP_DIR.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("big.log");
+    std::fs::write(&f, b"0123456789ABCDEF").unwrap();
+    let tail = crate::server::read_log_capped(&f, 6).await.unwrap();
+    assert_eq!(tail, b"ABCDEF");
+    let whole = crate::server::read_log_capped(&f, 64).await.unwrap();
+    assert_eq!(whole, b"0123456789ABCDEF");
+    let _ = std::fs::remove_dir_all(&dir);
+}

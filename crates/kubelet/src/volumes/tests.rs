@@ -213,3 +213,63 @@ async fn unsafe_keys_skipped_and_empty_data_writes_marker_only() {
     }
     assert_eq!(count, 1, "marker only");
 }
+
+#[tokio::test]
+async fn rejects_traversal_volume_names_and_secret_names_and_prunes_stale_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("sec-trav");
+    let client = HttpJson::parse_url("http://127.0.0.1:9").unwrap();
+    let pod = pod_view(&serde_json::json!({
+        "metadata": {"name": "p", "namespace": "default", "uid": "u1"},
+        "spec": {
+            "nodeName": "n1",
+            "volumes": [
+                {"name": "/", "emptyDir": {}},
+                {"name": "s", "secret": {"secretName": "../kube-system/secrets/admin"}}
+            ],
+            "containers": [{
+                "name": "c",
+                "image": "img",
+                "volumeMounts": [
+                    {"name": "/", "mountPath": "/host"},
+                    {"name": "s", "mountPath": "/sec", "readOnly": true}
+                ]
+            }]
+        }
+    }))
+    .unwrap();
+    assert!(ensure_one_volume(&client, &pod, &pod.volumes[0], &root)
+        .await
+        .is_err());
+    assert!(ensure_one_volume(&client, &pod, &pod.volumes[1], &root)
+        .await
+        .is_err());
+
+    // resolve_mounts skips hostile volume/secret names (never emits `/` or escaped host_path).
+    let mounts = resolve_mounts(&pod.containers[0], &pod.volumes, &pod.uid, &root);
+    assert!(
+        mounts.is_empty(),
+        "hostile mounts must be dropped: {mounts:?}"
+    );
+
+    // Secret files are written mode 0600 and deleted keys are pruned on update.
+    let sdir = volume_dir(&root, "u1", "secret", "mysec");
+    let v1 = BTreeMap::from([
+        ("keep".to_string(), "1".to_string()),
+        ("old".to_string(), "2".to_string()),
+        ("..".to_string(), "bad".to_string()),
+    ]);
+    assert!(apply_if_changed_with_mode(&sdir, &v1, 0o600).await.unwrap());
+    let mode = std::fs::metadata(sdir.join("keep"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(sdir.join("old").exists());
+
+    let v2 = BTreeMap::from([("keep".to_string(), "1".to_string())]);
+    assert!(apply_if_changed_with_mode(&sdir, &v2, 0o600).await.unwrap());
+    assert!(!sdir.join("old").exists(), "stale key must be pruned");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -57,7 +57,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 else
   STUB_PORT="$(pick_port)"
   SRV2_PORT="$(pick_port)"
-  TMP_G23STUB="$(mktemp)"; TMP_G23CFG="$(mktemp)"; DD2="$(mktemp -d)"; LOG2="$(mktemp)"
+  TMP_G23STUB="$(mktemp)"; TMP_G23CFG="$(mktemp)"; DD2="$(mktemp -d)"; LOG2="$(mktemp)"; STUB_LOG="$(mktemp)"
   cat > "$TMP_G23STUB" <<'PYSTUB'
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -81,10 +81,13 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-HTTPServer(("127.0.0.1", int(__import__("sys").argv[1])), H).serve_forever()
+srv = HTTPServer(("127.0.0.1", int(__import__("sys").argv[1])), H)
+print("READY", flush=True)
+srv.serve_forever()
 PYSTUB
-  python3 "$TMP_G23STUB" "$STUB_PORT" >/dev/null 2>&1 &
+  python3 "$TMP_G23STUB" "$STUB_PORT" >"$STUB_LOG" 2>&1 &
   STUB_PID=$!
+  for _ in $(seq 1 60); do grep -q "^READY$" "$STUB_LOG" && break; sleep 0.05; done
   printf '{"apiVersion":"kubescheduler.config.k8s.io/v1","kind":"KubeSchedulerConfiguration","extenders":[{"urlPrefix":"http://127.0.0.1:%s","filterVerb":"filter","prioritizeVerb":"prioritize","weight":1,"ignorable":false}]}' "$STUB_PORT" > "$TMP_G23CFG"
   "$BIN" server --data-dir "$DD2" --bind-address 127.0.0.1 --https-listen-port "$SRV2_PORT" \
     --kube-scheduler-arg "config=$TMP_G23CFG" >"$LOG2" 2>&1 &
@@ -118,5 +121,5 @@ PYSTUB
   # from a shell running with SIG_IGN) would silently survive `kill` and
   # hang this wait forever. KILL is uncatchable, so the wait is bounded.
   kill -KILL "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""
-  rm -f "$TMP_G23STUB" "$TMP_G23CFG"; rm -rf "$DD2" "$LOG2"
+  rm -f "$TMP_G23STUB" "$TMP_G23CFG" "$STUB_LOG"; rm -rf "$DD2" "$LOG2"
 fi

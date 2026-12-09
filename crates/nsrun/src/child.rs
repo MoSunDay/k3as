@@ -195,11 +195,10 @@ pub fn run_child(spec: &RunSpec, io: ChildIo) -> ! {
     if spec.no_new_privs {
         sys::set_no_new_privs().unwrap_or_else(|e| fail2("no-new-privileges", e));
     }
-    // Empty supplementary groups, then drop gid before uid (both are
+    // Empty supplementary groups unconditionally so no host groups leak into
+    // root or non-root containers, then drop gid before uid (both are
     // irreversible once uid leaves root).
-    if spec.uid != 0 || spec.gid != 0 {
-        sys::setgroups_empty().unwrap_or_else(|e| fail2("groups", e));
-    }
+    sys::setgroups_empty().unwrap_or_else(|e| fail2("groups", e));
     sys::setgid(spec.gid).unwrap_or_else(|e| fail2("switch user", e));
     sys::setuid(spec.uid).unwrap_or_else(|e| fail2("switch user", e));
 

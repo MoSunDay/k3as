@@ -7,6 +7,38 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## `v0.3.1-trial` — 上线前安全加固与发布闭环 (2358/0; clippy 0w; golden 75/0; 16 PASS / 3 SKIP host-safe e2e; 2026-12-09)
+
+**Goal:** 关闭上线前全面安全/稳定性审计暴露的全部 P0 阻塞项及核心 P1/P2 缺陷，收敛 `link_repos` 锁钉并打通真实 `--release` 构建与 `release-verify.sh` 清单核验闭环。无新 CLI flag、无破坏性线协议变更（所有新增安全回归用例 +26，总数 2332 → **2358 passed / 0 failed**）。
+
+**apiserver:**
+- **TLS 握手并发与超时防 DoS + 持久化 CA (`tls.rs`, `runtime_server.rs`):** `TlsListener` 改为后台 accept + 有界并发（64）+ 10s 握手超时，消除单个慢 TCP 连接头阻塞；新增 `load_or_generate_self_signed` 持久化 `<data-dir>/server/tls/{server-ca.crt,server-ca.key(0600),serving.crt,serving.key(0600),serving.sans}`，重启不破坏客户端信任且 SAN 变更自动复用同 CA 重签叶证书。
+- **RBAC 授权收敛 (`authz.rs`, `tunnel_http.rs`):** 补齐 `watch=true|True` 识别（与 `collection.rs` 对齐）；`Attrs::grant_resource()` 严格区分 `<resource>/<subresource>`（`resources: ["pods"]` 不再隐式授予 `pods/exec`/`pods/log`）；`namespaces/{status,finalize}` 保持集群作用域；`/api/v1/nodes/{name}/tunnel/*` 及所有深层 API 路径一律按 `Target::Resource`（fail-closed）裁决；开启认证时 `tunnel/{register,next,responses}` 校验 `system:masters` / `system:nodes` 及 `system:node:<name>` 节点归属。
+- **反代隧道 401 回落与鉴权 (`kubelet_hop.rs`, `tunnel_dialer.rs`):** 新增 `call_kubelet_with_auth`；当 `:10250` 启用 bearer 鉴权使直连返回 401 且节点反向隧道存活时，自动经由已鉴权的 agent 隧道回落。
+
+**nsrun & engine (Q48 安全边界保持零新增 unsafe):**
+- **只读挂载防符号链接绕过 (`nsrun/src/mount.rs`):** `apply_bind` 的 `m.readonly` 分支改用 `inroot::open(root, &m.target, Last::Exists)` 在容器根内 securejoin 重开，避免镜像内绝对/越界符号链接在 `pivot_root` 前指向宿主机或绕过 `readOnly: true`。
+- **`exec` 继承容器安全上下文 (`nsrun/src/{execin.rs,exec_relay.rs,child.rs}`, `engine/src/{exec.rs,session.rs}`):** `ExecSpec` 传递容器 `uid`/`gid`/`caps`/`no_new_privs`/`cgroup_dir`；`relay_b` 先写 `cgroup.procs` 加入容器 cgroup 再 `setns(CLONE_NEWCGROUP)`，随后按顺序降权、清空补充组并重装 `PR_SET_PDEATHSIG`；`child.rs` 无条件清空补充组。
+
+**api & kubelet:**
+- **Pod 卷准入与落盘防路径穿越 (`api/src/validate.rs`, `kubelet/src/volumes.rs`):** 校验 `volumes[].name`、`configMap.name`、`secret.secretName` 为安全单段路径且校验 `nfs.{server,path}` 阻断参数注入与 `..`；`kubelet` 侧双重校验 `uid`/卷名/对象名/key（拒绝 `.`/`..`/`/`/`\`/`\0`），Secret 文件权限收紧至 `0600` 并在更新时清理已删除的陈旧 key 文件。
+- **kubelet `:10250` 鉴权与内存有界 (`kubelet/src/server.rs`):** 配置 `server_token` 时对 `/log` 与 `/exec` 强制校验 `Authorization: Bearer`（常时间比较，未配置时保持兼容）；增加 1 MiB 请求体上限并将日志读取封顶在 32 MiB 尾窗。
+- **agent/kubelet 校验 TLS 支持 (`kubelet/src/http/client.rs`, `cli/src/{runtime,tunnel_dialer,netpol_keeper,flannel_keeper}.rs`):** 基于工作区单一 `rustls` (ring) 栈实现 `KubeStream` + `HttpJson::parse_url_with_ca` / `parse_for_agent`（自动发现 `INIT_PRO_SERVER_CA` 或 `<data-dir>/server/tls/server-ca.crt`，无 CA 时 `https://` 仍 fail-closed 拒绝）。
+- **镜像层解压加固 (`kubelet/src/engine/image/unpack.rs`):** 增加 4 GiB 解压字节上限防 zip/gzip 炸弹、剥离 SUID/SGID 位（`& 0o1777`）、拒绝词法越界相对符号链接。
+- **冷构建修复 (`api/src/argoproj.rs`):** 直接 re-export `workflow_model::cron::{CronWorkflow,...}`，使干净锁钉的 `arust-workflow@687ed32` 无需本地补丁即可全量编译测试通过。
+
+**cli (anyhome NFSv3) / router / controllers / registry / Dockerfile / scripts:**
+- **anyhome NFSv3 防穿越与防 OOM (`anyhome_dirfs.rs`, `anyhome_vfs.rs`):** 全部文件名入口校验 `validate_filename`（拒绝空/`.`/`..`/`/`/`\0`）；`read`/`write`/`setattr` 校验 `ensure_within_root` 并拒绝经由符号链接读写导出根目录外文件；`read` 封顶 1 MiB 且使用饱和算术消除 `u64` 溢出/panic；清除 VFS 路径上的 `.unwrap()`；目录重命名同步刷新所有缓存子路径。
+- **其他 P1/P2 加固:** `flannel` 生成的 `kubeconfig.yaml` 强制 `0600` 权限；`router` 的无插件占位目录改为每进程 `0700` 私有目录并拒绝符号链接；`pipeline` 构建前阻断 CLI 参数注入（`-` 开头）及远程 URL build context；`registry` 上传封顶 8 GiB（超限返回 `413` 并清理临时文件）、`/dev/urandom` 生成不可预测上传 UUID、`patch`/`finish` 补齐 repo 名校验；`Dockerfile` 运行镜像补齐 `agent-runner` 二进制与 `ca-certificates`/`iproute2`/`iptables`/`nfs-common`；修复 `golden/suites/scheduler.sh` `G23` stub 启动竞态。
+
+**Verification evidence (`node04`, live `/root/k3as-d` PID 2438 全程未触碰):**
+- `scripts/bootstrap-link-repos.sh`: **6/6 pinned repos verified** (`flannel-rust` 已收敛至锁钉 `76397b5`，`/root/flannel-rust` 保持不动；`openrusty`/`rdb`/`arust-workflow` 本地脏改已清零)。
+- `cargo fmt --check` (workspace members): **PASS** | `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS (0 warnings)** | `scripts/unsafe-audit.sh`: **PASS** | `scripts/engine-singlethread-check.sh`: **PASS** | `scripts/e2e-coverage.sh`: **PASS (46 suites / 321 cases / 0 uncovered)** | `scripts/cli-flag-parity-test.sh`: **PASS (32/32)**。
+- `cargo test --workspace --locked`: **2358 passed / 0 failed / 0 ignored**。
+- `scripts/golden-conformance.sh`: **75 passed / 0 failed** (含 `G23` 稳定通过；依赖宿主 `cni0` `10.42` 的条目按共存策略安全 SKIP)。
+- Host-safe domain e2e (19 项，排除未设活体 agent iptables 门的 `probe-e2e`/`pod-env-e2e`/`resources-e2e` 以保护宿主 PID 2438): **16 PASS / 3 SKIP / 0 FAIL** (`multicall-selftest`, `apiserver-discovery-parity`, `graceful-shutdown`, `engine-selftest` 33/0, `builtin-runtime-e2e`, `durability-e2e`, `registry-e2e` 7/0, `delivery-e2e`, `anyhome-e2e`, `agent-exec-e2e`, `builtin-image-e2e`, `builtin-hostroot-e2e`, `sandbox-e2e`, `inference-fake-e2e`, `auth-e2e`, `soak-e2e` 45s；`service-traffic-e2e`/`flannel-e2e`/`netpol-e2e` 干净 SKIP)。
+- 发布构建与清单核验见 `docs/release-notes-v0.3.1-trial.md`。
+
 ## Follow-up — bug-sweep 收口: apiserver/kubelet/controllers 四修复 + scripts/docs 门禁加固 + all-gates face (2332/0; golden 75/0; probe 6/0; sandbox 38/0; netpol SKIP) (非 sprint; 无 TODO 状态变化; 2026-12-04)
 
 **Goal:** 收口本轮 bug-sweep: 评审范围 `24a79ee..8360693` 的代码面与复审暴露的既有缺陷,

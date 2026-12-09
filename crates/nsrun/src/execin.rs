@@ -54,6 +54,17 @@ pub struct ExecSpec {
     pub env: Vec<String>,
     /// Working directory inside the container (absolute; `/` default).
     pub cwd: PathBuf,
+    /// User id inside the container (mirrors `RunSpec::uid`).
+    pub uid: u32,
+    /// Group id inside the container (mirrors `RunSpec::gid`).
+    pub gid: u32,
+    /// Capability bounding set mask (mirrors `RunSpec::caps`).
+    pub caps: u64,
+    /// Set `PR_SET_NO_NEW_PRIVS` before exec (mirrors `RunSpec::no_new_privs`).
+    pub no_new_privs: bool,
+    /// Container cgroup v2 directory, if any; relay B joins `<dir>/cgroup.procs`
+    /// before entering the container cgroup namespace.
+    pub cgroup_dir: Option<PathBuf>,
 }
 
 impl ExecSpec {
@@ -63,6 +74,11 @@ impl ExecSpec {
             argv,
             env: Vec::new(),
             cwd: PathBuf::from("/"),
+            uid: 0,
+            gid: 0,
+            caps: crate::caps::DEFAULT_CAPS,
+            no_new_privs: true,
+            cgroup_dir: None,
         }
     }
 
@@ -243,6 +259,18 @@ pub fn exec_into(spec: &ExecSpec) -> io::Result<ExecProc> {
     let pid_ns = open_ns(spec.pid, "pid")?;
     let root_path = sys::cstr(format!("/proc/{}/root", spec.pid))?;
     let root = sys::open_path(&root_path, libc::O_PATH | libc::O_DIRECTORY)?;
+    let cgroup_procs = match &spec.cgroup_dir {
+        Some(dir) => {
+            let procs = sys::cstr(dir.join("cgroup.procs"))?;
+            Some(sys::open_path(&procs, libc::O_WRONLY).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("open {}/cgroup.procs: {e}", dir.display()),
+                )
+            })?)
+        }
+        None => None,
+    };
     let devnull = sys::open_path(c"/dev/null", libc::O_RDWR)?;
     let (stdout_r, stdout_w) = sys::pipe2()?;
     let (stderr_r, stderr_w) = sys::pipe2()?;
@@ -255,6 +283,7 @@ pub fn exec_into(spec: &ExecSpec) -> io::Result<ExecProc> {
         status_w: status_w.as_raw_fd(),
         root: root.as_raw_fd(),
         devnull: devnull.as_raw_fd(),
+        cgroup_procs: cgroup_procs.as_ref().map_or(-1, |f| f.as_raw_fd()),
         ns: [
             mnt.as_raw_fd(),
             ipc.as_raw_fd(),
@@ -278,7 +307,19 @@ pub fn exec_into(spec: &ExecSpec) -> io::Result<ExecProc> {
     // Parent side: close every relay-held descriptor, then gate on the
     // exec report so pre-exec failures surface as a real io::Error.
     drop((
-        stdout_w, stderr_w, pid_w, status_w, mnt, ipc, uts, net, cgroup, pid_ns, root, devnull,
+        stdout_w,
+        stderr_w,
+        pid_w,
+        status_w,
+        mnt,
+        ipc,
+        uts,
+        net,
+        cgroup,
+        pid_ns,
+        root,
+        devnull,
+        cgroup_procs,
     ));
     let reap = |pid: libc::pid_t| {
         sys::kill(pid);
@@ -402,5 +443,15 @@ mod tests {
         assert_eq!(proc.container_pid(), Some(7));
         drop(proc);
         drop(sleeper);
+    }
+
+    #[test]
+    fn exec_spec_defaults_match_safe_container_posture() {
+        let s = ExecSpec::new(42, vec!["/bin/id".into()]);
+        assert_eq!(s.uid, 0);
+        assert_eq!(s.gid, 0);
+        assert_eq!(s.caps, crate::caps::DEFAULT_CAPS);
+        assert!(s.no_new_privs);
+        assert!(s.cgroup_dir.is_none());
     }
 }

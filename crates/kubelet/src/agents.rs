@@ -222,7 +222,7 @@ pub fn spawn_agent_runner(
     cfg: AgentRunnerConfig,
     shutdown: infra::Shutdown,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let client = match HttpJson::parse_url(&cfg.server_url) {
+    let client = match HttpJson::parse_for_agent(&cfg.server_url, Some(&cfg.data_dir), None) {
         Ok(c) => Arc::new(c.with_token(cfg.server_token.clone())),
         Err(e) => {
             tracing::error!(target: "init-pro", error = %e, "agent runner: bad server URL; not starting");

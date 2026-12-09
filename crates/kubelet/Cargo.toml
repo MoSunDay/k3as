@@ -19,6 +19,10 @@ flate2 = { workspace = true }
 infra = { workspace = true }
 nix = { workspace = true }
 runtime = { workspace = true }
+# T1.3a/Q47: verified TLS for kubelet/agent -> https:// apiserver (same ring stack as apiserver & kubectl).
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

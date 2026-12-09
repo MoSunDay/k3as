@@ -28,7 +28,7 @@ mod client;
 mod tests;
 
 pub use body::{get_raw, read_body_with_deadline, RawBody, RawResponse};
-pub use client::HttpJson;
+pub use client::{HttpJson, KubeStream};
 
 /// Refused/unroutable servers must fail fast.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

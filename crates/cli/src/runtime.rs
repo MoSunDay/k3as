@@ -290,7 +290,7 @@ pub(crate) fn run_supervised(
                 // The kubelet http client is plain-http only in v1 (Q21;
                 // TLS lands with T1.3) — reject anything else up front so
                 // https join URLs degrade, not fail. Both backends obey.
-                if kubelet::http::HttpJson::parse_url(&url).is_err() {
+                if kubelet::http::HttpJson::parse_for_agent(&url, Some(&cfg.data_dir), None).is_err() {
                     tracing::warn!(
                         target: "init-pro",
                         role,
@@ -478,6 +478,7 @@ pub(crate) fn run_supervised(
                 // no pod addresses to police.
                 if netpol_enabled && !builtin && crate::flannel::is_enabled(&net) {
                     netpol_drain = crate::netpol_keeper::spawn_netpol_keeper(
+                        &cfg.data_dir,
                         &url,
                         &node,
                         server_token.as_deref(),
@@ -504,6 +505,7 @@ pub(crate) fn run_supervised(
                 if tunnel_enabled {
                     if let Some((ip, port)) = &kubelet_addr {
                         tunnel_drain = crate::tunnel_dialer::spawn_tunnel_dialer(
+                            &cfg.data_dir,
                             &url,
                             &node,
                             ip,

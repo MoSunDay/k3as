@@ -111,8 +111,20 @@ pub fn ensure_kubeconfig(data_dir: &Path, api_url: &str, token: &str) -> io::Res
         Ok(existing) => existing != body,
         Err(_) => true,
     };
-    if needs_write {
-        std::fs::write(&path, body)?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if needs_write {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(path)
 }
@@ -279,6 +291,7 @@ pub fn spawn_flannel(
     );
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive_for_daemon = alive.clone();
+    let dd = data_dir.to_path_buf();
     let api = api_url.to_string();
     let node = node_name.to_string();
     let daemon_token = token.map(str::to_string);
@@ -324,7 +337,8 @@ pub fn spawn_flannel(
             }
             // C8: best-effort immediate network-down patch, so the
             // scheduler stops placing pods before the keeper's next beat.
-            crate::flannel_keeper::mark_network_down(&api, &node, daemon_token.as_deref()).await;
+            crate::flannel_keeper::mark_network_down(&dd, &api, &node, daemon_token.as_deref())
+                .await;
             restarts = next_restart_streak(restarts, started.elapsed());
             let delay = restart_delay(restarts);
             tracing::warn!(
@@ -341,7 +355,9 @@ pub fn spawn_flannel(
             }
         }
     });
-    crate::flannel_keeper::spawn_condition_keeper(api_url, node_name, token, alive, shutdown);
+    crate::flannel_keeper::spawn_condition_keeper(
+        data_dir, api_url, node_name, token, alive, shutdown,
+    );
     Ok(daemon)
 }
 

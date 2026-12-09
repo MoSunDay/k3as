@@ -35,7 +35,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apiserver::kubelet_hop::call_kubelet;
+use apiserver::kubelet_hop::call_kubelet_with_auth;
 use apiserver::{RegisterAck, RelayRequest, RelayResponse};
 use infra::Shutdown;
 use kubelet::HttpJson;
@@ -137,6 +137,7 @@ struct Dialer {
     node: String,
     kubelet_ip: String,
     kubelet_port: u16,
+    kubelet_token: Option<String>,
     park_token: Option<String>,
 }
 
@@ -218,13 +219,14 @@ impl Dialer {
             }
         };
         let content_type = request.headers.get("content-type").cloned();
-        let reply = call_kubelet(
+        let reply = call_kubelet_with_auth(
             &self.kubelet_ip,
             self.kubelet_port,
             &request.method,
             &request.path,
             content_type.as_deref(),
             body,
+            self.kubelet_token.as_deref(),
         )
         .await;
         let response = match reply {
@@ -299,6 +301,7 @@ async fn sleep_or_shutdown(dur: Duration, shutdown: &Shutdown) -> bool {
 /// netpol keeper; the loop exits on the shared shutdown token between
 /// exchanges (the parked poll is aborted by `select!`).
 pub(crate) fn spawn_tunnel_dialer(
+    data_dir: &std::path::Path,
     api_url: &str,
     node_name: &str,
     kubelet_ip: &str,
@@ -306,7 +309,7 @@ pub(crate) fn spawn_tunnel_dialer(
     token: Option<&str>,
     shutdown: Shutdown,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let api = match HttpJson::parse_url(api_url) {
+    let api = match HttpJson::parse_for_agent(api_url, Some(data_dir), None) {
         Ok(c) => Arc::new(
             c.with_token(token.map(str::to_string))
                 // Q65: the parked long-poll emits no bytes for ~25s; the
@@ -323,6 +326,7 @@ pub(crate) fn spawn_tunnel_dialer(
         node: node_name.to_string(),
         kubelet_ip: kubelet_ip.to_string(),
         kubelet_port,
+        kubelet_token: token.map(str::to_string),
         // S53 / Q65 (review P1-③): armed by the first register ack.
         park_token: None,
     };

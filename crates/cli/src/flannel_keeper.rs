@@ -58,6 +58,7 @@ const NETWORK_DOWN_PATCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// (reset on success). Agent shutdown cancels the daemon first; this task
 /// is detached, so the token is what keeps it from outliving the agent.
 pub(crate) fn spawn_condition_keeper(
+    data_dir: &std::path::Path,
     api_url: &str,
     node_name: &str,
     // T1.3a (Q47 P3): the keeper's GET/PATCH authenticate like the kubelet.
@@ -66,7 +67,7 @@ pub(crate) fn spawn_condition_keeper(
     // C8: the keeper now exits only on shutdown, so it needs the token.
     shutdown: Shutdown,
 ) {
-    let client = match HttpJson::parse_url(api_url) {
+    let client = match HttpJson::parse_for_agent(api_url, Some(data_dir), None) {
         Ok(c) => Arc::new(c.with_token(token.map(str::to_string))),
         Err(e) => {
             tracing::warn!(target: "init-pro", error = %e, "flannel condition keeper: bad api url");
@@ -162,8 +163,13 @@ async fn keeper_beat(
 /// placing pods on a node with no pod networking. Bounded by
 /// [`NETWORK_DOWN_PATCH_TIMEOUT`] and every failure is logged + ignored
 /// (the keeper retries) - it must never break the restart loop.
-pub(crate) async fn mark_network_down(api_url: &str, node_name: &str, token: Option<&str>) {
-    let client = match HttpJson::parse_url(api_url) {
+pub(crate) async fn mark_network_down(
+    data_dir: &std::path::Path,
+    api_url: &str,
+    node_name: &str,
+    token: Option<&str>,
+) {
+    let client = match HttpJson::parse_for_agent(api_url, Some(data_dir), None) {
         Ok(c) => c.with_token(token.map(str::to_string)),
         Err(e) => {
             tracing::debug!(

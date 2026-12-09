@@ -257,3 +257,53 @@ fn relative_symlink_inside_the_layer_still_extracts() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rejects_escaping_relative_symlink_strips_suid_and_enforces_unpack_cap() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("hardened-unpack");
+
+    // Escaping relative symlink `a/escape -> ../../etc/passwd` is rejected.
+    let esc_blob = gz_raw(tar_of(&[symlink_entry("a/escape", "../../etc/passwd")]));
+    let err = unpack_layer(&esc_blob, &root.join("l1"), GZ).unwrap_err();
+    assert!(err.contains("layer entry escapes root"), "{err}");
+
+    // SUID/SGID bits on regular files are stripped during extraction.
+    let mut suid_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut suid_tar);
+        let payload = b"#!/bin/sh\n";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o6755);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "bin/helper", &payload[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let suid_blob = gz_raw(suid_tar);
+    let dest = root.join("suid");
+    unpack_layer(&suid_blob, &dest, GZ).unwrap();
+    let mode = std::fs::metadata(dest.join("bin/helper"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o0755, "SUID/SGID bits must be stripped");
+
+    // Decompression bomb cap rejects streams exceeding the unpacked byte limit.
+    let big_payload = "A".repeat(4096);
+    let big_blob = gz_blob(&[("big.txt", &big_payload)]);
+    let err = apply_archive_with_limit(
+        &big_blob,
+        &root.join("cap"),
+        Compression::Gzip,
+        WhiteoutMode::Logical,
+        1024,
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeds unpacked size limit"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

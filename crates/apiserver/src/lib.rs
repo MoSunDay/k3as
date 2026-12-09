@@ -116,7 +116,9 @@ pub use authn::{Identity, TokenAuth};
 pub use authz_bootstrap::bootstrap_rbac;
 pub use serve::{serve, ServeOptions};
 pub use service_ip::{ServiceCidr, DEFAULT_SERVICE_CIDR};
-pub use tls::{acceptor, generate_self_signed, TlsListener, TlsMaterial};
+pub use tls::{
+    acceptor, generate_self_signed, load_or_generate_self_signed, TlsListener, TlsMaterial,
+};
 
 /// Discovery-only router kept for backward compatibility with the T1.2a tests:
 /// builds the full app over a throwaway embedded store. Prefer [`api_app`].

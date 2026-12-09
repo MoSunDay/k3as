@@ -1,21 +1,71 @@
 //! T4.2 (Q21 parity): the JSON/watch face of the kubelet's minimal HTTP/1.1
 //! client -- [`HttpJson`], one `Connection: close` exchange per call, plus
-//! the long-lived chunked watch stream. Shared plumbing (error type,
-//! timeouts, `tcp_connect`) lives in [`super`]; the raw registry face lives
-//! in [`super::body`].
+//! the long-lived chunked watch stream. Supports verified TLS (`https://`)
+//! over the single workspace `rustls` (ring) stack when a CA bundle is
+//! supplied via [`HttpJson::parse_url_with_ca`] or [`HttpJson::parse_for_agent`].
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::framing::{find_subsequence, parse_head, parse_response, response_shape};
 use crate::watch::WatchConn;
 
-use super::{tcp_connect, HttpError, READ_TIMEOUT};
+use super::{tcp_connect, HttpError, CONNECT_TIMEOUT, READ_TIMEOUT};
 
-/// Plain-HTTP JSON endpoint: host + port + optional base path from the URL.
+/// Underlying transport stream for [`HttpJson`] and [`WatchConn`]: plain TCP
+/// or rustls-verified TLS.
+pub enum KubeStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for KubeStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for KubeStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// HTTP/HTTPS JSON endpoint: host + port + optional base path + optional TLS CA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpJson {
     host: String,
@@ -23,6 +73,8 @@ pub struct HttpJson {
     /// Request-base path (empty unless the URL carried one); `pub(super)`
     /// for the module tests.
     pub(super) base_path: String,
+    /// PEM-encoded root CA bundle for `https://` endpoints (`None` = plain HTTP).
+    tls_ca_pem: Option<Vec<u8>>,
     /// Static bearer token (T1.3a, Q47): `Some` stamps
     /// `Authorization: Bearer <t>` on every request/watch the kubelet
     /// loops issue — inert when the server runs auth-open (v1 default).
@@ -35,30 +87,55 @@ pub struct HttpJson {
 
 impl HttpJson {
     /// Parse `http://host:port[/base/path]`; port defaults to 80.
-    /// `https://` is rejected outright (Q21: TLS lands with T1.3).
+    /// `https://` without an explicit CA bundle is rejected fail-closed; use
+    /// [`Self::parse_url_with_ca`] or [`Self::parse_for_agent`] for TLS.
     pub fn parse_url(url: &str) -> Result<Self, String> {
+        Self::parse_url_with_ca(url, None)
+    }
+
+    /// Parse `http://` or `https://` URL. `https://` requires a non-empty PEM
+    /// CA bundle in `ca_pem` (fail-closed: never disables verification).
+    pub fn parse_url_with_ca(url: &str, ca_pem: Option<Vec<u8>>) -> Result<Self, String> {
         let url = url.trim();
         if url.is_empty() {
             return Err("server address must not be empty".to_string());
         }
-        if url.starts_with("https://") {
-            return Err("https not supported in v1 (Q21); use http://".to_string());
-        }
-        let rest = url.strip_prefix("http://").unwrap_or(url);
+        let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            (false, url)
+        };
         if rest.contains("://") {
             return Err(format!("unsupported scheme in server address {url:?}"));
         }
+        let tls_ca_pem = if is_https {
+            match ca_pem.filter(|b| !b.is_empty()) {
+                Some(pem) => Some(pem),
+                None => {
+                    return Err(
+                        "https requires a CA bundle (set INIT_PRO_SERVER_CA or place \
+                         server-ca.crt under <data-dir>/server/tls/)"
+                            .to_string(),
+                    )
+                }
+            }
+        } else {
+            None
+        };
         let (hostport, base) = match rest.find('/') {
             Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
             None => (rest, ""),
         };
+        let default_port = if is_https { 443 } else { 80 };
         let (host, port) = match hostport.rsplit_once(':') {
             Some((h, p)) => (
                 h.to_string(),
                 p.parse::<u16>()
                     .map_err(|_| format!("invalid port in {url:?}"))?,
             ),
-            None => (hostport.to_string(), 80),
+            None => (hostport.to_string(), default_port),
         };
         if host.is_empty() {
             return Err(format!("server address {url:?} has an empty host"));
@@ -67,9 +144,50 @@ impl HttpJson {
             host,
             port,
             base_path: base.to_string(),
+            tls_ca_pem,
             token: None,
             read_timeout: READ_TIMEOUT,
         })
+    }
+
+    /// Resolve a CA PEM bundle for agent/kubelet `https://` connections from
+    /// `INIT_PRO_SERVER_CA` (env var path) or `<data_dir>/server/tls/server-ca.crt`.
+    pub fn load_ca_pem(data_dir: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, String> {
+        if let Ok(path) = std::env::var("INIT_PRO_SERVER_CA") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let bytes = std::fs::read(trimmed)
+                    .map_err(|e| format!("read INIT_PRO_SERVER_CA {trimmed:?}: {e}"))?;
+                return Ok(Some(bytes));
+            }
+        }
+        if let Some(dir) = data_dir {
+            let candidate = dir.join("server").join("tls").join("server-ca.crt");
+            if candidate.is_file() {
+                let bytes = std::fs::read(&candidate)
+                    .map_err(|e| format!("read {}: {e}", candidate.display()))?;
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Parse a server URL for agent/kubelet components: auto-loads the server
+    /// CA bundle when `url` uses `https://` (or uses `explicit_ca` if given).
+    pub fn parse_for_agent(
+        url: &str,
+        data_dir: Option<&std::path::Path>,
+        explicit_ca: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        if url.trim().starts_with("https://") {
+            let ca = match explicit_ca {
+                Some(pem) => Some(pem),
+                None => Self::load_ca_pem(data_dir)?,
+            };
+            Self::parse_url_with_ca(url, ca)
+        } else {
+            Self::parse_url(url)
+        }
     }
 
     /// Widen the per-read timeout (T4.5, Q65): the tunnel dialer's
@@ -99,8 +217,51 @@ impl HttpJson {
         format!("{}{}", self.base_path, path)
     }
 
-    async fn connect(&self) -> Result<TcpStream, HttpError> {
-        tcp_connect(&self.host, self.port).await
+    async fn connect(&self) -> Result<KubeStream, HttpError> {
+        let tcp = tcp_connect(&self.host, self.port).await?;
+        let Some(ca_pem) = &self.tls_ca_pem else {
+            return Ok(KubeStream::Plain(tcp));
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut ca_pem.as_slice())
+            .collect::<Result<_, _>>()
+            .map_err(|e| HttpError::Connect(format!("parse server CA PEM: {e}")))?;
+        if certs.is_empty() {
+            return Err(HttpError::Connect(
+                "server CA PEM contains no certificates".to_string(),
+            ));
+        }
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|e| HttpError::Connect(format!("load server CA cert: {e}")))?;
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| HttpError::Connect(format!("tls protocol versions: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_name =
+            rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|e| {
+                HttpError::Connect(format!("invalid TLS server name {:?}: {e}", self.host))
+            })?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| {
+                HttpError::Connect(format!(
+                    "TLS handshake to {}:{} timed out",
+                    self.host, self.port
+                ))
+            })?
+            .map_err(|e| {
+                HttpError::Connect(format!(
+                    "TLS handshake to {}:{} failed: {e}",
+                    self.host, self.port
+                ))
+            })?;
+        Ok(KubeStream::Tls(Box::new(tls)))
     }
 
     pub(super) fn request_head(&self, method: &str, path: &str, payload: Option<&str>) -> String {
@@ -266,7 +427,7 @@ impl HttpJson {
 
     /// Open a watch stream (`GET` with the connection kept open). The caller
     /// consumes events via [`WatchConn::next_line`] until it returns `None`.
-    pub async fn watch(&self, path: &str) -> Result<WatchConn<TcpStream>, HttpError> {
+    pub async fn watch(&self, path: &str) -> Result<WatchConn<KubeStream>, HttpError> {
         let mut stream = self.connect().await?;
         let req = self.request_head("GET", path, None);
         stream

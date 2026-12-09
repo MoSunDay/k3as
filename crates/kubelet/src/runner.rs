@@ -62,7 +62,11 @@ pub fn spawn(
     cri: Arc<dyn CriBackend>,
     shutdown: infra::Shutdown,
 ) -> Vec<JoinHandle<()>> {
-    let client = match HttpJson::parse_url(&cfg.server_url) {
+    let client = match HttpJson::parse_for_agent(
+        &cfg.server_url,
+        Some(&cfg.data_dir),
+        cfg.server_ca_pem.clone(),
+    ) {
         Ok(c) => Arc::new(c.with_token(cfg.server_token.clone())),
         Err(e) => {
             tracing::error!(target: "init-pro", error = %e, "kubelet: bad server URL; not starting");

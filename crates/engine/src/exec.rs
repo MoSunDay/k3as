@@ -20,17 +20,46 @@ pub(crate) fn next_exec_id(seq: &mut u64) -> String {
     format!("exec-{seq}")
 }
 
-/// Starts the relay for a container `child_pid`.
+/// Container security context inherited by every exec into that container
+/// (uid/gid, capability bounding mask, no_new_privs, cgroup dir, default env).
+pub(crate) struct ExecContext {
+    pub env: Vec<String>,
+    pub uid: u32,
+    pub gid: u32,
+    pub caps: u64,
+    pub no_new_privs: bool,
+    pub cgroup_dir: Option<std::path::PathBuf>,
+}
+
+/// Build the `nsrun::ExecSpec` carrying the container's security context.
+pub(crate) fn build_spec(
+    child_pid: u32,
+    argv: Vec<String>,
+    env: Vec<String>,
+    workdir: String,
+    ctx: &ExecContext,
+) -> ExecSpec {
+    // `pid_t` is i32 on linux; the engine never names libc itself.
+    let mut spec = ExecSpec::new(child_pid as i32, argv);
+    spec.env = if env.is_empty() { ctx.env.clone() } else { env };
+    spec.cwd = workdir.into();
+    spec.uid = ctx.uid;
+    spec.gid = ctx.gid;
+    spec.caps = ctx.caps;
+    spec.no_new_privs = ctx.no_new_privs;
+    spec.cgroup_dir = ctx.cgroup_dir.clone();
+    spec
+}
+
+/// Starts the relay for a container `child_pid` inheriting `ctx`.
 pub(crate) fn start(
     child_pid: u32,
     argv: Vec<String>,
     env: Vec<String>,
     workdir: String,
+    ctx: &ExecContext,
 ) -> io::Result<ExecProc> {
-    // `pid_t` is i32 on linux; the engine never names libc itself.
-    let mut spec = ExecSpec::new(child_pid as i32, argv);
-    spec.env = env;
-    spec.cwd = workdir.into();
+    let spec = build_spec(child_pid, argv, env, workdir, ctx);
     nsrun::exec_into(&spec)
 }
 
@@ -99,5 +128,28 @@ mod tests {
         let mut seq = 0u64;
         assert_eq!(super::next_exec_id(&mut seq), "exec-1");
         assert_eq!(super::next_exec_id(&mut seq), "exec-2");
+    }
+
+    #[test]
+    fn build_spec_inherits_container_uid_gid_caps_and_cgroup() {
+        let ctx = super::ExecContext {
+            env: vec!["A=1".into()],
+            uid: 1000,
+            gid: 2000,
+            caps: 0,
+            no_new_privs: true,
+            cgroup_dir: Some("/sys/fs/cgroup/init-pro/c1".into()),
+        };
+        let spec = super::build_spec(99, vec!["/bin/id".into()], vec![], "/work".into(), &ctx);
+        assert_eq!(spec.pid, 99);
+        assert_eq!(spec.env, vec!["A=1"]);
+        assert_eq!(spec.uid, 1000);
+        assert_eq!(spec.gid, 2000);
+        assert_eq!(spec.caps, 0);
+        assert!(spec.no_new_privs);
+        assert_eq!(
+            spec.cgroup_dir.as_deref(),
+            Some(std::path::Path::new("/sys/fs/cgroup/init-pro/c1"))
+        );
     }
 }

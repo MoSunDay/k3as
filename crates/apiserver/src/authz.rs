@@ -43,14 +43,15 @@ pub struct Attrs {
 }
 
 impl Attrs {
-    /// The `PolicyRule` view of these attrs (base resource; subresources
-    /// are covered by their base resource in this subset).
-    fn grant_key(&self) -> (&str, &str, Option<&str>) {
-        (
-            self.group.as_str(),
-            self.resource.as_str(),
-            self.name.as_deref(),
-        )
+    /// The `PolicyRule` resource string: `"<resource>/<subresource>"` when a
+    /// subresource is targeted, or `"<resource>"` otherwise. Matches upstream
+    /// Kubernetes RBAC so `resources: ["pods"]` never implicitly grants
+    /// `pods/exec` or `pods/log` (`resources: ["*"]` still matches all).
+    pub(crate) fn grant_resource(&self) -> std::borrow::Cow<'_, str> {
+        match &self.subresource {
+            Some(sub) => std::borrow::Cow::Owned(format!("{}/{sub}", self.resource)),
+            None => std::borrow::Cow::Borrowed(self.resource.as_str()),
+        }
     }
 }
 
@@ -68,7 +69,10 @@ pub fn parse_target(method: &Method, uri: &Uri) -> Target {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let watch = uri
         .query()
-        .map(|q| q.split('&').any(|p| p == "watch=1"))
+        .map(|q| {
+            q.split('&')
+                .any(|p| matches!(p, "watch=1" | "watch=true" | "watch=True"))
+        })
         .unwrap_or(false);
     let verb = |name: Option<&str>| -> String {
         // `?watch=1` turns any GET (list or single-object) into "watch".
@@ -103,6 +107,7 @@ pub fn parse_target(method: &Method, uri: &Uri) -> Target {
     let (namespace, rest): (Option<String>, &[&str]) = match rest {
         ["namespaces"] => (None, rest),
         ["namespaces", _name] => (None, rest),
+        ["namespaces", _name, "status" | "finalize"] => (None, rest),
         ["namespaces", ns, sub @ ..] if !sub.is_empty() => (Some((*ns).to_string()), sub),
         _ => (None, rest),
     };
@@ -123,7 +128,10 @@ pub fn parse_target(method: &Method, uri: &Uri) -> Target {
             namespace: namespace.clone(),
             name: Some((*name).to_string()),
         },
-        [resource, name, sub] => Attrs {
+        // Subresources including multi-segment endpoints such as
+        // `/api/v1/nodes/{name}/tunnel/{register|next|responses/{id}}`:
+        // always fail closed as a Resource target, NEVER NonResource.
+        [resource, name, sub, ..] => Attrs {
             verb: verb(Some(name)),
             group: group.to_string(),
             resource: resource.to_string(),
@@ -131,19 +139,20 @@ pub fn parse_target(method: &Method, uri: &Uri) -> Target {
             namespace: namespace.clone(),
             name: Some((*name).to_string()),
         },
-        _ => return Target::NonResource(path.to_string()),
+        [] => return Target::NonResource(path.to_string()),
     };
     Target::Resource(attrs)
 }
 
 /// Kubernetes-style 403 body.
 fn forbidden(identity: &Identity, attrs: &Attrs) -> Response {
+    let granted_res = attrs.grant_resource();
     let msg = format!(
         "{} is forbidden: User \"{}\" cannot {} resource \"{}\" in API group \"{}\"{}",
-        attrs.resource,
+        granted_res,
         identity.user,
         attrs.verb,
-        attrs.resource,
+        granted_res,
         attrs.group,
         match (&attrs.namespace, &attrs.name) {
             (Some(ns), Some(n)) => format!(" in the namespace \"{ns}\" (name \"{n}\")"),
@@ -166,10 +175,15 @@ fn forbidden(identity: &Identity, attrs: &Attrs) -> Response {
 
 /// Pure rule-set check: does any `rules` entry grant `attrs`?
 fn rules_grant(rules: &[PolicyRule], attrs: &Attrs) -> bool {
-    let (group, resource, name) = attrs.grant_key();
-    rules
-        .iter()
-        .any(|r| r.grants(&attrs.verb, group, resource, name))
+    let resource = attrs.grant_resource();
+    rules.iter().any(|r| {
+        r.grants(
+            &attrs.verb,
+            attrs.group.as_str(),
+            resource.as_ref(),
+            attrs.name.as_deref(),
+        )
+    })
 }
 
 /// List + decode objects under one rbac resource (all namespaces when

@@ -79,16 +79,12 @@ pub fn apply_bind(root: BorrowedFd<'_>, m: &BindMount) -> io::Result<()> {
     };
     sys::mount(&src, &target, c"none", flags as libc::c_ulong, None)?;
     if m.readonly {
-        // The mount is applied through the secure O_PATH descriptor, but
-        // mount_setattr must be addressed by a *path*: reopening
-        // /proc/self/fd/N resolves outside the new mount and answers
-        // EINVAL. The cwd is the container root, so open the target
-        // relative to it (the mount call above already resolved the
-        // original path under securejoin).
-        let rel = m.target.strip_prefix("/").unwrap_or(&m.target);
-        let rel = sys::cstr(rel)?;
-        let mounted = sys::open_path(&rel, libc::O_PATH)?;
-        sys::harden_mount(mounted.as_raw_fd(), dir)?;
+        // Re-walk the target strictly inside `root` (securejoin) rather than
+        // using a plain relative path: an in-image absolute or escaping
+        // symlink would otherwise resolve against the host root before
+        // `pivot_root` and bypass `readOnly: true` or target a host mount.
+        let mounted = inroot::open(root, &m.target, Last::Exists)?;
+        sys::harden_mount(mounted.fd.as_raw_fd(), dir)?;
     }
     Ok(())
 }
