@@ -177,13 +177,16 @@ async fn refresh_node_status(
     // (cache TTL = the heartbeat period), then the plane decorates
     // capacity/allocatable + the frozen initProRuntime extension in place.
     let _ = crate::gpu::refresh_totals(gpu, cfg.heartbeat_period).await;
-    crate::gpu::publish_snapshot(&mut crate::gpu::lock(gpu), cfg, &mut status, unix_now());
+    let desired_gpu_labels =
+        crate::gpu::publish_snapshot(&mut crate::gpu::lock(gpu), cfg, &mut status, unix_now());
     // B2: unchanged conditions keep their transition stamp, then a
     // clock-only difference is not a change (and so not a write).
     node_status::carry_transition_times(node.get("status"), &mut status);
     let annotations = reconciled_kubelet_port_annotation(&node, cfg.kubelet_port);
-    let changed =
-        !node_status::semantically_equal(node.get("status"), &status) || annotations.is_some();
+    let labels = crate::gpu::topology::reconciled_gpu_labels(&node, &desired_gpu_labels);
+    let changed = !node_status::semantically_equal(node.get("status"), &status)
+        || annotations.is_some()
+        || labels.is_some();
     let instant = std::time::Instant::now();
     if !gate.due(changed, instant) {
         return gate;
@@ -196,6 +199,9 @@ async fn refresh_node_status(
             "kubelet: node kubelet-port annotation stale; reconciling"
         );
         node["metadata"]["annotations"] = annotations;
+    }
+    if let Some(labels) = labels {
+        node["metadata"]["labels"] = labels;
     }
     node["status"] = status;
     match client.put_json(&path, &node).await {

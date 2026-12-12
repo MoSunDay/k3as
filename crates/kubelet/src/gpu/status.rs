@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use super::ledger::LedgerState;
+use super::topology::GpuDevice;
 use crate::engine::RootfsMode;
 
 /// The Node status extension key carrying the GPU ledger view (frozen
@@ -65,6 +66,18 @@ pub fn decorate_node_status(
     capable: bool,
     ledger: &LedgerState,
 ) {
+    decorate_node_status_with_devices(status, totals, &[], capable, ledger);
+}
+
+/// Same as [`decorate_node_status`] plus rich `gpus[]` entries under
+/// `status.initProRuntime.gpus` when devices are present (TODO 02-1).
+pub fn decorate_node_status_with_devices(
+    status: &mut Value,
+    totals: &BTreeMap<String, u64>,
+    devices: &[GpuDevice],
+    capable: bool,
+    ledger: &LedgerState,
+) {
     if !capable {
         return;
     }
@@ -82,8 +95,22 @@ pub fn decorate_node_status(
     status["capacity"] = capacity;
     status["allocatable"] = allocatable;
     if !totals.is_empty() {
-        status[INIT_PRO_RUNTIME_FIELD] = init_pro_runtime(totals, ledger);
+        status[INIT_PRO_RUNTIME_FIELD] = init_pro_runtime_with_devices(totals, ledger, devices);
     }
+}
+
+/// Build `initProRuntime` with additive `gpus[]` topology array (TODO 02-1).
+/// Keeps exact frozen shape (`gpuLedger` + `released`) when `devices` is empty.
+pub fn init_pro_runtime_with_devices(
+    totals: &BTreeMap<String, u64>,
+    ledger: &LedgerState,
+    devices: &[GpuDevice],
+) -> Value {
+    let mut v = init_pro_runtime(totals, ledger);
+    if !devices.is_empty() {
+        v["gpus"] = json!(devices);
+    }
+    v
 }
 
 /// Build the frozen `initProRuntime` value (pure). `total` per resource
@@ -254,5 +281,39 @@ mod tests {
         );
         assert!(ok.is_ok());
         assert_eq!(l.state.version, LEDGER_VERSION);
+    }
+
+    #[test]
+    fn gpu_02_1_status_includes_rich_gpus_and_clears_on_drop() {
+        let totals = BTreeMap::from([("nvidia.com/gpu".to_string(), 1u64)]);
+        let devs = vec![GpuDevice {
+            index: 0,
+            vendor: "nvidia".into(),
+            resource: "nvidia.com/gpu".into(),
+            uuid: "GPU-test-0".into(),
+            product: "Tesla V100-SXM2-32GB".into(),
+            vram_mib: 32768,
+            compute_cap: "sm_70".into(),
+            pci_bus_id: "0000:03:00.0".into(),
+            numa_node: Some(0),
+        }];
+        let mut s = base_status();
+        decorate_node_status_with_devices(&mut s, &totals, &devs, true, &LedgerState::default());
+        assert_eq!(s[INIT_PRO_RUNTIME_FIELD]["gpus"][0]["computeCap"], "sm_70");
+        assert_eq!(s[INIT_PRO_RUNTIME_FIELD]["gpus"][0]["vramMib"], 32768);
+        assert_eq!(s[INIT_PRO_RUNTIME_FIELD]["gpus"][0]["numaNode"], 0);
+        assert!(s[INIT_PRO_RUNTIME_FIELD].get("gpuLedger").is_some());
+
+        // Offline drop -> rebuilt status carries no GPU keys or initProRuntime.
+        let mut dropped = base_status();
+        decorate_node_status_with_devices(
+            &mut dropped,
+            &BTreeMap::new(),
+            &[],
+            true,
+            &LedgerState::default(),
+        );
+        assert!(dropped["capacity"].get("nvidia.com/gpu").is_none());
+        assert!(dropped.get(INIT_PRO_RUNTIME_FIELD).is_none());
     }
 }

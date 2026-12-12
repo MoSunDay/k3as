@@ -15,6 +15,7 @@
 pub mod inventory;
 pub mod ledger;
 pub mod status;
+pub mod topology;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -41,6 +42,7 @@ pub struct GpuRuntime {
     pub ledger: ledger::GpuLedger,
     source: inventory::GpuInventorySource,
     cache: inventory::TotalsCache,
+    devices: Vec<topology::GpuDevice>,
 }
 
 impl GpuRuntime {
@@ -49,6 +51,7 @@ impl GpuRuntime {
             ledger: ledger::GpuLedger::open(ledger_path(data_dir)),
             source,
             cache: inventory::TotalsCache::new(),
+            devices: Vec::new(),
         }
     }
 
@@ -59,16 +62,26 @@ impl GpuRuntime {
         inventory::resolve_totals(&self.source, self.cache.peek())
     }
 
+    /// Rich per-GPU topology entries for the configured source (TODO 02-1).
+    pub fn devices(&self) -> Vec<topology::GpuDevice> {
+        inventory::resolve_devices(&self.source, &self.devices)
+    }
+
     fn source_kind(&self) -> &inventory::GpuInventorySource {
         &self.source
     }
 
-    /// Store one detection result (called once per heartbeat — the Q61
-    /// "cache per heartbeat" cadence; `ttl` is handed to the cache so a
-    /// defensive second call inside one heartbeat is a no-op).
-    fn cache_refresh(&mut self, detected: BTreeMap<String, u64>, ttl: Duration) {
+    /// Store one rich detection snapshot (called once per heartbeat).
+    fn cache_refresh_snapshot(&mut self, detected: inventory::GpuSnapshot, ttl: Duration) {
         let now = std::time::Instant::now();
-        let _ = self.cache.refresh(ttl, now, || detected.clone());
+        let mut updated = false;
+        let _ = self.cache.refresh(ttl, now, || {
+            updated = true;
+            detected.totals.clone()
+        });
+        if updated {
+            self.devices = detected.devices;
+        }
     }
 }
 
@@ -89,9 +102,9 @@ pub async fn refresh_totals(rt: &Arc<Mutex<GpuRuntime>>, ttl: Duration) -> inven
     if !matches!(lock(rt).source_kind(), inventory::GpuInventorySource::Auto) {
         return lock(rt).totals();
     }
-    let detected = inventory::detect_host_gpus().await;
+    let detected = inventory::detect_host_gpu_snapshot().await;
     let mut g = lock(rt);
-    g.cache_refresh(detected, ttl);
+    g.cache_refresh_snapshot(detected, ttl);
     g.totals()
 }
 
@@ -294,16 +307,23 @@ pub fn publish_snapshot(
     cfg: &KubeletConfig,
     node_status: &mut serde_json::Value,
     now_unix: u64,
-) {
+) -> BTreeMap<&'static str, String> {
     let capable = status::gpu_capable(cfg.engine_builtin, cfg.builtin_rootfs, cfg.engine_builtin);
     if rt.ledger.prune_released(now_unix) {
         let _ = rt.ledger.save();
     }
-    let totals = match rt.totals() {
-        inventory::Totals::Measured(t) => t,
-        inventory::Totals::NotMeasured => BTreeMap::new(),
+    let (totals, devices) = match rt.totals() {
+        inventory::Totals::Measured(t) => (t, rt.devices()),
+        inventory::Totals::NotMeasured => (BTreeMap::new(), Vec::new()),
     };
-    status::decorate_node_status(node_status, &totals, capable, &rt.ledger.state);
+    status::decorate_node_status_with_devices(
+        node_status,
+        &totals,
+        &devices,
+        capable,
+        &rt.ledger.state,
+    );
+    topology::desired_gpu_labels(&devices, capable)
 }
 
 /// Host-direct annotation predicate over a pod view (Q60 literal `/`).
