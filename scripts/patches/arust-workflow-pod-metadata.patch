@@ -1,0 +1,27 @@
+diff --git a/crates/workflow-engine/src/pod.rs b/crates/workflow-engine/src/pod.rs
+index 9939e71..e2cd6e6 100644
+--- a/crates/workflow-engine/src/pod.rs
++++ b/crates/workflow-engine/src/pod.rs
+@@ -69,8 +69,21 @@ pub fn build_pod_with(
+ ) -> Value {
+     let wf_name = name(wf).unwrap_or_default();
+     let labels = step_labels(wf_name, &step.template_name);
+-    let annotations = node_annotation(&step.node_name);
+     let wf_spec = wf.pointer("/spec").unwrap_or(&Value::Null);
++    let mut annotations = Map::new();
++    for src in [
++        wf_spec.pointer("/podMetadata/annotations"),
++        step.template.pointer("/metadata/annotations"),
++    ] {
++        if let Some(map) = src.and_then(Value::as_object) {
++            for (k, v) in map {
++                if let Some(sv) = v.as_str() {
++                    annotations.insert(k.clone(), json!(sv));
++                }
++            }
++        }
++    }
++    annotations.insert(NODE_NAME_ANNOTATION.to_string(), json!(&step.node_name));
+     let mut spec = build_pod_spec(wf_spec, &step.template);
+     if let Some(addr) = workspace_nfs {
+         inject_workspace(&mut spec, wf_spec, &step.template, wf_name, addr);
