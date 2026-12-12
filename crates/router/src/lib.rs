@@ -45,6 +45,7 @@ mod gateway_config;
 mod ingress;
 mod ingress_watch;
 pub mod nodeport;
+pub mod plugins;
 mod route;
 mod serve;
 mod split;
@@ -57,9 +58,13 @@ pub use endpoints::{
     TargetPort,
 };
 pub use endpoints_watch::{endpoints_prefix, services_prefix, supervise};
+pub use gateway_config::{ingress_config_with_plugins, llm_gateway_config, llm_upstream_config};
 pub use ingress::compile_ingress;
 pub use ingress_watch::{ingresses_prefix, IngressMap};
 pub use nodeport::{spawn as spawn_nodeport_plane, NodePortConfig, NodePortPlane};
+pub use plugins::{
+    KvSchedulerConfig, RouterPluginsSpec, ALLOWED_PLUGINS, PLUGIN_VLLM_KV_SCHEDULER,
+};
 pub use route::{HostMatcher, PathMatcher, PortRef, RouteRule, RouteTable, UpstreamRef};
 pub use split::{endpoint_weights, plan_for, PeerWeight, SplitBackendView, SplitView};
 pub use traffic_watch::trafficsplits_prefix;

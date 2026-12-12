@@ -11,14 +11,16 @@
 //! [`UpstreamRef`] (validate() rejects duplicates/empties), stable across
 //! reconciles, and readable in openrusty access logs.
 
-use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 
 use openrusty_core::config::{
-    validate, BalancerKind, Config, EgressConfig, FailPolicy, HealthConfig, IngressConfig,
-    PeerConfig, PluginsConfig, RouteConfig, ServerConfig, UpstreamConfig,
+    validate, BalancerKind, Config, EgressConfig, HealthConfig, IngressConfig, PeerConfig,
+    RouteConfig, ServerConfig, UpstreamConfig,
 };
 
+#[cfg(test)]
+use crate::plugins::plugins_noop_dir;
+use crate::plugins::{build_plugins_config, plugins_noop, RouterPluginsSpec};
 use crate::route::{HostMatcher, PathMatcher, PortRef, RouteTable, UpstreamRef};
 use crate::split::PeerWeight;
 
@@ -35,65 +37,11 @@ fn passive_health() -> HealthConfig {
     }
 }
 
-/// Explicit plugin no-op: the wasm engine is never engaged (Q32). Point at
-/// a dedicated empty subdir of the OS temp dir — the bare temp dir itself is
-/// NOT safe: CI/dev junk (`*.wasm` fixtures from other projects) would be
-/// picked up and bootstrap would fail on their imports. The dir is created
-/// on demand because openrusty's hot-reload `discover` treats a *missing*
-/// dir as a hard IO error (only `bootstrap` tolerates it), which would make
-/// every Ingress config apply fail on a fresh host.
-fn plugins_noop_dir() -> &'static std::path::Path {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::sync::OnceLock;
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for attempt in 0u32..16 {
-            let name = if attempt == 0 {
-                format!("init-pro-router-no-plugins-{pid}")
-            } else {
-                format!("init-pro-router-no-plugins-{pid}-{attempt}")
-            };
-            let candidate = base.join(name);
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
-                    let _ = std::fs::set_permissions(
-                        &candidate,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                    return candidate;
-                }
-                Ok(_) => continue, // symlink or non-dir pre-planted by another user
-                Err(_) => {
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.mode(0o700);
-                    if builder.create(&candidate).is_ok() {
-                        return candidate;
-                    }
-                }
-            }
-        }
-        let fallback = base.join(format!("init-pro-router-no-plugins-{pid}"));
-        let _ = std::fs::create_dir_all(&fallback);
-        fallback
-    })
-}
-
-fn plugins_noop() -> PluginsConfig {
-    let dir = plugins_noop_dir();
-    PluginsConfig {
-        dir: dir.to_string_lossy().into_owned(),
-        order: Vec::new(),
-        timeout_ms: 50,
-        max_memory_mb: 16,
-        on_failure: FailPolicy::FailOpen,
-        settings: BTreeMap::<String, HashMap<String, String>>::new(),
-    }
-}
-
 /// Base config for one listener: HTTP/1.1 + h2c auto-detect, quiet logs.
-fn base_config(listen: SocketAddr) -> Config {
+fn base_config_with_plugins(
+    listen: SocketAddr,
+    plugins: openrusty_core::config::PluginsConfig,
+) -> Config {
     Config {
         server: ServerConfig {
             listen,
@@ -105,7 +53,7 @@ fn base_config(listen: SocketAddr) -> Config {
             // Mirrors openrusty's serde default (`default_shutdown_grace_ms`).
             shutdown_grace_ms: 5_000,
         },
-        plugins: plugins_noop(),
+        plugins,
         upstreams: Vec::new(),
         routes: Vec::new(),
         // Inert by construction: the router compiles Ingress routes itself
@@ -114,6 +62,10 @@ fn base_config(listen: SocketAddr) -> Config {
         ingress: IngressConfig::default(),
         egress: EgressConfig::default(),
     }
+}
+
+fn base_config(listen: SocketAddr) -> Config {
+    base_config_with_plugins(listen, plugins_noop())
 }
 
 /// `svc/<ns>/<name>:<port>` — the openrusty upstream name for a Service port.
@@ -303,6 +255,43 @@ pub(crate) fn ingress_config(
         tracing::warn!(target: "init-pro", error = %e, "generated ingress config failed validation");
     }
     cfg
+}
+
+/// Ingress gateway config with an explicit [`RouterPluginsSpec`] (TODO **05-1**).
+/// Ordinary Ingress callers continue using [`ingress_config`] (`Disabled`, zero WASM overhead).
+pub fn ingress_config_with_plugins(
+    listen: SocketAddr,
+    table: &RouteTable,
+    peers_of: &dyn Fn(&UpstreamRef) -> Vec<SocketAddr>,
+    plugins: &RouterPluginsSpec,
+) -> Result<Config, String> {
+    let mut cfg = ingress_config(listen, table, peers_of);
+    cfg.plugins = build_plugins_config(plugins)?;
+    validate(&cfg).map_err(|e| format!("invalid router config: {e}"))?;
+    Ok(cfg)
+}
+
+/// Compile one LLM upstream with SWRR fallback, 2 connect retries, and passive health.
+pub fn llm_upstream_config(name: impl Into<String>, peers: &[PeerWeight]) -> UpstreamConfig {
+    let mut up = upstream_entry(name.into(), peers.to_vec());
+    up.retries = 2;
+    up
+}
+
+/// Compile a dedicated LLM gateway config (e.g. `/v1/*` routes + `vllm-kv-scheduler` WASM
+/// `body:cache_salt` affinity) and validate it against openrusty's config contract (TODO **05-1**).
+pub fn llm_gateway_config(
+    listen: SocketAddr,
+    upstreams: Vec<UpstreamConfig>,
+    routes: Vec<RouteConfig>,
+    plugins: &RouterPluginsSpec,
+) -> Result<Config, String> {
+    let plugins_cfg = build_plugins_config(plugins)?;
+    let mut cfg = base_config_with_plugins(listen, plugins_cfg);
+    cfg.upstreams = upstreams;
+    cfg.routes = routes;
+    validate(&cfg).map_err(|e| format!("invalid llm gateway config: {e}"))?;
+    Ok(cfg)
 }
 
 #[cfg(test)]
