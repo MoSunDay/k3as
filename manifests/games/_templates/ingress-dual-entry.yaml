@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: example-web-domain
+  namespace: game-example
+  annotations:
+    router.init-pro.io/ws-idle-timeout: "3600s"
+    router.init-pro.io/deny-paths: "*.php, dotfiles"
+    router.init-pro.io/response-headers: |
+      X-Content-Type-Options: nosniff
+      Cache-Control: no-cache
+spec:
+  rules:
+    - host: example.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: example-web
+                port:
+                  number: 80

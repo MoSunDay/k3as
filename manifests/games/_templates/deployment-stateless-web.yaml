@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-web
+  namespace: game-example
+  labels:
+    app: example-web
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: example-web
+  template:
+    metadata:
+      labels:
+        app: example-web
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/www=/data/example/web-dist:ro,/srv/assets=/data/example/web-assets:ro"
+    spec:
+      nodeName: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: web-server
+          image: "/"
+          command: ["/usr/local/bin/example-web", "--listen", "0.0.0.0:18081", "--root", "/srv/www"]
+          ports:
+            - name: http
+              containerPort: 18081
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: example-game-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 18081
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 18081
+            initialDelaySeconds: 5
+            periodSeconds: 15

@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: example-game-server
+  namespace: game-example
+  labels:
+    app: example-game-server
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  serviceName: example-game-server
+  replicas: 1
+  selector:
+    matchLabels:
+      app: example-game-server
+  template:
+    metadata:
+      labels:
+        app: example-game-server
+      annotations:
+        init-pro.io/rootfs: "/"
+        # Strict :ro for binaries/assets, :rw only for DB/logs
+        init-pro.io/host-mounts: "/opt/game/bin=/data/example/bin:ro,/opt/game/assets=/data/example/assets:ro,/var/lib/game/data=/data/example/data:rw,/var/log/game=/data/example/logs:rw"
+    spec:
+      nodeName: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: game-server
+          image: "/"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              trap 'kill -INT "$CHILD" 2>/dev/null; wait "$CHILD"' TERM INT
+              /opt/game/bin/game-server --data /var/lib/game/data &
+              CHILD=$!
+              wait "$CHILD"
+          ports:
+            - name: http-ws
+              containerPort: 18080
+              protocol: TCP
+            - name: game-tcp
+              containerPort: 19000
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: example-game-secrets
+          env:
+            - name: GAME_DATA_DIR
+              value: "/var/lib/game/data"
+          volumeMounts:
+            - name: game-secret-files
+              mountPath: /run/secrets/game
+              readOnly: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 18080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+      volumes:
+        - name: game-secret-files
+          secret:
+            secretName: example-game-secrets
+            defaultMode: 384

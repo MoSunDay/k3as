@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: example-web-path
+  namespace: game-example
+  annotations:
+    router.init-pro.io/strip-prefix: "true"
+    router.init-pro.io/ws-idle-timeout: "3600s"
+    router.init-pro.io/deny-paths: "*.php, dotfiles"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /example
+            pathType: Prefix
+            backend:
+              service:
+                name: example-web
+                port:
+                  number: 80
