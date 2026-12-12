@@ -1,0 +1,19 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: echo-path
+  namespace: default
+  annotations:
+    router.init-pro.io/strip-prefix: "true"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /echo
+            pathType: Prefix
+            backend:
+              service:
+                name: echo
+                port:
+                  number: 80

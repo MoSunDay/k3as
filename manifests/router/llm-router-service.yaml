@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-router
+  namespace: llm-system
+  labels:
+    app.kubernetes.io/part-of: k3as-router
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: http
+      port: 8180
+      targetPort: 8180
+      protocol: TCP

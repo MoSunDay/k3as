@@ -1,0 +1,53 @@
+# k3as Unified OpenRusty Router Ingress Topology (SSOT — TODO 05-4)
+
+This document defines the unified `init-pro` built-in **openrusty** Router entry plane replacing the scattered legacy Nginx/Docker/standalone-openrusty ports on `node02` (`:83`, `:8092`, `:8093`) and `node04` (`:80`, `:8000`, `:8088`, `:8090`, `:8180`, `:8765`).
+
+## 1. Router Listeners
+
+| Node | Service | Listen Address | Plane | Notes |
+|------|---------|---------------|-------|-------|
+| `node02` (`192.168.31.57`) | `k3as-server.service` | `0.0.0.0:80` | Ingress HTTP/WS | `--ingress-listen 0.0.0.0:80` |
+| `node02` (`192.168.31.57`) | `k3as-server.service` | `0.0.0.0:443` | Ingress HTTPS/WSS | `--ingress-tls-listen 0.0.0.0:443` (ALPN `http/1.1` for WSS) |
+| `node02` (`192.168.31.57`) | `k3as-server.service` | `0.0.0.0:8180` | Built-in LLM Router | `--llm-router-listen 0.0.0.0:8180` (storage LIST+WATCH + `vllm-kv-scheduler.wasm`) |
+| `node04` (`192.168.31.159`) | `k3as-agent.service` | `0.0.0.0:8180` | Edge LLM Router | `--llm-router-listen 0.0.0.0:8180` (HTTP LIST+WATCH, replaces retired `openrusty.service`) |
+
+- **Router TLS CA**: persisted at `node02:/root/k3as-d/server/server/router-tls/ca.crt` (leaf cert covers `192.168.31.57`, `192.168.31.159`, `k3as.local`, and all `*.k3as.local` domains below; custom certs supported by placing `tls.crt` + `tls.key` without `tls.sans`).
+
+## 2. Dual-Entry Routing Matrix (Domain + LAN IP Path Alias)
+
+All routes share the same live `openrusty` Ingress gateway (`0.0.0.0:80` & `0.0.0.0:443`) with hot-reloading and multi-namespace Service isolation:
+
+| Workload | Namespace / Service | Domain Entry (`:80` / `:443`) | LAN IP Path Entry (`192.168.31.57`) | Key Router Policies (`05-3`) | Legacy Port (Transition) | Status |
+|----------|---------------------|-------------------------------|-------------------------------------|------------------------------|--------------------------|--------|
+| **ORLM LLM Gateway** | `llm-system/llm-router:8180` | `http(s)://llm.k3as.local/` | `http(s)://192.168.31.57/llm/` | `strip-prefix: "true"`, `timeout-ms: "3600000"`, `vllm-kv-scheduler` (`cache_salt`) | `node04:8180` (active via `k3as-agent`), `node02:8180` | **LIVE** (`05-2`, `05-4`) |
+| **Code Grapher** | `default/code-grapher:80` | `http(s)://cg.k3as.local/` | `http(s)://192.168.31.57/` & `/cg/` | `strip-prefix: "true"` on `/cg` | `node02:30080` | **LIVE** |
+| **Echo Smoke** | `default/echo:80` | `http(s)://echo.k3as.local/` | `http(s)://192.168.31.57/echo/` | `strip-prefix: "true"` on `/echo` | `node02:30000` | **LIVE** |
+| **MapleStory Web** | `game-maple/maple-web:80` | `http(s)://maple.k3as.local/` | `http(s)://192.168.31.57/maple/` | `strip-prefix`, `COOP: same-origin`, `COEP: require-corp`, `Range` 206, WS `3600s` | `node04:80/:8000/:8088/:8090/:8765` | Planned (Init `07`) |
+| **MU Online Web** | `game-mu/mu-web:80` | `http(s)://mu.k3as.local/` | `http(s)://192.168.31.57/mu/` | `strip-prefix`, `deny-paths: *.php,/admin0708,/qj/web.config,dotfiles`, WS `/ws/game` `3600s` | `node02:83` | Planned (Init `07`) |
+| **大话战国 (dhzg)** | `game-dhzg/dhzg-web:80` | `http(s)://dhzg.k3as.local/` | `http(s)://192.168.31.57/dhzg/` | `strip-prefix`, HTTPS/WSS `:443`, `Range` 206 (559 audio files), WS `/ws` `3600s` | `node02:8092` | Planned (Init `08`) |
+| **仙盟 (XianMeng)** | `game-xianmeng/xianmeng-web:80` | `http(s)://xianmeng.k3as.local/` | `http(s)://192.168.31.57/xianmeng/` | `strip-prefix`, WS `/ws` `3600s` | local `/home/m/42` | Planned (Init `08`) |
+| **海盗王 (KOP)** | `game-kop/kop-web:80` | `http(s)://kop.k3as.local/` | `http(s)://192.168.31.57/kop/` | `strip-prefix`, `Range` 206, WS `/ws/game` `3600s` | `node02:8093` | Planned (Init `09`) |
+
+## 3. LAN Client Access Options
+
+1. **Zero-config LAN IP paths** (no client `/etc/hosts` edit required):
+   - `http://192.168.31.57/llm/v1/models` (or direct `http://192.168.31.159:8180/v1/models`)
+   - `http://192.168.31.57/` or `http://192.168.31.57/cg/`
+   - `http(s)://192.168.31.57/<game>/` (once each game migrates in Initiatives `07`–`09`)
+2. **Domain access** (optional `/etc/hosts` or LAN DNS wildcard):
+   ```text
+   192.168.31.57 llm.k3as.local cg.k3as.local echo.k3as.local maple.k3as.local mu.k3as.local dhzg.k3as.local xianmeng.k3as.local kop.k3as.local
+   ```
+3. **Transition period dual-run**:
+   - Hardcoded legacy client ports (`node02:83/:8092/:8093`, `node04:80/:8000/...`) remain untouched until each game's dedicated cutover TODO in Initiatives `07`–`09`, where parallel NodePort / redirect transition is verified before retiring legacy Nginx/Docker units.
+
+## 4. Verification
+
+Run the single-command HTTP + HTTPS + WSS topology probe against live `node02`:
+
+```bash
+python3 scripts/verify-router-topology.py \
+  --router-ip 192.168.31.57 \
+  --apiserver http://192.168.31.57:6443 \
+  --ca-cert /tmp/k3as-router-ca.crt
+```

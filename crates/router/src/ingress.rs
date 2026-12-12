@@ -27,6 +27,7 @@ use crate::route::{HostMatcher, PathMatcher, PortRef, RouteRule, RouteTable, Ups
 pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
     let mut table = RouteTable::new();
     for ing in ingresses {
+        let ns = ing.metadata.namespace.as_deref();
         let origin = ingress_origin(ing);
         let spec = match ing.spec.as_ref() {
             Some(s) => s,
@@ -35,7 +36,7 @@ pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
 
         // Default backend (no host/path match).
         if let Some(default) = &spec.default_backend {
-            if let Some(up) = backend_upstream(default) {
+            if let Some(up) = backend_upstream(default, ns) {
                 table = table.with_default(up);
             }
         }
@@ -43,7 +44,13 @@ pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
         // Host rules.
         if let Some(rules) = &spec.rules {
             for rule in rules {
-                compile_rule(rule, ing.metadata.annotations.as_ref(), &origin, &mut table);
+                compile_rule(
+                    rule,
+                    ns,
+                    ing.metadata.annotations.as_ref(),
+                    &origin,
+                    &mut table,
+                );
             }
         }
     }
@@ -53,6 +60,7 @@ pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
 /// Compile one [`IngressRule`] into route rules appended to `table`.
 fn compile_rule(
     rule: &IngressRule,
+    ns: Option<&str>,
     annotations: Option<&BTreeMap<String, String>>,
     origin: &str,
     table: &mut RouteTable,
@@ -69,7 +77,7 @@ fn compile_rule(
             &path.path
         };
         let path_matcher = PathMatcher::new(&path.path_type, raw_path);
-        let Some(upstream) = backend_upstream(&path.backend) else {
+        let Some(upstream) = backend_upstream(&path.backend, ns) else {
             tracing::warn!(
                 target: "init-pro",
                 %origin,
@@ -89,7 +97,7 @@ fn compile_rule(
 }
 
 /// Extract an [`UpstreamRef`] from an [`IngressBackend`], if it is a Service.
-fn backend_upstream(backend: &IngressBackend) -> Option<UpstreamRef> {
+fn backend_upstream(backend: &IngressBackend, ns: Option<&str>) -> Option<UpstreamRef> {
     let svc = backend.service.as_ref()?;
     let port = svc.port.as_ref()?;
     let port_ref = match (port.number, port.name.as_str()) {
@@ -100,8 +108,14 @@ fn backend_upstream(backend: &IngressBackend) -> Option<UpstreamRef> {
         (None, name) if !name.is_empty() => PortRef::Named(name.to_owned()),
         (None, _) => return None,
     };
+    let service = match ns {
+        Some(n) if !n.is_empty() && n != "default" && !svc.name.contains('/') => {
+            format!("{n}/{}", svc.name)
+        }
+        _ => svc.name.clone(),
+    };
     Some(UpstreamRef {
-        service: svc.name.clone(),
+        service,
         port: port_ref,
     })
 }

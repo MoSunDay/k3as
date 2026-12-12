@@ -188,6 +188,18 @@ where
                             }
                         },
                     };
+                    let ingress_tls_listen = match svc.ingress_tls_listen.as_deref() {
+                        None => None,
+                        Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+                            Ok(listen) => Some(listen),
+                            Err(e) => {
+                                eprintln!(
+                                    "init-pro server: invalid --ingress-tls-listen ({raw}): {e}"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                    };
                     let llm_router_listen = match svc.shared.llm_router_listen.as_deref() {
                         None => None,
                         Some(raw) => match raw.parse::<std::net::SocketAddr>() {
@@ -205,6 +217,8 @@ where
                         runtime::ServerBind {
                             addr,
                             ingress_listen,
+                            ingress_tls_listen,
+                            ingress_tls_san: svc.ingress_tls_san.clone(),
                             llm_router_listen,
                             disable_apiserver: svc.disable_apiserver,
                             disable_controllers: svc.disable_controller_manager,
@@ -374,6 +388,8 @@ mod tests {
             "--disable-cloud-controller",
             "--disable-kube-proxy",
             "--ingress-listen",
+            "--ingress-tls-listen",
+            "--ingress-tls-san",
             "--llm-router-listen",
             "--disable-network-policy",
             "--disable-helm-controller",

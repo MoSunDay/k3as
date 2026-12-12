@@ -139,11 +139,75 @@ where
 /// One accepted connection: the hyper-util auto connection over `stream`
 /// (explicit [`HEADER_READ_TIMEOUT`]). The permit is held until the
 /// connection ends, which is what bounds [`serve_bounded`]'s in-flight set.
+/// TLS accept loop sharing the same bounded connection cap & upgrade-capable
+/// hyper connection pipeline as [`serve_until`] (TODO **05-4**: HTTPS + WSS).
+pub(crate) async fn serve_tls_until<S>(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    svc: S,
+    shutdown: Shutdown,
+) where
+    S: Service<
+            axum::extract::Request,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let conns = Arc::new(Semaphore::new(MAX_CONNS));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut cap_warn: Option<Instant> = None;
+    loop {
+        let reaping = !tasks.is_empty();
+        tokio::select! {
+            Some(res) = tasks.join_next(), if reaping => {
+                if let Err(e) = res {
+                    tracing::debug!(target: "init-pro", error = %e, "gateway TLS task ended abruptly");
+                }
+            }
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, remote)) => match Arc::clone(&conns).try_acquire_owned() {
+                    Ok(permit) => {
+                        let _ = stream.set_nodelay(true);
+                        let svc = svc.clone();
+                        let acc = acceptor.clone();
+                        tasks.spawn(async move {
+                            let hs = tokio::time::timeout(
+                                crate::tls::TLS_HANDSHAKE_TIMEOUT,
+                                acc.accept(stream),
+                            )
+                            .await;
+                            match hs {
+                                Ok(Ok(tls_stream)) => {
+                                    serve_io_connection(tls_stream, remote, svc, permit).await;
+                                }
+                                Ok(Err(e)) => tracing::debug!(target: "init-pro", %remote, error = %e, "gateway TLS handshake failed"),
+                                Err(_) => tracing::debug!(target: "init-pro", %remote, "gateway TLS handshake timed out"),
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        if warn_due(cap_warn, Instant::now()) {
+                            cap_warn = Some(Instant::now());
+                            tracing::warn!(target: "init-pro", max = MAX_CONNS, "gateway TLS connection cap reached");
+                        }
+                    }
+                },
+                Err(e) => tracing::debug!(target: "init-pro", error = %e, "gateway TLS accept failed"),
+            },
+        }
+    }
+    drain(&mut tasks).await;
+}
+
 async fn serve_connection<S>(
     stream: TcpStream,
     remote: SocketAddr,
     svc: S,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 ) where
     S: Service<
             axum::extract::Request,
@@ -155,9 +219,22 @@ async fn serve_connection<S>(
     S::Future: Send + 'static,
 {
     let _ = stream.set_nodelay(true);
+    serve_io_connection(stream, remote, svc, permit).await;
+}
+
+async fn serve_io_connection<I, S>(io: I, remote: SocketAddr, svc: S, _permit: OwnedSemaphorePermit)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: Service<
+            axum::extract::Request,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    // The timer is what arms the header timeout (hyper panics on an
-    // unarmed one); the auto builder installs none by default.
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -173,7 +250,7 @@ async fn serve_connection<S>(
             Ok::<_, std::convert::Infallible>(resp)
         }
     });
-    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
     if let Err(e) = conn.await {
         tracing::debug!(target: "init-pro", error = %e, "gateway connection ended");
     }

@@ -269,6 +269,12 @@ fn find_service<'a>(
     if state.services.contains_key(service) {
         return state.services.get_key_value(service);
     }
+    if !service.contains('/') {
+        let def = format!("default/{service}");
+        if let Some(hit) = state.services.get_key_value(&def) {
+            return Some(hit);
+        }
+    }
     let bare = service.rsplit('/').next().unwrap_or(service);
     state.services.iter().find(|(_, v)| v.name == bare)
 }

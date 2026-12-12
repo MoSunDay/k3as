@@ -1,0 +1,20 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: llm-router-path
+  namespace: llm-system
+  annotations:
+    router.init-pro.io/strip-prefix: "true"
+    router.init-pro.io/timeout-ms: "3600000"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /llm
+            pathType: Prefix
+            backend:
+              service:
+                name: llm-router
+                port:
+                  number: 8180

@@ -31,6 +31,12 @@ serde_json = { workspace = true }
 # (replaces the Lua-era k8s-openapi networking types).
 api = { workspace = true }
 
+# TODO 05-4: optional Ingress TLS/WSS termination (same ring/rustls stack as apiserver, Q47).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2"
+
 [dev-dependencies]
 tokio = { workspace = true }
 # Unit tests construct ObjectMeta for the api networking types (runtime code

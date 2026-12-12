@@ -54,6 +54,7 @@ pub mod plugins;
 mod route;
 mod serve;
 mod split;
+pub mod tls;
 mod traffic_watch;
 mod vip;
 
@@ -75,4 +76,7 @@ pub use plugins::{
 };
 pub use route::{HostMatcher, PathMatcher, PortRef, RouteRule, RouteTable, UpstreamRef};
 pub use split::{endpoint_weights, plan_for, PeerWeight, SplitBackendView, SplitView};
+pub use tls::{
+    build_tls_acceptor, load_or_generate_ingress_tls, IngressTlsConfig, IngressTlsMaterial,
+};
 pub use traffic_watch::trafficsplits_prefix;
