@@ -15,6 +15,7 @@ pub mod config;
 pub mod cri;
 pub mod cri_json;
 pub mod opencoder;
+pub mod orlm;
 pub mod stage;
 pub mod supervisor;
 
@@ -29,6 +30,11 @@ pub use config::{render, ContainerdConfigVars, DEFAULT_SANDBOX_IMAGE};
 pub use cri::{staged_crictl, CriCtl, CriError};
 pub use cri_json::{ContainerConfig, LinuxContainerConfig, LinuxResources, PodSandboxConfig};
 pub use opencoder::{discover_runner_bin, stage_runner, ENV_RUNNER_BIN, RUNNER_NAME};
+pub use orlm::{
+    resolve_orlm_binary, stage_orlm_from, OrlmBinary, OrlmResolveError, OrlmSource, ENV_ORLM_BIN,
+    ENV_ORLM_SHA256, ORLM_BIN_NAME, PREINSTALLED_ORLM_BIN, REASON_ORLM_CHECKSUM_MISMATCH,
+    REASON_ORLM_RUNNER_MISSING,
+};
 pub use stage::{
     ensure_cni_plugins, ensure_flannel_alias, stage_containerd_tree, vendor_bin_root,
     vendor_cache_dir, StageOutcome,
