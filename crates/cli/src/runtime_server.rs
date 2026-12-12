@@ -37,6 +37,8 @@ pub struct ServerBind {
     /// `None` (the default) keeps it off. Mutually exclusive with
     /// `disable_kube_proxy` (Table B fatal — the gateway rides that plane).
     pub ingress_listen: Option<SocketAddr>,
+    /// `--llm-router-listen` (TODO 05-2): dedicated openrusty LLM Router listener.
+    pub llm_router_listen: Option<SocketAddr>,
     /// `--kube-scheduler-arg KEY=VALUE` passthrough (`config=<path>` wires
     /// HTTP extenders, T3.2/Q3).
     pub scheduler_args: Vec<String>,
@@ -113,6 +115,8 @@ pub fn run_server(cfg: Config, bind: ServerBind) -> ExitCode {
         // T4.5 (Q65): servers never dial tunnels — they ARE the relay
         // endpoint; node-side dialing is agent-only.
         false,
+        // TODO 05-2: server LLM router rides ServerBind, not agent path.
+        None,
     )
 }
 
@@ -134,6 +138,8 @@ pub(crate) struct ServerPlaneDrains {
     pub(crate) registry: Option<tokio::task::JoinHandle<()>>,
     /// B3: the rdb-only periodic history compaction (`None` otherwise).
     pub(crate) compaction: Option<tokio::task::JoinHandle<()>>,
+    /// TODO 05-2: dedicated openrusty LLM Router listener + Llm watcher.
+    pub(crate) llm_router: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Spawn the server plane (**T1.3a** pre-split, decision **Q47**): discovery
@@ -156,6 +162,7 @@ pub(crate) async fn spawn_server_plane(
         anyhome: None,
         registry: None,
         compaction: None,
+        llm_router: None,
     };
     let reg = crate::discovery::served_schema(b.token_file.is_some());
     // T4.3 Scope C (Q44): parse --service-cidr once, up front — a
@@ -307,6 +314,15 @@ pub(crate) async fn spawn_server_plane(
             "service plane started: Router carries nodePort traffic (Sprint 18 / S4, Q28)");
         tracing::info!(target: "init-pro", role,
             "clusterIP plane started: Router carries ClusterIP VIP traffic (T4.3 Scope C, Q44)");
+    }
+    if let Some(llm_listen) = b.llm_router_listen {
+        let task = crate::llm_runtime::spawn_server_llm_router(
+            llm_listen,
+            store.clone(),
+            shutdown.clone(),
+        )
+        .await?;
+        drains.llm_router = Some(task);
     }
     let server_shutdown = shutdown.clone();
     // B11: kept for the failure branch -- the serve future's cancellation

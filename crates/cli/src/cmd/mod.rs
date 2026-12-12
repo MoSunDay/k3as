@@ -50,4 +50,14 @@ pub struct WiredShared {
         value_parser = ["containerd", "builtin"]
     )]
     pub container_engine: String,
+
+    /// Built-in openrusty LLM Router listen address (TODO 05-2): watches
+    /// `init-pro.io/v1 Llm` resources and serves `/v1/*` + `/sessions/*`
+    /// with `vllm-kv-scheduler` KV-cache affinity. env `INIT_PRO_LLM_ROUTER_LISTEN`.
+    #[arg(
+        long = "llm-router-listen",
+        env = "INIT_PRO_LLM_ROUTER_LISTEN",
+        value_name = "ADDR"
+    )]
+    pub llm_router_listen: Option<String>,
 }
