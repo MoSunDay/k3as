@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::ledger::LedgerState;
+use super::ledger::{owner_wire_id, LedgerState, OwnerKind};
 use super::topology::GpuDevice;
 use crate::engine::RootfsMode;
 
@@ -119,16 +119,19 @@ pub fn init_pro_runtime(totals: &BTreeMap<String, u64>, ledger: &LedgerState) ->
     let mut gpu_ledger = json!({});
     for (resource, total) in totals {
         let mut allocations = json!({});
-        for (uid, per_pod) in &ledger.allocations {
-            let mut containers = json!({});
-            for (container, entry) in per_pod {
-                if entry.resource != *resource {
-                    continue;
+        for kind in [OwnerKind::Pod, OwnerKind::Llm] {
+            for (uid, per_owner) in ledger.map_for(kind) {
+                let mut slots = json!({});
+                for (slot, entry) in per_owner {
+                    if entry.resource != *resource {
+                        continue;
+                    }
+                    slots[slot.as_str()] = json!(entry.devices);
                 }
-                containers[container.as_str()] = json!(entry.devices);
-            }
-            if containers.as_object().is_some_and(|m| !m.is_empty()) {
-                allocations[uid.as_str()] = containers;
+                if slots.as_object().is_some_and(|m| !m.is_empty()) {
+                    let wire_id = owner_wire_id(kind, uid);
+                    allocations[wire_id.as_str()] = slots;
+                }
             }
         }
         gpu_ledger[resource.as_str()] = json!({
@@ -141,11 +144,20 @@ pub fn init_pro_runtime(totals: &BTreeMap<String, u64>, ledger: &LedgerState) ->
         "released": ledger
             .released
             .iter()
-            .map(|r| json!({
-                "podUID": r.pod_uid,
-                "at": r.at,
-                "reason": r.reason,
-            }))
+            .map(|r| match r.owner_kind {
+                OwnerKind::Pod => json!({
+                    "podUID": r.pod_uid,
+                    "at": r.at,
+                    "reason": r.reason,
+                }),
+                OwnerKind::Llm => json!({
+                    "podUID": owner_wire_id(OwnerKind::Llm, &r.pod_uid),
+                    "ownerKind": "llm",
+                    "ownerUID": r.pod_uid,
+                    "at": r.at,
+                    "reason": r.reason,
+                }),
+            })
             .collect::<Vec<_>>(),
     })
 }
@@ -238,6 +250,7 @@ mod tests {
             at: "2026-11-19T12:00:00Z".into(),
             at_unix: 1_763_822_400,
             reason: "teardown-complete".into(),
+            owner_kind: OwnerKind::Pod,
         }];
         let v = init_pro_runtime(&totals, &ledger);
         assert_eq!(

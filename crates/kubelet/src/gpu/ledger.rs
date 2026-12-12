@@ -1,94 +1,30 @@
-//! Persistent whole-GPU exclusive allocation ledger (TODO **T7.2**,
+//! Persistent whole-GPU exclusive allocation ledger (TODO **T7.2** / **02-2**,
 //! decision **Q61**; gates **GPU2**/**GPU3**/**GPU4**).
 //!
 //! One durable JSON file at `<data_dir>/engine/gpu-ledger.json` (atomic
-//! tmp+rename writes) keyed by **Pod UID + container name**, recording
-//! the vendor resource and the physical device indices it owns. Pure
-//! functions over plain data: [`GpuLedger`] is a thin state holder
-//! (path + [`LedgerState`]); every decision function is pure and
-//! unit-tested without hardware.
-//!
-//! Invariants:
-//! - **GPU2 exclusivity** — one device lives in at most one entry at a
-//!   time; allocation is transactional per pod (all containers or none,
-//!   rolled back on any failure), so double booking is structurally
-//!   impossible, not just checked.
-//! - **GPU3 stability** — re-allocating an existing (UID, container,
-//!   resource) entry returns the SAME devices across sync retries and
-//!   agent restarts (the file is reloaded on boot).
-//! - **GPU4 release-on-teardown** — entries survive pod deletion; only
-//!   [`GpuLedger::release`] (teardown completion) or the grace-based
-//!   [`GpuLedger::reconcile`] (pod gone from the store) frees devices.
+//! write + fsync + rename) shared by **both `Pod` and built-in `Llm`**
+//! workloads under one mutual-exclusion lock (`OwnerKey { kind, uid, slot }`),
+//! making cross-kind physical GPU double-booking structurally impossible.
+//! Schema v2 loads v1 files seamlessly via [`parse_and_migrate_ledger`].
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+pub use super::lease::{
+    owner_wire_id, parse_and_migrate_ledger, pick_devices, AllocationEntry, LedgerState, OwnerKey,
+    OwnerKind, ReleasedRecord, SlotWant, LEDGER_VERSION, LEDGER_VERSION_V1,
+};
 
-/// Ledger file format version.
-pub const LEDGER_VERSION: u32 = 1;
 /// Retention for `released` audit records: the most recent 10 minutes.
 pub const RELEASED_RETENTION_SECS: u64 = 600;
-/// Grace before entries whose pod vanished from the store are pruned
-/// (crash/retry loops of LIVE pods never hit this — only store absence
+/// Grace before entries whose owner vanished from the store are pruned
+/// (crash/retry loops of LIVE workloads never hit this — only store absence
 /// plus elapsed time does).
 pub const RECONCILE_GRACE_SECS: u64 = 300;
 
-/// One container's pinned devices: vendor resource + physical indices +
-/// the unix time the entry was (re)created (grace input).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AllocationEntry {
-    pub resource: String,
-    pub devices: Vec<u64>,
-    pub since: u64,
-}
-
-/// One teardown-completion audit record (projected into
-/// `status.initProRuntime.released`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleasedRecord {
-    pub pod_uid: String,
-    /// RFC3339 (UTC) release time — the wire-visible timestamp.
-    pub at: String,
-    /// Same instant as unix seconds (retention math; internal only).
-    pub at_unix: u64,
-    pub reason: String,
-}
-
-/// The whole durable ledger state (serde wire shape == file shape).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerState {
-    pub version: u32,
-    /// pod UID -> container name -> pinned devices.
-    pub allocations: BTreeMap<String, BTreeMap<String, AllocationEntry>>,
-    #[serde(default)]
-    pub released: Vec<ReleasedRecord>,
-}
-
-impl Default for LedgerState {
-    fn default() -> Self {
-        LedgerState {
-            version: LEDGER_VERSION,
-            allocations: BTreeMap::new(),
-            released: Vec::new(),
-        }
-    }
-}
-
-impl LedgerState {
-    /// Devices currently held for `resource` (across all pods) — the
-    /// allocatable publication input (pure fold over the state).
-    pub fn allocated_count(&self, resource: &str) -> u64 {
-        self.allocations
-            .values()
-            .flat_map(|m| m.values())
-            .filter(|e| e.resource == resource)
-            .map(|e| e.devices.len() as u64)
-            .sum()
-    }
-}
-
-/// Thin state holder: the file path plus the in-memory state.
+/// Thin state holder: the file path plus the in-memory ledger state.
 #[derive(Debug)]
 pub struct GpuLedger {
     path: PathBuf,
@@ -99,21 +35,21 @@ pub struct GpuLedger {
 pub type Want = (String, String, u64);
 
 impl GpuLedger {
-    /// Open (or start) the ledger at `path`. A missing or corrupt file is
-    /// NOT fatal (best-effort: an empty ledger starts fresh — Q61 keeps
-    /// the agent alive; the warning is audible).
+    /// Open (or start) the ledger at `path`, migrating v1 -> v2 transparently.
+    /// A missing or corrupt file is NOT fatal (best-effort empty state keeps
+    /// the agent alive per Q61).
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let state = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|body| serde_json::from_str::<LedgerState>(&body).ok())
+            .and_then(|body| parse_and_migrate_ledger(&body).ok())
             .unwrap_or_default();
         GpuLedger { path, state }
     }
 
-    /// Persist atomically: write `<path>.tmp`, fsync-free rename over the
-    /// target (the tmp+rename pair keeps readers from ever seeing a torn
-    /// file; the parent dir is created on demand).
+    /// Persist atomically: write `<path>.tmp`, `sync_all`, then atomic rename
+    /// over the target (readers never observe a torn file; parent created on
+    /// demand).
     pub fn save(&self) -> Result<(), String> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
@@ -121,44 +57,49 @@ impl GpuLedger {
         let tmp = self.path.with_extension("json.tmp");
         let body = serde_json::to_string_pretty(&self.state)
             .map_err(|e| format!("serialize ledger: {e}"))?;
-        std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        drop(f);
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), self.path.display()))
     }
 
-    /// Every pod UID currently holding devices.
+    /// Every pod UID currently holding devices (Pod-only compatibility view).
     pub fn allocated_uids(&self) -> Vec<String> {
-        self.state.allocations.keys().cloned().collect()
+        self.allocated_uids_for(OwnerKind::Pod)
     }
 
-    /// Devices currently held for `resource` (across all pods).
+    /// Every UID of `kind` currently holding devices.
+    pub fn allocated_uids_for(&self, kind: OwnerKind) -> Vec<String> {
+        self.state.map_for(kind).keys().cloned().collect()
+    }
+
+    /// Devices currently held for `resource` (across BOTH `Pod` and `Llm`).
     pub fn allocated_count(&self, resource: &str) -> u64 {
         self.state.allocated_count(resource)
     }
 
-    /// The pinned entry for one (UID, container), if allocated.
+    /// The pinned entry for one Pod `(uid, container)`, if allocated.
     pub fn entry(&self, pod_uid: &str, container: &str) -> Option<&AllocationEntry> {
-        self.state.allocations.get(pod_uid)?.get(container)
+        self.entry_for(&OwnerKey::pod(pod_uid, container))
     }
 
-    /// Free device indices for `resource` inside `0..total` (pure view).
+    /// The pinned entry for any [`OwnerKey`] (`Pod` or `Llm`), if allocated.
+    pub fn entry_for(&self, key: &OwnerKey) -> Option<&AllocationEntry> {
+        self.state.map_for(key.kind).get(&key.uid)?.get(&key.slot)
+    }
+
+    /// Free device indices for `resource` inside `0..total` across ALL kinds.
     pub fn free_devices(&self, resource: &str, total: u64) -> Vec<u64> {
-        let held: BTreeSet<u64> = self
-            .state
-            .allocations
-            .values()
-            .flat_map(|m| m.values())
-            .filter(|e| e.resource == resource)
-            .flat_map(|e| e.devices.iter().copied())
-            .collect();
+        let held = self.state.held_devices(resource);
         (0..total).filter(|i| !held.contains(i)).collect()
     }
 
-    /// Transactionally allocate every want of one pod (GPU2/GPU3):
-    /// existing (UID, container, resource) entries are REUSED verbatim
-    /// (stability); new wants take first-free devices; any failure rolls
-    /// back the entries created by THIS call (reused ones stay put) and
-    /// returns an actionable error. Devices live in `0..totals[resource]`.
+    /// Transactionally allocate every want of one `Pod` (GPU2/GPU3).
     pub fn allocate_pod(
         &mut self,
         pod_uid: &str,
@@ -166,129 +107,197 @@ impl GpuLedger {
         totals: &BTreeMap<String, u64>,
         now_unix: u64,
     ) -> Result<BTreeMap<String, Vec<u64>>, String> {
-        let mut made: Vec<String> = Vec::new();
+        let slot_wants: Vec<SlotWant> = wants
+            .iter()
+            .map(|(slot, res, count)| SlotWant::count_only(slot.clone(), res.clone(), *count))
+            .collect();
+        self.allocate_owner(OwnerKind::Pod, pod_uid, &slot_wants, totals, now_unix)
+    }
+
+    /// Transactionally allocate every slot of one built-in `Llm` workload
+    /// (supports explicit indices like `--gpus 0,1` and contiguous-first picks).
+    pub fn allocate_llm(
+        &mut self,
+        llm_uid: &str,
+        wants: &[SlotWant],
+        totals: &BTreeMap<String, u64>,
+        now_unix: u64,
+    ) -> Result<BTreeMap<String, Vec<u64>>, String> {
+        self.allocate_owner(OwnerKind::Llm, llm_uid, wants, totals, now_unix)
+    }
+
+    /// Unified transactional multi-slot allocator for both `Pod` and `Llm`:
+    /// - Reuses existing `(kind, uid, slot, resource)` bindings verbatim (GPU3).
+    /// - Supports explicit indices or contiguous-first auto selection.
+    /// - Rolls back every mutation made by this call on ANY failure (GPU2).
+    pub fn allocate_owner(
+        &mut self,
+        kind: OwnerKind,
+        uid: &str,
+        wants: &[SlotWant],
+        totals: &BTreeMap<String, u64>,
+        now_unix: u64,
+    ) -> Result<BTreeMap<String, Vec<u64>>, String> {
+        let mut undo: Vec<(String, Option<AllocationEntry>)> = Vec::new();
         let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for (container, resource, count) in wants {
-            if !common::gpu::is_gpu_resource(resource) {
+
+        for want in wants {
+            if !common::gpu::is_gpu_resource(&want.resource) {
+                self.rollback_owner(kind, uid, &undo);
                 return Err(format!(
-                    "unknown GPU resource {resource:?} (expected one of {:?})",
+                    "unknown GPU resource {:?} (expected one of {:?})",
+                    want.resource,
                     common::gpu::GPU_RESOURCES
                 ));
             }
-            if *count == 0 {
+            if want.count == 0 && want.preferred_devices.is_empty() {
                 continue;
             }
-            let total = totals.get(resource).copied().unwrap_or(0);
-            // GPU3: same UID+container+resource keeps its devices verbatim
-            // (count is the guaranteed minimum; a shrunk request keeps the
-            // wider booking until teardown — never a double book).
-            if let Some(existing) = self.entry(pod_uid, container) {
-                if existing.resource != *resource {
+            let total = totals.get(&want.resource).copied().unwrap_or(0);
+            let existing = self
+                .state
+                .map_for(kind)
+                .get(uid)
+                .and_then(|m| m.get(&want.slot))
+                .cloned();
+            if let Some(prev) = &existing {
+                if prev.resource != want.resource {
+                    self.rollback_owner(kind, uid, &undo);
                     return Err(format!(
-                        "container {container} already holds {} devices; \
+                        "slot {} already holds {} devices; \
                          changing the GPU resource in place is not supported",
-                        existing.resource
+                        want.slot, prev.resource
                     ));
                 }
-                if existing.devices.len() as u64 >= *count {
-                    out.insert(container.clone(), existing.devices.clone());
+            }
+            let existing_devs = existing
+                .as_ref()
+                .map(|e| e.devices.as_slice())
+                .unwrap_or(&[]);
+            let free = self.free_devices(&want.resource, total);
+            let chosen = match pick_devices(want, &free, existing_devs, total) {
+                Ok(devs) => devs,
+                Err(err) => {
+                    self.rollback_owner(kind, uid, &undo);
+                    return Err(err);
+                }
+            };
+            // GPU3 stability: unchanged existing entry keeps its original `since`.
+            if let Some(prev) = &existing {
+                if prev.devices == chosen {
+                    out.insert(want.slot.clone(), prev.devices.clone());
                     continue;
                 }
             }
-            let mut devices: Vec<u64> = self
-                .entry(pod_uid, container)
-                .map(|e| e.devices.clone())
-                .unwrap_or_default();
-            let need = *count - devices.len() as u64;
-            let free = self.free_devices(resource, total);
-            if free.len() < need as usize {
-                let err = format!(
-                    "insufficient free {resource} devices on this node \
-                     (need {count}, {} free of {total} total; whole devices only, Q61)",
-                    free.len()
-                );
-                self.rollback(pod_uid, &made);
-                return Err(err);
-            }
-            devices.extend(free.into_iter().take(need as usize));
+            undo.push((want.slot.clone(), existing));
             let entry = AllocationEntry {
-                resource: resource.clone(),
-                devices: devices.clone(),
+                resource: want.resource.clone(),
+                devices: chosen.clone(),
                 since: now_unix,
             };
             self.state
-                .allocations
-                .entry(pod_uid.to_string())
+                .map_for_mut(kind)
+                .entry(uid.to_string())
                 .or_default()
-                .insert(container.clone(), entry);
-            made.push(container.clone());
-            out.insert(container.clone(), devices);
+                .insert(want.slot.clone(), entry);
+            out.insert(want.slot.clone(), chosen);
         }
         Ok(out)
     }
 
-    /// Undo the entries created by one failed `allocate_pod` call (the
-    /// released list is NOT touched — these devices were never visible).
-    fn rollback(&mut self, pod_uid: &str, made: &[String]) {
-        if made.is_empty() {
+    fn rollback_owner(
+        &mut self,
+        kind: OwnerKind,
+        uid: &str,
+        undo: &[(String, Option<AllocationEntry>)],
+    ) {
+        let map = self.state.map_for_mut(kind);
+        let Some(per_owner) = map.get_mut(uid) else {
             return;
+        };
+        for (slot, prev) in undo.iter().rev() {
+            match prev {
+                Some(entry) => {
+                    per_owner.insert(slot.clone(), entry.clone());
+                }
+                None => {
+                    per_owner.remove(slot);
+                }
+            }
         }
-        if let Some(per_pod) = self.state.allocations.get_mut(pod_uid) {
-            for container in made {
-                per_pod.remove(container);
-            }
-            if per_pod.is_empty() {
-                self.state.allocations.remove(pod_uid);
-            }
+        if per_owner.is_empty() {
+            map.remove(uid);
         }
     }
 
-    /// GPU4: release every device of `pod_uid` — called ONLY when the
-    /// kubelet finished tearing the pod's containers down. Appends an
-    /// audit record and prunes the retention window. Returns true when
-    /// something was actually released.
+    /// Release every device owned by `pod_uid` after teardown confirmation (GPU4).
     pub fn release(&mut self, pod_uid: &str, now_unix: u64, reason: &str) -> bool {
-        let Some(per_pod) = self.state.allocations.remove(pod_uid) else {
+        self.release_owner(OwnerKind::Pod, pod_uid, now_unix, reason)
+    }
+
+    /// Release every device owned by `(kind, uid)` after teardown confirmation,
+    /// recording an audit entry for `status.initProRuntime.released`. Idempotent.
+    pub fn release_owner(
+        &mut self,
+        kind: OwnerKind,
+        uid: &str,
+        now_unix: u64,
+        reason: &str,
+    ) -> bool {
+        let Some(per_owner) = self.state.map_for_mut(kind).remove(uid) else {
             return false;
         };
-        if per_pod.is_empty() {
+        if per_owner.is_empty() {
             return false;
         }
         self.state.released.push(ReleasedRecord {
-            pod_uid: pod_uid.to_string(),
+            pod_uid: uid.to_string(),
             at: common::time::now_rfc3339(now_unix),
             at_unix: now_unix,
             reason: reason.to_string(),
+            owner_kind: kind,
         });
-        self.prune_released(now_unix);
         true
     }
 
-    /// Drop entries whose pod is gone from the store AND whose grace
-    /// elapsed (a crashed-mid-teardown or force-deleted pod cannot leak
-    /// devices forever). Live pods never match: their UIDs are in
-    /// `live_uids`. Returns true when the state changed.
+    /// Drop stale `Pod` entries absent from `live_uids` past `RECONCILE_GRACE_SECS`.
+    /// Never touches `Llm` entries.
     pub fn reconcile(&mut self, live_uids: &BTreeSet<String>, now_unix: u64) -> bool {
+        self.reconcile_kind(OwnerKind::Pod, live_uids, now_unix)
+    }
+
+    /// Drop stale entries of `kind` absent from `live_uids` past grace.
+    pub fn reconcile_kind(
+        &mut self,
+        kind: OwnerKind,
+        live_uids: &BTreeSet<String>,
+        now_unix: u64,
+    ) -> bool {
         let stale: Vec<String> = self
             .state
-            .allocations
+            .map_for(kind)
             .iter()
-            .filter(|(uid, per_pod)| {
-                !per_pod.is_empty()
+            .filter(|(uid, per_owner)| {
+                !per_owner.is_empty()
                     && !live_uids.contains(*uid)
-                    && now_unix.saturating_sub(per_pod.values().map(|e| e.since).min().unwrap_or(0))
+                    && now_unix
+                        .saturating_sub(per_owner.values().map(|e| e.since).min().unwrap_or(0))
                         > RECONCILE_GRACE_SECS
             })
             .map(|(uid, _)| uid.clone())
             .collect();
+        let reason = match kind {
+            OwnerKind::Pod => "pod-absent-grace",
+            OwnerKind::Llm => "llm-absent-grace",
+        };
         let mut changed = false;
         for uid in stale {
-            changed |= self.release(&uid, now_unix, "pod-absent-grace");
+            changed |= self.release_owner(kind, &uid, now_unix, reason);
         }
         changed
     }
 
-    /// Keep only the most recent [`RELEASED_RETENTION_SECS`] of records.
+    /// Keep only the most recent [`RELEASED_RETENTION_SECS`] of audit records.
     pub fn prune_released(&mut self, now_unix: u64) -> bool {
         let before = self.state.released.len();
         self.state
@@ -301,3 +310,7 @@ impl GpuLedger {
 #[cfg(test)]
 #[path = "ledger_tests.rs"]
 mod ledger_tests;
+
+#[cfg(test)]
+#[path = "ledger_v2_tests.rs"]
+mod ledger_v2_tests;

@@ -13,6 +13,7 @@
 //!   [`release_finished`] pass.
 
 pub mod inventory;
+pub mod lease;
 pub mod ledger;
 pub mod status;
 pub mod topology;
