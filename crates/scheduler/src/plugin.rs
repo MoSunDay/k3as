@@ -234,6 +234,12 @@ pub fn is_agent_pending(agent: &Value, scheduler_name: &str) -> bool {
     )
 }
 
+/// Same pending gate for an `init-pro.io/v1 Llm` (TODO 03-3): unbound,
+/// non-terminating, matching `schedulerName`, and non-terminal phase.
+pub fn is_llm_pending(llm: &Value, scheduler_name: &str) -> bool {
+    is_agent_pending(llm, scheduler_name)
+}
+
 /// The default filter registry (order = upstream framework order).
 pub fn default_filters() -> Vec<Box<dyn Filter>> {
     vec![

@@ -47,6 +47,16 @@ pub async fn bind_agent(
     bind_object(client, "init-pro.io", "agents", "Scheduled", agent, node).await
 }
 
+/// Bind an `init-pro.io/v1 Llm` (TODO 03-3): same CAS semantics over
+/// `/registry/init-pro.io/llms/...` with the `Scheduled` condition.
+pub async fn bind_llm(
+    client: &Arc<dyn Client>,
+    llm: &Value,
+    node: &str,
+) -> Result<(), ControllerError> {
+    bind_object(client, "init-pro.io", "llms", "Scheduled", llm, node).await
+}
+
 /// Kind-agnostic bind core (TODO A4): write `spec.nodeName` plus
 /// `<condition_type>=True` via CAS on the object's own key. A conflict means
 /// someone else bound or mutated the object first — surface it so the worker
@@ -103,6 +113,16 @@ pub async fn mark_agent_unschedulable(
     reason: &str,
 ) -> Result<bool, ControllerError> {
     mark_unschedulable_object(client, "init-pro.io", "agents", "Scheduled", agent, reason).await
+}
+
+/// Same as [`mark_unschedulable`] for an `init-pro.io/v1 Llm` (TODO 03-3):
+/// llm key + `Scheduled=False, reason=Unschedulable`, write-if-changed.
+pub async fn mark_llm_unschedulable(
+    client: &Arc<dyn Client>,
+    llm: &Value,
+    reason: &str,
+) -> Result<bool, ControllerError> {
+    mark_unschedulable_object(client, "init-pro.io", "llms", "Scheduled", llm, reason).await
 }
 
 /// Kind-agnostic unschedulable writer (TODO A4): `Scheduled`-equivalent
