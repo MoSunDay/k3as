@@ -25,7 +25,9 @@ pub async fn reconcile(
     wf: &Value,
     workspace_nfs: &Option<String>,
 ) -> Result<(), ControllerError> {
-    workflow_engine::workflow::reconcile(&EngineClient(client), wf, workspace_nfs)
+    let llm_target = crate::controllers::llm::resolve_ref_for_object(client, wf).await?;
+    let bridge = EngineClient { client, llm_target };
+    workflow_engine::workflow::reconcile(&bridge, wf, workspace_nfs)
         .await
         .map_err(from_engine)
 }

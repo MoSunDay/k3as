@@ -74,6 +74,7 @@ pub(crate) mod gc_tasks;
 /// is aborted with the controller set; a closed registry drops tasks.
 #[cfg(test)]
 mod gc_tasks_tests;
+pub(crate) mod llm;
 /// Pure StatefulSet ordinal/naming/revision math (T3.1b).
 pub mod namespace;
 /// Node podCIDR allocator (T4.3 Scope A, Q34): first-free /24 per Node,
@@ -137,6 +138,7 @@ pub struct Caches {
     /// the scheduler owns binding, and the Workflow's 5s resync drives
     /// phase aggregation. The GC sweeps the kind for orphaned children.
     pub agents: Arc<ObjectStore>,
+    pub llms: Arc<ObjectStore>,
     /// `init-pro.io/servicepipelines` (T8.3, Q56): the CI/CD pipeline
     /// controller reads its own kind + owned Build children through these
     /// caches; Build events fan out to the owning pipeline.
@@ -239,6 +241,7 @@ impl Caches {
             workflows: Arc::new(ObjectStore::new()),
             cronworkflows: Arc::new(ObjectStore::new()),
             agents: Arc::new(ObjectStore::new()),
+            llms: Arc::new(ObjectStore::new()),
             servicepipelines: Arc::new(ObjectStore::detached()),
             builds: Arc::new(ObjectStore::detached()),
             orphan_intents: Arc::new(OrphanIntents::default()),

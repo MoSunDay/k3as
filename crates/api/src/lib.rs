@@ -38,6 +38,7 @@ pub mod discovery;
 pub mod gvk;
 pub mod initpro;
 pub mod llm;
+pub mod llm_endpoint;
 pub mod llm_validate;
 pub mod networking;
 pub mod patch;

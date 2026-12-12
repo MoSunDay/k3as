@@ -239,6 +239,17 @@ pub(crate) fn spawn_set(
         gc_handoff(&gc_client, &gc_caches, ev);
     });
 
+    // Llm events (TODO 03-4) -> llm recreate-hold queue + GC handoff.
+    let q_llm = queues.llms.clone();
+    let gc_client = client.clone();
+    let gc_caches = caches.clone();
+    let llm_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
+        if let Some(k) = event_object_key(ev) {
+            q_llm.add(k);
+        }
+        gc_handoff(&gc_client, &gc_caches, ev);
+    });
+
     // Workflow events (T7.3 Scope B, Q30) -> workflow queue (+ GC handoff:
     // deleting a Workflow cascades to its step pods). Child events also
     // re-enqueue the owning CronWorkflow (T7.3 Scope C): a terminal child
@@ -306,6 +317,7 @@ pub(crate) fn spawn_set(
     // ServiceLB is disabled, Q41).
     let q_ds = queues.daemonsets.clone();
     let q_slb = queues.service_lbs.clone();
+    let q_llm_node = queues.llms.clone();
     let slb_enabled = !disable_servicelb;
     let ds_caches = caches.clone();
     let node_handler: EventHandler = Arc::new(move |_ev: &WatchEvent| {
@@ -321,6 +333,18 @@ pub(crate) fn spawn_set(
                     if let (Some(ns), Some(name)) = (object::namespace(&svc), object::name(&svc)) {
                         q_slb.add(format!("{ns}/{name}"));
                     }
+                }
+            }
+        }
+        // Wake any Llm currently waiting on a GPU recreate teardown hold.
+        for llm in ds_caches.llms.list(None) {
+            if llm
+                .pointer("/metadata/annotations/init-pro.io~1teardown-pending")
+                .is_some()
+            {
+                if let Some(name) = object::name(&llm) {
+                    let ns = object::namespace(&llm).unwrap_or("default");
+                    q_llm_node.add(format!("{ns}/{name}"));
                 }
             }
         }
@@ -418,6 +442,12 @@ pub(crate) fn spawn_set(
             agent_handler,
         ),
         (
+            KeyPrefix::new("init-pro.io", "llms", None),
+            caches.llms.clone(),
+            gc_pre.clone(),
+            llm_handler,
+        ),
+        (
             KeyPrefix::new("", "services", None),
             caches.services.clone(),
             gc_pre.clone(),
@@ -493,6 +523,7 @@ pub(crate) fn spawn_set(
         (queues.services.clone(), Kind::Service),
         (queues.namespaces.clone(), Kind::Namespace),
         (queues.workflows.clone(), Kind::Workflow),
+        (queues.llms.clone(), Kind::Llm),
     ] {
         for _ in 0..2 {
             handles.push(spawn_worker(
