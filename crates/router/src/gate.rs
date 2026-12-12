@@ -158,16 +158,16 @@ impl Service<Request> for GatedRouter {
         }
         let policy = matched.as_ref().map(|r| r.policy.clone());
         if let Some(rule) = matched.as_ref() {
+            if let Some(orig_host) = req.headers().get(header::HOST).cloned() {
+                req.headers_mut()
+                    .entry(HeaderName::from_static("x-forwarded-host"))
+                    .or_insert(orig_host);
+            }
             if let (Some(prefix), Some(ihost)) =
                 (rule.policy.strip_prefix.as_deref(), rule.internal_host())
             {
                 if let Some(new_uri) = rewrite_stripped_uri(req.uri(), prefix) {
                     *req.uri_mut() = new_uri;
-                }
-                if let Some(orig_host) = req.headers().get(header::HOST).cloned() {
-                    req.headers_mut()
-                        .entry(HeaderName::from_static("x-forwarded-host"))
-                        .or_insert(orig_host);
                 }
                 if let Ok(pv) = HeaderValue::from_str(prefix) {
                     req.headers_mut()

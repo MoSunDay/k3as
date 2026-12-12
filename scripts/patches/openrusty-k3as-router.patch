@@ -123,7 +123,7 @@ index 4aecb9d..a4e3fa8 100644
  pub use health::{
      active_peers, evaluate_active, evaluate_failure, healthy_indices, is_active_healthy,
 diff --git a/crates/openrusty-server/src/ws.rs b/crates/openrusty-server/src/ws.rs
-index e52539b..b91b98b 100644
+index e52539b..869f8f2 100644
 --- a/crates/openrusty-server/src/ws.rs
 +++ b/crates/openrusty-server/src/ws.rs
 @@ -20,6 +20,10 @@ use std::time::Duration;
@@ -137,7 +137,18 @@ index e52539b..b91b98b 100644
  
  /// Build the outbound handshake headers from the client request headers.
  ///
-@@ -47,10 +51,7 @@ pub(crate) fn handshake_headers(
+@@ -42,15 +46,17 @@ pub(crate) fn handshake_headers(
+             !(name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("x-forwarded-for"))
+         })
+         .collect();
+-    out.push((HOST.as_str().to_string(), peer_addr.to_string()));
++    let outbound_host = client_headers
++        .iter()
++        .find(|(k, v)| k.eq_ignore_ascii_case("x-forwarded-host") && !v.trim().is_empty())
++        .map(|(_, v)| v.trim().to_string())
++        .unwrap_or_else(|| peer_addr.to_string());
++    out.push((HOST.as_str().to_string(), outbound_host));
+     out.push((
          CONNECTION.as_str().to_string(),
          CONNECTION_UPGRADE.to_string(),
      ));
@@ -149,7 +160,7 @@ index e52539b..b91b98b 100644
      out.push((
          "x-forwarded-for".to_string(),
          proxy::merge_xff(client_headers, client_ip),
-@@ -124,8 +125,7 @@ pub async fn proxy_websocket(
+@@ -124,8 +130,7 @@ pub async fn proxy_websocket(
              finish_log(&mut session, 502);
              return text_response(502, "502 bad request\n");
          };
@@ -159,7 +170,7 @@ index e52539b..b91b98b 100644
          {
              let (Ok(hn), Ok(hv)) = (
                  HeaderName::from_bytes(name.as_bytes()),
-@@ -150,10 +150,10 @@ pub async fn proxy_websocket(
+@@ -150,10 +155,10 @@ pub async fn proxy_websocket(
              up_rt.up.pool_idle_timeout,
          );
          let fut = client.request(outbound);
@@ -174,7 +185,7 @@ index e52539b..b91b98b 100644
          match outcome {
              Some(Ok(r)) => break (r, idx),
              Some(Err(e)) => {
-@@ -206,7 +206,12 @@ pub async fn proxy_websocket(
+@@ -206,7 +211,12 @@ pub async fn proxy_websocket(
      if let Some(hm) = resp.headers_mut() {
          for (name, value) in out_resp.headers() {
              let n = name.as_str();
@@ -188,7 +199,7 @@ index e52539b..b91b98b 100644
                  continue;
              }
              let Ok(v) = value.to_str() else { continue };
-@@ -226,6 +231,7 @@ pub async fn proxy_websocket(
+@@ -226,6 +236,7 @@ pub async fn proxy_websocket(
          return text_response(502, "502 bad response\n");
      };
  
@@ -196,7 +207,7 @@ index e52539b..b91b98b 100644
      // Tunnel task: owns the session; log phase runs when it closes.
      let session = Arc::new(Mutex::new(session));
      let log_session = session.clone();
-@@ -247,9 +253,10 @@ pub async fn proxy_websocket(
+@@ -247,9 +258,10 @@ pub async fn proxy_websocket(
                  return;
              }
          };
@@ -208,7 +219,7 @@ index e52539b..b91b98b 100644
          )
          .await;
          if let Err(e) = res {
-@@ -331,9 +338,15 @@ mod tests {
+@@ -331,9 +343,30 @@ mod tests {
          let out = handshake_headers(&client, "10.0.0.9:9000", "203.0.113.7");
          assert_eq!(find(&out, "Authorization"), Some("Bearer abc"));
          assert_eq!(find(&out, "Cookie"), Some("sid=42"));
@@ -223,10 +234,25 @@ index e52539b..b91b98b 100644
 +            find(&out, "X-Forwarded-For"),
 +            Some("198.51.100.1, 203.0.113.7")
 +        );
++    }
++
++    #[test]
++    fn handshake_preserves_x_forwarded_host_for_same_origin_ws() {
++        let client = headers(&[
++            ("Host", "r-0123456789abcdef.ingress.internal"),
++            ("X-Forwarded-Host", "mu.k3as.local"),
++            ("Origin", "https://mu.k3as.local"),
++            ("Connection", "upgrade"),
++            ("Upgrade", "websocket"),
++            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
++        ]);
++        let out = handshake_headers(&client, "10.244.1.4:8083", "192.168.31.159");
++        assert_eq!(find(&out, "Host"), Some("mu.k3as.local"));
++        assert_eq!(find(&out, "Origin"), Some("https://mu.k3as.local"));
      }
  
      /// A peer that completes the TCP + HTTP exchange up to the request,
-@@ -351,11 +364,7 @@ mod tests {
+@@ -351,11 +384,7 @@ mod tests {
                      // Consume the request head so the failure is squarely
                      // "no response" (not a connect/send error), then park.
                      let mut buf = [0u8; 512];
@@ -239,7 +265,7 @@ index e52539b..b91b98b 100644
                      futures::future::pending::<()>().await;
                  });
              }
-@@ -374,11 +383,7 @@ mod tests {
+@@ -374,11 +403,7 @@ mod tests {
                  };
                  tokio::spawn(async move {
                      let mut buf = [0u8; 512];
@@ -252,7 +278,7 @@ index e52539b..b91b98b 100644
                      let _ = sock.write_all(head.as_bytes()).await;
                      let _ = sock.shutdown().await;
                  });
-@@ -415,9 +420,7 @@ mod tests {
+@@ -415,9 +440,7 @@ mod tests {
          builder.body(Body::empty()).unwrap()
      }
  
@@ -263,7 +289,7 @@ index e52539b..b91b98b 100644
          let rt = state.runtime.load();
          let up_rt = rt.upstreams["u"].clone();
          drop(rt);
-@@ -450,12 +453,9 @@ mod tests {
+@@ -450,12 +473,9 @@ mod tests {
      }
  
      async fn body_text(resp: &mut Response) -> String {

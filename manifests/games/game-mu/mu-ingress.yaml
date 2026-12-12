@@ -1,0 +1,209 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-api-domain
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+spec:
+  rules:
+    - host: mu.k3as.local
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /qj/gl_web/server.xml
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /play3d/server.xml
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /game_login.php
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /server_list.php
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /dlq
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-ws-domain
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+  annotations:
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: mu.k3as.local
+      http:
+        paths:
+          - path: /ws/game
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-static-domain
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+  annotations:
+    router.init-pro.io/deny-status: "403"
+    router.init-pro.io/deny-paths: "/admin0708, /qj/web.config, /qj/gl/server.xml, /qj/gl/GL_server.xml, /qj/gl_auto/server.xml, /qj/gl_auto/GL_server.xml, /qj/gl_oracle/server.xml, /qj/gl_oracle/GL_server.xml, /internal/metrics, /internal/mu_auth, *.bak, *.old, *.orig, *.save, *.swp, *.swo, *.tmp, *.sql, dotfiles"
+spec:
+  rules:
+    - host: mu.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-static
+                port:
+                  number: 18084
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-api-path
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+  annotations:
+    router.init-pro.io/strip-prefix: "/mu"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /mu/api
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /mu/qj/gl_web/server.xml
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /mu/play3d/server.xml
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /mu/game_login.php
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /mu/server_list.php
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+          - path: /mu/dlq
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-ws-path
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+  annotations:
+    router.init-pro.io/strip-prefix: "/mu"
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /mu/ws/game
+            pathType: Exact
+            backend:
+              service:
+                name: mu-web
+                port:
+                  number: 8083
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mu-static-path
+  namespace: game-mu
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+  annotations:
+    router.init-pro.io/strip-prefix: "/mu"
+    router.init-pro.io/deny-status: "403"
+    router.init-pro.io/deny-paths: "/admin0708, /qj/web.config, /qj/gl/server.xml, /qj/gl/GL_server.xml, /qj/gl_auto/server.xml, /qj/gl_auto/GL_server.xml, /qj/gl_oracle/server.xml, /qj/gl_oracle/GL_server.xml, /internal/metrics, /internal/mu_auth, *.bak, *.old, *.orig, *.save, *.swp, *.swo, *.tmp, *.sql, dotfiles"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /mu
+            pathType: Prefix
+            backend:
+              service:
+                name: mu-static
+                port:
+                  number: 18084

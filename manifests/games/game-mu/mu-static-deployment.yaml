@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mu-static
+  namespace: game-mu
+  labels:
+    app: mu-static
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mu-static
+  template:
+    metadata:
+      labels:
+        app: mu-static
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "host"
+        init-pro.io/host-mounts: "/srv/mu/web-dist=/data/mu/web-dist:ro,/srv/mu/web-assets=/data/mu/web-assets:ro"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mu-static
+          image: "mu-runtime"
+          command:
+            - /usr/local/bin/k3as-game-static
+            - --listen
+            - "0.0.0.0:18084"
+            - --mount
+            - "/ruffle-fork3d-v2=/srv/mu/web-assets/ruffle-fork3d-v2|public, max-age=2592000"
+            - --mount
+            - "/qj/fonts=/srv/mu/web-assets/qj/fonts|public, max-age=31536000, immutable"
+            - --mount
+            - "/qj/res_pristine=/srv/mu/web-assets/qj/res_pristine|public, max-age=2592000"
+            - --mount
+            - "/qj=/srv/mu/web-assets/qj|public, max-age=3600"
+            - --mount
+            - "/home/upload=/srv/mu/web-assets/uploads|public, max-age=86400"
+            - --mount
+            - "/assets=/srv/mu/web-dist/assets|public, max-age=31536000, immutable"
+            - --mount
+            - "/art=/srv/mu/web-dist/art|public, max-age=2592000"
+            - --mount
+            - "/=/srv/mu/web-dist|no-cache"
+            - --spa-fallback
+            - /srv/mu/web-dist/index.html
+            - --deny-ext-404
+            - .php
+          ports:
+            - name: http
+              containerPort: 18084
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18084
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 18084
+            initialDelaySeconds: 5
+            periodSeconds: 15

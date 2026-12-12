@@ -9,7 +9,7 @@ trap 'rm -rf "$TMP"' ERR
 
 rm -rf "$TMP"
 mkdir -p "$TMP"/{bin,sbin,usr/bin,usr/sbin,usr/lib,usr/lib/jvm,usr/share/zoneinfo/Asia,lib,lib64,etc/ssl,proc,sys,dev,tmp,run,var/log,opt/mu-mysql55/bin,opt/mu-web-server}
-mkdir -p "$TMP"/srv/mu/{mysql55-data,mysql55-logs,muserver,gclog-843,gclog-login,gclog-game,web-dist,web-assets,web-uploads}
+mkdir -p "$TMP"/srv/mu/{mysql55-data,mysql55-logs,muserver,gclog-843,gclog-login,gclog-game,web-dist,web-assets,web-uploads,web-logs}
 chmod 1777 "$TMP/tmp"
 
 copy_with_deps() {
@@ -67,6 +67,15 @@ done < <(find /usr/lib/jvm/java-8-openjdk-amd64/jre/lib/amd64 -maxdepth 2 -name 
 # MySQL 5.5.53 server binary + error messages share dir (zero data files copied!)
 copy_with_deps /data/mu/mysql55/bin/mysqld /opt/mu-mysql55/bin/mysqld
 cp -a /data/mu/mysql55/share "$TMP/opt/mu-mysql55/share"
+
+# Game static server & MU entrypoint helpers (TODO 07-4)
+if [[ -x /usr/local/bin/k3as-game-static ]]; then
+  copy_with_deps /usr/local/bin/k3as-game-static /usr/local/bin/k3as-game-static
+fi
+if [[ -x /usr/local/bin/mu-entrypoint.sh ]]; then
+  mkdir -p "$TMP/usr/local/bin"
+  install -m 0755 /usr/local/bin/mu-entrypoint.sh "$TMP/usr/local/bin/mu-entrypoint.sh"
+fi
 
 # MU Rust web server binary (ready for TODO 07-4 co-location in game-mu)
 if [[ -x /opt/mu-web-server/mu-web-server ]]; then

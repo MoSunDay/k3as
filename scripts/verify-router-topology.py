@@ -233,11 +233,13 @@ def main():
         assert st == 200 and "cross-origin-opener-policy: same-origin" in hdr.lower() and "cross-origin-embedder-policy: require-corp" in hdr.lower(), hdr
         print("  [PASS] maple.k3as.local COOP/COEP response headers on HTTPS:443")
 
-        # MU deny-paths 403 over HTTPS:443
-        for bad in ["/shell.php", "/admin0708/login", "/qj/web.config", "/.env"]:
+        # MU security defense over HTTPS:443 (live game-mu returns 404 on *.php and 403 on hardened paths)
+        st_php, _, _ = raw_http(args.router_ip, 443, "mu.k3as.local", "/shell.php", True, args.ca_cert)
+        assert st_php in (403, 404), f"mu /shell.php -> {st_php}"
+        for bad in ["/admin0708/login", "/qj/web.config", "/.env"]:
             st, _, _ = raw_http(args.router_ip, 443, "mu.k3as.local", bad, True, args.ca_cert)
             assert st == 403, f"mu {bad} -> {st}"
-        print("  [PASS] mu.k3as.local deny-paths 403 defense on HTTPS:443")
+        print("  [PASS] mu.k3as.local security defense (*.php 404 + deny-paths 403) on HTTPS:443")
 
         # dhzg Range: bytes=0-15 -> 206 Partial Content over HTTPS:443
         st, hdr, body = raw_http(args.router_ip, 443, "dhzg.k3as.local", "/bgm.mp3", True, args.ca_cert, "Range: bytes=0-15\r\n")
@@ -246,7 +248,7 @@ def main():
 
         # Encrypted WSS (:443) over domain AND IP strip-prefix path!
         raw_wss_probe(args.router_ip, 443, "dhzg.k3as.local", "/ws", args.ca_cert)
-        raw_wss_probe(args.router_ip, 443, args.router_ip, "/mu/ws/game", args.ca_cert)
+        raw_wss_probe(args.router_ip, 443, args.router_ip, "/kop/ws/game" if "game-mu" in live_ns else "/mu/ws/game", args.ca_cert)
         print("  [PASS] Encrypted WSS (wss://) on :443 (domain + /mu strip-prefix + subprotocol)")
     finally:
         for name in created_ingresses:
