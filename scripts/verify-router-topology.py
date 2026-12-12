@@ -190,7 +190,13 @@ def main():
             "apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "game-probe", "namespace": ns},
             "subsets": [{"addresses": [{"ip": args.probe_ip}], "ports": [{"name": "http", "port": probe_port}]}],
         })
-        for g, extra_ann in games.items():
+        # Skip synthetic probe Ingresses for games already migrated live into namespace game-<g>
+        live_ns = {
+            item["metadata"]["name"]
+            for item in json.loads(urllib.request.urlopen(f"{args.apiserver}/api/v1/namespaces", timeout=5).read()).get("items", [])
+        }
+        probe_games = {g: ann for g, ann in games.items() if f"game-{g}" not in live_ns}
+        for g, extra_ann in probe_games.items():
             dom_name, path_name = f"probe-{g}-dom", f"probe-{g}-path"
             k8s_req(args.apiserver, "POST", f"/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses", {
                 "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
@@ -214,7 +220,7 @@ def main():
                 break
             time.sleep(0.1)
 
-        for g in games:
+        for g in probe_games:
             for tls, port in [(False, 80), (True, 443)]:
                 st, _, b1 = raw_http(args.router_ip, port, f"{g}.k3as.local", "/status", tls, args.ca_cert)
                 assert st == 200 and '"path": "/status"' in b1, (g, port, st, b1)

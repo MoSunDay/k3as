@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maple-ws-proxy
+  namespace: game-maple
+  labels:
+    app: maple-ws-proxy
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: maple-ws-proxy
+  template:
+    metadata:
+      labels:
+        app: maple-ws-proxy
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: maple-ws-proxy
+          image: "/"
+          command:
+            - /usr/local/bin/maple-ws-proxy
+            - --ws-port
+            - "8090"
+          env:
+            - name: IS_DOCKER
+              value: "true"
+            - name: WS_PROXY_LOCALHOST_TARGET
+              value: "192.168.31.159"
+          ports:
+            - name: ws
+              containerPort: 8090
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 8090
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 15

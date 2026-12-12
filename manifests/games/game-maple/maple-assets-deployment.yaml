@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maple-assets
+  namespace: game-maple
+  labels:
+    app: maple-assets
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: maple-assets
+  template:
+    metadata:
+      labels:
+        app: maple-assets
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/maple-wasm=/data/maplestory-wasm:ro"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: maple-assets
+          image: "/"
+          command:
+            - /usr/local/bin/maple-assets-server
+            - --port
+            - "8765"
+            - --directory
+            - /srv/maple-wasm
+          env:
+            - name: ASSETS_CACHE_ALL_NX
+              value: "false"
+          ports:
+            - name: assets-ws
+              containerPort: 8765
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 8765
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8765
+            initialDelaySeconds: 5
+            periodSeconds: 15

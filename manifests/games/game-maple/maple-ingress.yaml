@@ -1,0 +1,113 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maple-web-domain
+  namespace: game-maple
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+  annotations:
+    router.init-pro.io/deny-paths: "dotfiles"
+    router.init-pro.io/response-headers: |
+      Cross-Origin-Opener-Policy: same-origin
+      Cross-Origin-Embedder-Policy: require-corp
+spec:
+  rules:
+    - host: maple.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-web
+                port:
+                  number: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maple-ws-domain
+  namespace: game-maple
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+  annotations:
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: maple.k3as.local
+      http:
+        paths:
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-ws-proxy
+                port:
+                  number: 8080
+          - path: /assets-ws
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-assets
+                port:
+                  number: 8765
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maple-web-path
+  namespace: game-maple
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+  annotations:
+    router.init-pro.io/strip-prefix: "true"
+    router.init-pro.io/deny-paths: "dotfiles"
+    router.init-pro.io/response-headers: |
+      Cross-Origin-Opener-Policy: same-origin
+      Cross-Origin-Embedder-Policy: require-corp
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /maple
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-web
+                port:
+                  number: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: maple-ws-path
+  namespace: game-maple
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+  annotations:
+    router.init-pro.io/strip-prefix: "true"
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /maple/ws
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-ws-proxy
+                port:
+                  number: 8080
+          - path: /maple/assets-ws
+            pathType: Prefix
+            backend:
+              service:
+                name: maple-assets
+                port:
+                  number: 8765

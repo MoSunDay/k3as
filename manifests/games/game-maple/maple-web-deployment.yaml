@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maple-web
+  namespace: game-maple
+  labels:
+    app: maple-web
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: maple-web
+  template:
+    metadata:
+      labels:
+        app: maple-web
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/maple-wasm=/data/maplestory-wasm:ro"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: maple-web
+          image: "/"
+          command:
+            - /usr/local/bin/maple-web-server
+            - --port
+            - "8000"
+            - --directory
+            - /srv/maple-wasm
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /web/config.json
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 15
