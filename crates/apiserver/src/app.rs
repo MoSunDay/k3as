@@ -228,6 +228,10 @@ pub(crate) fn router(state: AppState) -> Router {
             put(crate::llm_status::put_llm_status).patch(crate::llm_status::patch_llm_status),
         )
         .route(
+            "/apis/init-pro.io/v1/namespaces/{namespace}/llms/{name}/log",
+            get(crate::pod_io::llm_log),
+        )
+        .route(
             "/apis/{group}/{version}/{resource}",
             get(collection::grp_list).post(collection::grp_create),
         )

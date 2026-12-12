@@ -26,6 +26,7 @@ pub(crate) fn spawn_node_llms(
     server_token: &Option<String>,
     gpu_inventory: &kubelet::GpuInventorySource,
     shared_gpu: Option<kubelet::gpu::GpuHandle>,
+    backend: Option<Arc<dyn kubelet::CriBackend>>,
     shutdown: infra::Shutdown,
     kubelet_drain: &mut Option<Vec<JoinHandle<()>>>,
 ) {
@@ -41,6 +42,7 @@ pub(crate) fn spawn_node_llms(
         data_dir.to_path_buf(),
     );
     lc.server_token = server_token.clone();
+    lc.backend = backend;
     let handles = kubelet::spawn_llm_runner(lc, llm_gpu, shutdown);
     let mut drain = kubelet_drain.take().unwrap_or_default();
     drain.extend(handles);

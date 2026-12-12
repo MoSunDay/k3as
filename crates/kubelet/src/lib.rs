@@ -68,6 +68,8 @@ pub mod host_mounts;
 pub mod http;
 pub mod image_gc;
 pub mod llms;
+pub mod llms_compile;
+pub mod llms_engine;
 pub mod llms_exec;
 pub mod llms_probe;
 pub mod llms_spec;

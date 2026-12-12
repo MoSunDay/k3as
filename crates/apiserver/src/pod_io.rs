@@ -155,23 +155,32 @@ async fn resolve_kubelet(
     namespace: &str,
     name: &str,
 ) -> Result<KubeletTarget, Box<Response>> {
-    // Step 1: the pod must exist -> `pods "<name>" not found`.
+    resolve_kubelet_for(st, "", "pods", namespace, name).await
+}
+
+async fn resolve_kubelet_for(
+    st: &AppState,
+    group: &str,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<KubeletTarget, Box<Response>> {
     let entry = match st
         .store
-        .get(&namespaced_key("", "pods", namespace, name))
+        .get(&namespaced_key(group, resource, namespace, name))
         .await
     {
         Ok(Some(entry)) => entry,
         Ok(None) => {
             return Err(Box::new(
                 ApiError::NotFound {
-                    kind: "pods".into(),
+                    kind: resource.into(),
                     name: name.to_string(),
                 }
                 .into_response(),
             ))
         }
-        Err(e) => return Err(Box::new(storage_error(e, "pods", name).into_response())),
+        Err(e) => return Err(Box::new(storage_error(e, resource, name).into_response())),
     };
 
     // Step 2: unscheduled pods have nowhere to relay to.
@@ -329,6 +338,45 @@ pub(crate) async fn pod_exec(
         |t| exec_target(&t.uid, &container),
         Some("application/json"),
         Some(body.to_vec()),
+    )
+    .await
+}
+
+/// `GET /apis/init-pro.io/v1/namespaces/{namespace}/llms/{name}/log` (TODO 04-3)
+pub(crate) async fn llm_log(
+    State(st): State<AppState>,
+    Path((namespace, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let tail = match parse_tail_lines(q.get("tailLines").map(String::as_str).unwrap_or("")) {
+        Ok(tail) => tail,
+        Err(msg) => return status_failure(StatusCode::BAD_REQUEST, "BadRequest", msg),
+    };
+    let container = q
+        .get("container")
+        .map(String::as_str)
+        .unwrap_or("orlm")
+        .to_string();
+    if let Err(msg) = validate_container_name(&container) {
+        return status_failure(StatusCode::BAD_REQUEST, "BadRequest", msg);
+    }
+    let target = match resolve_kubelet_for(&st, "init-pro.io", "llms", &namespace, &name).await {
+        Ok(t) => t,
+        Err(response) => return *response,
+    };
+    let req_target = log_target(&target.uid, &container, tail);
+    relay_reply(
+        crate::kubelet_hop::call_kubelet_relayed(
+            &target.ip,
+            target.port,
+            &target.node_name,
+            &st.tunnels,
+            "GET",
+            &req_target,
+            None,
+            None,
+        )
+        .await,
     )
     .await
 }

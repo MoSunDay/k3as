@@ -101,14 +101,7 @@ pub fn plan(
     )
 }
 
-/// GPU-aware plan (T7.2, Q61): identical to [`plan`] plus the per-cycle
-/// [`crate::gpu::GpuPrepared`] view — containers with pinned GPU devices
-/// get their vendor visibility env (`CUDA_VISIBLE_DEVICES` /
-/// `HIP_VISIBLE_DEVICES`, via [`crate::env::upsert_gpu_env`]) upserted
-/// into the resolved pairs at the create call site (last-write-wins over
-/// any user value of the same name, upstream device-manager parity).
-/// `gpu = None` (the plain [`plan`] path) behaves byte-identically to
-/// the pre-T7.2 planner.
+/// GPU-aware plan (T7.2, Q61): extends [`plan`] with pinned GPU env injection.
 #[allow(clippy::too_many_arguments)] // keeps the 7-arg `plan` delegate stable
 pub fn plan_with_gpu(
     desired: &BTreeMap<String, PodView>,
@@ -128,6 +121,9 @@ pub fn plan_with_gpu(
         if sb.namespace.is_empty() || sb.name.is_empty() {
             continue;
         }
+        if crate::llms_compile::is_llm_labels(&sb.labels) {
+            continue;
+        }
         sb_by_pod
             .entry(format!("{}/{}", sb.namespace, sb.name))
             .or_default()
@@ -135,6 +131,9 @@ pub fn plan_with_gpu(
     }
     let mut ct_by_pod: BTreeMap<String, Vec<&ContainerView>> = BTreeMap::new();
     for c in &snap.containers {
+        if crate::llms_compile::is_llm_labels(&c.labels) {
+            continue;
+        }
         if let Some(key) = container_pod_key(c, &snap.sandboxes) {
             ct_by_pod.entry(key).or_default().push(c);
         }

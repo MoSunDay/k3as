@@ -16,19 +16,24 @@ use api::llm::{
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
+use crate::cri_backend::CriBackend;
 use crate::gpu::device::inject_gpu_runtime_env;
 use crate::gpu::inventory::Totals;
 use crate::gpu::lease::{OwnerKind, SlotWant};
 use crate::gpu::{self, GpuHandle};
 use crate::http::HttpJson;
+use crate::llms_compile::{compile_orlm_argv, isolated_spill_dir};
+use crate::llms_engine::{
+    is_engine_container_running, start_via_engine, stop_via_engine, EngineLaunch,
+};
 use crate::llms_probe::{probe_local_orlm, LlmHealthVerdict};
 use crate::llms_spec::{
-    build_orlm_args, build_status_put_body, effective_serve_port, llm_status_path, remove_pid_file,
+    build_status_put_body, effective_serve_port, llm_status_path, remove_pid_file,
     requested_gpu_count, send_sigterm, write_pid_file, LlmRecord,
 };
 
 /// Node-side configuration for the `Llm` runner loop.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LlmRunnerConfig {
     pub server_url: String,
     pub node_name: String,
@@ -39,12 +44,25 @@ pub struct LlmRunnerConfig {
     /// Explicit `orlm` binary path override (tests/e2e); `None` uses
     /// `runtime::orlm::resolve_orlm_binary(&data_dir)`.
     pub orlm_bin_override: Option<PathBuf>,
+    /// Optional built-in `clone3` CRI backend (TODO 04-3); `Some` runs `orlm serve` inside `clone3`.
     pub probe_interval: Duration,
     pub probe_timeout: Duration,
     pub startup_timeout: Duration,
     pub stop_grace: Duration,
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
+    pub backend: Option<Arc<dyn CriBackend>>,
+}
+
+impl std::fmt::Debug for LlmRunnerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmRunnerConfig")
+            .field("server_url", &self.server_url)
+            .field("node_name", &self.node_name)
+            .field("node_ip", &self.node_ip)
+            .field("has_backend", &self.backend.is_some())
+            .finish()
+    }
 }
 
 impl LlmRunnerConfig {
@@ -63,6 +81,7 @@ impl LlmRunnerConfig {
             stop_grace: Duration::from_secs(10),
             retry_base_delay: Duration::from_secs(2),
             retry_max_delay: Duration::from_secs(60),
+            backend: None,
         }
     }
 }
@@ -260,53 +279,119 @@ pub async fn run_llm_attempt(
     };
     write_status(client, rec, &status).await;
 
-    // 3. Spawn `orlm serve` with GPU device env isolation.
-    let args = build_orlm_args(rec, &allocated, "0.0.0.0", port);
-    let mut gpu_env: Vec<(String, String)> = Vec::new();
-    inject_gpu_runtime_env(&mut gpu_env, &rec.spec.gpu.resource, &allocated);
-    let mut cmd = Command::new(&bin.path);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    for (k, v) in gpu_env {
-        cmd.env(k, v);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            release_gpus(gpu, &rec.uid, "spawn-failed");
-            status.phase = PHASE_FAILED.to_string();
-            status.allocated_gpus.clear();
-            status.conditions = make_cond(
-                "False",
-                "SpawnFailed",
-                &format!("spawn {}: {e}", bin.path.display()),
-            );
-            write_status(client, rec, &status).await;
-            return AttemptOutcome::Backoff;
+    // 3. Launch `orlm serve` via clone3 EngineBackend when configured, else
+    //    direct subprocess fallback (both write to log_rotate.rs CRI log path).
+    let mut engine_launch: Option<EngineLaunch> = None;
+    let mut direct_child: Option<Child> = None;
+    if let Some(backend) = &cfg.backend {
+        match start_via_engine(backend, rec, &bin.path, &allocated, port, &cfg.data_dir, 0).await {
+            Ok(launch) => engine_launch = Some(launch),
+            Err(e) => {
+                tracing::warn!(target: "init-pro", llm = %rec.key, error = %e, "kubelet::llms: engine launch failed");
+                release_gpus(gpu, &rec.uid, "engine-launch-failed");
+                status.phase = PHASE_FAILED.to_string();
+                status.allocated_gpus.clear();
+                status.conditions = make_cond("False", "EngineLaunchFailed", &e);
+                write_status(client, rec, &status).await;
+                return AttemptOutcome::Backoff;
+            }
         }
-    };
-    if let Some(pid) = child.id() {
-        write_pid_file(&cfg.data_dir, &rec.uid, pid);
+    } else {
+        let spill_dir = isolated_spill_dir(rec, &cfg.data_dir);
+        let pass_spill = rec.spec.runtime.spill_dir.is_some();
+        if pass_spill {
+            let _ = std::fs::create_dir_all(&spill_dir);
+        }
+        let args = compile_orlm_argv(
+            rec,
+            &allocated,
+            "0.0.0.0",
+            port,
+            pass_spill.then_some(spill_dir.as_path()),
+        );
+        let mut gpu_env: Vec<(String, String)> = Vec::new();
+        inject_gpu_runtime_env(&mut gpu_env, &rec.spec.gpu.resource, &allocated);
+        let log_dir = cfg
+            .data_dir
+            .join("pods")
+            .join(&rec.uid)
+            .join(crate::log_rotate::today(SystemTime::now()));
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("orlm.0.log");
+        let (out_io, err_io) = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            Ok(f) => {
+                let err_f = f
+                    .try_clone()
+                    .map(Stdio::from)
+                    .unwrap_or_else(|_| Stdio::null());
+                (Stdio::from(f), err_f)
+            }
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
+        let mut cmd = Command::new(&bin.path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(out_io)
+            .stderr(err_io)
+            .kill_on_drop(true);
+        for (k, v) in gpu_env {
+            cmd.env(k, v);
+        }
+        match cmd.spawn() {
+            Ok(c) => {
+                if let Some(pid) = c.id() {
+                    write_pid_file(&cfg.data_dir, &rec.uid, pid);
+                }
+                direct_child = Some(c);
+            }
+            Err(e) => {
+                release_gpus(gpu, &rec.uid, "spawn-failed");
+                status.phase = PHASE_FAILED.to_string();
+                status.allocated_gpus.clear();
+                status.conditions = make_cond(
+                    "False",
+                    "SpawnFailed",
+                    &format!("spawn {}: {e}", bin.path.display()),
+                );
+                write_status(client, rec, &status).await;
+                return AttemptOutcome::Backoff;
+            }
+        }
     }
 
-    // 4. Supervise process + probe state machine.
+    // 4. Supervise clone3 container / subprocess + probe state machine.
     let started_at = Instant::now();
     let mut ready_once = false;
-    let mut tick = tokio::time::interval(cfg.probe_interval);
+    let first_delay = cfg.probe_interval.min(Duration::from_millis(250));
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + first_delay,
+        cfg.probe_interval,
+    );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let (outcome, release_reason, exit_msg) = loop {
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_err() || !*cancel_rx.borrow() {
-                    stop_child(&mut child, cfg.stop_grace).await;
+                    if let (Some(b), Some(l)) = (&cfg.backend, &engine_launch) {
+                        stop_via_engine(b, l).await;
+                    }
+                    if let Some(c) = direct_child.as_mut() {
+                        stop_child(c, cfg.stop_grace).await;
+                    }
                     break (AttemptOutcome::StoppedCleanly, "cancelled", None);
                 }
             }
-            wait_res = child.wait() => {
+            wait_res = async {
+                match direct_child.as_mut() {
+                    Some(c) => c.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let msg = match wait_res {
                     Ok(s) => format!("orlm exited unexpectedly ({s})"),
                     Err(e) => format!("orlm wait error: {e}"),
@@ -314,15 +399,21 @@ pub async fn run_llm_attempt(
                 break (AttemptOutcome::Backoff, "process-exited", Some(msg));
             }
             _ = tick.tick() => {
+                if let (Some(b), Some(l)) = (&cfg.backend, &engine_launch) {
+                    if matches!(is_engine_container_running(b, &l.container_id).await, Ok(false)) {
+                        tracing::warn!(target: "init-pro", llm = %rec.key, container = %l.container_id, "kubelet::llms: clone3 container exited unexpectedly");
+                        stop_via_engine(b, l).await;
+                        break (AttemptOutcome::Backoff, "container-exited", Some("orlm clone3 container exited unexpectedly".to_string()));
+                    }
+                }
                 let snap = probe_local_orlm(port, cfg.probe_timeout).await;
                 let prev = status.clone();
                 match snap.verdict {
-                    LlmHealthVerdict::Loading => {
-                        if !ready_once {
-                            status.phase = PHASE_LOADING.to_string();
-                            status.conditions = make_cond("False", "Loading", "Loading model weights");
-                        }
+                    LlmHealthVerdict::Loading if !ready_once => {
+                        status.phase = PHASE_LOADING.to_string();
+                        status.conditions = make_cond("False", "Loading", "Loading model weights");
                     }
+                    LlmHealthVerdict::Loading => {}
                     LlmHealthVerdict::Warmup => {
                         status.phase = PHASE_WARMUP.to_string();
                         status.conditions = make_cond("False", "Warmup", "Warming up CUDA graphs");
@@ -333,8 +424,7 @@ pub async fn run_llm_attempt(
                         status.loaded_models = snap.loaded_models;
                         status.resident_models = snap.resident_models;
                         if let Some(ctx) = max_context_tokens {
-                            let m = status.metrics.get_or_insert_with(LlmMetrics::default);
-                            m.max_context_tokens = Some(ctx);
+                            status.metrics.get_or_insert_with(LlmMetrics::default).max_context_tokens = Some(ctx);
                         }
                         status.conditions = make_cond("True", "Serving", "ORLM inference server ready");
                     }
@@ -349,12 +439,13 @@ pub async fn run_llm_attempt(
                             status.phase = PHASE_DEGRADED.to_string();
                             status.conditions = make_cond("False", "ProbeFailed", &err);
                         } else if started_at.elapsed() >= cfg.startup_timeout {
-                            stop_child(&mut child, cfg.stop_grace).await;
-                            break (
-                                AttemptOutcome::Backoff,
-                                "startup-timeout",
-                                Some(format!("orlm startup timed out after {:?}: {err}", cfg.startup_timeout)),
-                            );
+                            if let (Some(b), Some(l)) = (&cfg.backend, &engine_launch) {
+                                stop_via_engine(b, l).await;
+                            }
+                            if let Some(c) = direct_child.as_mut() {
+                                stop_child(c, cfg.stop_grace).await;
+                            }
+                            break (AttemptOutcome::Backoff, "startup-timeout", Some(format!("orlm startup timed out after {:?}: {err}", cfg.startup_timeout)));
                         }
                     }
                 }

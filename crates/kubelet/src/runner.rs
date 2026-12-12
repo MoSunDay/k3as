@@ -771,7 +771,8 @@ fn cleanup_candidates(
         }
     }
     for sb in &snap.sandboxes {
-        if sb.name.is_empty() || sb.uid.is_empty() {
+        if sb.name.is_empty() || sb.uid.is_empty() || crate::llms_compile::is_llm_labels(&sb.labels)
+        {
             continue; // garbage sandbox without identity: nothing to clean
         }
         let key = format!("{}/{}", sb.namespace, sb.name);
