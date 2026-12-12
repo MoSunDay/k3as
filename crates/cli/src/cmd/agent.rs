@@ -47,16 +47,17 @@ pub struct AgentCmd {
     )]
     pub cluster_cidr: String,
 
-    /// flannel data-plane backend: `vxlan` (default) | `host-gw` |
-    /// `none` (disables the embedded flanneld; k3s parity).
+    /// flannel data-plane backend: `vxlan` | `host-gw` | `none`.
+    /// Containerd mode defaults to `vxlan` when omitted; builtin (`clone3`)
+    /// mode defaults to Q52 host-netns unless explicitly set (`host-gw` /
+    /// `vxlan`) or `--flannel-conf` is given.
     /// env `INIT_PRO_FLANNEL_BACKEND`.
     #[arg(
         long = "flannel-backend",
         env = "INIT_PRO_FLANNEL_BACKEND",
-        default_value = "vxlan",
         value_name = "BACKEND"
     )]
-    pub flannel_backend: String,
+    pub flannel_backend: Option<String>,
 
     /// Disable the node-side Agent execution loop (T7.1 Phase B, Q37):
     /// bound Agents stay `Pending` (only the scheduler's `Scheduled`

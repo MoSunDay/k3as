@@ -22,6 +22,7 @@ use super::host_direct_run;
 use super::image::pull::Puller;
 use super::image::{ConfigBody, ImageStore, PulledImage};
 use super::launch;
+use super::net;
 use super::pump::{self, Ctrl};
 use super::registry::{Entry, Pending, Proc, Registry};
 use super::rootfs::{self, RootfsMode};
@@ -58,6 +59,9 @@ pub struct EngineBackend {
     /// True = per-container overlayfs views over shared unpacked layers;
     /// false keeps the whiteout-aware fused-copy fallback.
     overlay_ok: bool,
+    /// Optional flannel Pod-netns controller (active when agent sets an
+    /// explicit flannel backend alongside `--container-engine builtin`).
+    flannel_net: Option<std::sync::Arc<net::FlannelPodNet>>,
 }
 
 /// Engine errors that mean "gone already" — removes are idempotent.
@@ -147,6 +151,7 @@ impl EngineBackend {
             puller,
             registry: Registry::default(),
             overlay_ok,
+            flannel_net: None,
         })
     }
 
@@ -161,6 +166,15 @@ impl EngineBackend {
     /// T4.14 (Q55): engine-level rootfs source from `--builtin-rootfs`.
     pub fn with_rootfs_mode(mut self, mode: RootfsMode) -> Self {
         self.rootfs_mode = mode;
+        self
+    }
+
+    /// Enable per-Pod `CLONE_NEWNET` + flannel `cni0` bridge IPAM.
+    pub fn with_flannel_subnet_env(mut self, subnet_env: PathBuf) -> Self {
+        let state_dir = self.images_root.parent().unwrap_or(&self.engine_dir);
+        self.flannel_net = Some(std::sync::Arc::new(net::FlannelPodNet::open(
+            state_dir, subnet_env,
+        )));
         self
     }
 
@@ -194,6 +208,9 @@ impl EngineBackend {
         // gone; their upper/work scratch is dead weight. The shared layer
         // dirs stay (they are the point of the unpack-once cache).
         self.store.clear_views();
+        if let Some(fnet) = &self.flannel_net {
+            fnet.cleanup_stale().await;
+        }
         // T4.13 M5 (Q53): startup GC trigger — sweep CAS blobs, per-layer
         // dirs and fused merges no ref file still owns (the ref table is
         // the unit of ownership; the API delete face drops refs). Safe
@@ -548,11 +565,12 @@ impl CriBackend for EngineBackend {
         // container is ever created (never-containerd, never-fallback).
         // A SELECTED pod keeps the Q52 pause shape below (host netns,
         // start gate, waitpid teardown) unchanged.
-        host_direct_run::selected(self.rootfs_mode, &cfg.annotations)?;
+        let host_direct = host_direct_run::selected(self.rootfs_mode, &cfg.annotations)?;
         let id = new_id("sb-");
         let socket = self.socket_for(&id);
-        // Q52: builtin pause sandbox = host netns (no fresh netns, no CNI).
-        let child = launch::spawn_engine(&socket, true, true)
+        let pod_netns =
+            net::use_pod_netns(self.flannel_net.is_some(), host_direct, &cfg.annotations);
+        let child = launch::spawn_engine(&socket, true, !pod_netns)
             .map_err(|e| format!("spawn pause engine: {e}"))?;
         let child = launch::settle(child, &socket, "pause engine").await?;
         let pause_pid = EngineClient::connect(&socket)
@@ -562,6 +580,19 @@ impl CriBackend for EngineBackend {
             .await
             .map_err(|e| format!("pause engine ping: {e}"))?
             .ok_or_else(|| "pause engine answered without a pid".to_string())?;
+        let lease = if pod_netns {
+            let fnet = self.flannel_net.as_ref().expect("flannel_net checked");
+            match fnet.attach(&id, pause_pid).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    let _ = launch::reap_offload(child, KILL_GRACE).await;
+                    let _ = std::fs::remove_file(&socket);
+                    return Err(format!("sandbox flannel net attach: {e}"));
+                }
+            }
+        } else {
+            None
+        };
         let (name, namespace, uid, labels) = Self::sandbox_entry(cfg);
         self.registry.insert(Entry {
             id: id.clone(),
@@ -571,6 +602,8 @@ impl CriBackend for EngineBackend {
             exit_code: None,
             pid: Some(pause_pid),
             netns: Some(format!("/proc/{pause_pid}/ns/net")),
+            ip: lease.as_ref().map(|l| l.ip.clone()),
+            veth: lease.map(|l| l.veth),
             name,
             namespace,
             uid,
@@ -602,6 +635,8 @@ impl CriBackend for EngineBackend {
             exit_code: None,
             pid: None,
             netns: None,
+            ip: None,
+            veth: None,
             name: ccfg.metadata.name.clone(),
             namespace: pcfg.metadata.namespace.clone(),
             uid: pcfg.metadata.uid.clone(),
@@ -694,6 +729,9 @@ impl CriBackend for EngineBackend {
     async fn stop_pod_sandbox(&self, id: &str) -> Result<(), String> {
         if self.registry.contains(id) {
             self.stop_sandbox_engine(id).await;
+            if let Some(fnet) = &self.flannel_net {
+                fnet.detach(id, self.registry.take_veth(id)).await;
+            }
         }
         Ok(())
     }
@@ -719,69 +757,7 @@ impl CriBackend for EngineBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub(super) fn temp_data_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "init-pro-engine-backend-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-
-    pub(super) fn sandbox_entry(dir: &Path, id: &str, state: &str) -> Entry {
-        Entry {
-            id: id.to_string(),
-            socket: dir.join("engine").join(format!("{id}.sock")),
-            proc: Proc::Sandbox(None),
-            state: state.to_string(),
-            exit_code: None,
-            pid: Some(7),
-            netns: Some("/proc/7/ns/net".to_string()),
-            name: id.to_string(),
-            namespace: "default".to_string(),
-            uid: String::new(),
-            attempt: 0,
-            labels: BTreeMap::new(),
-            image: String::new(),
-            pending: None,
-            ctrl: None,
-        }
-    }
-
-    /// Q52 node-IP overlay: READY sandboxes report the node IP, NOTREADY
-    /// entries keep ip:None (no fake IPs for dead sandboxes).
-    #[tokio::test]
-    async fn ready_sandboxes_overlay_node_ip_notready_stay_none() {
-        let dir = temp_data_dir("ip-overlay");
-        std::fs::create_dir_all(&dir).unwrap();
-        let backend = EngineBackend::new(
-            &dir,
-            "registry.local/pause:0",
-            "192.0.2.7",
-            "127.0.0.1:15000",
-        )
-        .unwrap();
-        backend
-            .registry
-            .insert(sandbox_entry(&dir, "sb-ready", "SANDBOX_READY"));
-        backend
-            .registry
-            .insert(sandbox_entry(&dir, "sb-dead", "SANDBOX_NOTREADY"));
-
-        let views = backend.list_sandboxes().await.expect("list sandboxes");
-        let ready = views.iter().find(|v| v.id == "sb-ready").unwrap();
-        let dead = views.iter().find(|v| v.id == "sb-dead").unwrap();
-        assert_eq!(ready.ip.as_deref(), Some("192.0.2.7"));
-        assert_eq!(dead.ip, None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;
 
 mod pressure; // C3 disk-pressure image GC (split out at the 800-line rule)
 

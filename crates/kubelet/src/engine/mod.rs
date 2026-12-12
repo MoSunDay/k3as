@@ -22,6 +22,7 @@ pub mod host_direct_run;
 pub mod image;
 pub mod launch;
 pub mod logs;
+pub mod net;
 pub mod pump;
 pub mod registry;
 pub mod rootfs;
