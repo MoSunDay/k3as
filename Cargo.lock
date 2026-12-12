@@ -3252,9 +3252,13 @@ dependencies = [
  "kube-core",
  "openrusty-core",
  "openrusty-server",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
  "serde_json",
  "storage",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
 ]
