@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: maple-game-server
+  namespace: game-maple
+  labels:
+    app: maple-game-server
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  type: ClusterIP
+  selector:
+    app: maple-game-server
+  ports:
+    - name: login
+      port: 8484
+      targetPort: 8484
+      protocol: TCP
+    - name: world-0
+      port: 7575
+      targetPort: 7575
+      protocol: TCP
+    - name: world-1
+      port: 7675
+      targetPort: 7675
+      protocol: TCP
+    - name: world-2
+      port: 7775
+      targetPort: 7775
+      protocol: TCP
+    - name: world-3
+      port: 7875
+      targetPort: 7875
+      protocol: TCP
+    - name: world-4
+      port: 7975
+      targetPort: 7975
+      protocol: TCP

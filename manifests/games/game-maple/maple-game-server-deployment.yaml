@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: maple-game-server
+  namespace: game-maple
+  labels:
+    app: maple-game-server
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: maple
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: maple-game-server
+  template:
+    metadata:
+      labels:
+        app: maple-game-server
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/maple/wz=/data/MapleStory-Server/wz:ro,/srv/maple/dist=/data/MapleStory-Server/dist:ro,/srv/maple/cores=/data/MapleStory-Server/cores:ro,/srv/maple/scripts=/data/MapleStory-Server/scripts:ro,/srv/maple/world.ini=/data/MapleStory-Server/world.ini:ro,/srv/maple/logs=/data/MapleStory-Server/logs:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: maple-game-server
+          image: "/"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cd /run/maple-work
+              for item in wz dist cores scripts logs world.ini; do
+                ln -sfn "/srv/maple/$item" "/run/maple-work/$item"
+              done
+              umask 077
+              {
+                printf 'NAME=MapleStory\n'
+                printf 'HOST=127.0.0.1\n'
+                printf 'URL=%s\n' "$(tr -d '\r\n' < /run/secrets/maple/DB_URL)"
+                printf 'DB_USER=%s\n' "$(tr -d '\r\n' < /run/secrets/maple/DB_USER)"
+                printf 'DB_PASS=%s\n' "$(tr -d '\r\n' < /run/secrets/maple/DB_PASS)"
+                printf 'JAVA8=FALSE\n'
+                printf 'SHUTDOWNHOOK=true\n'
+                printf 'AUTOBAN=false\n'
+              } > /run/maple-work/configuration.ini
+              exec /usr/bin/java -Xmx2048m -Dwzpath=wz/ \
+                -cp ".:dist:cores/asm-7.3.1.jar:cores/asm-commons-7.3.1.jar:cores/asm-tree-7.3.1.jar:cores/asm-util-7.3.1.jar:cores/HikariCP-java7-2.4.13.jar:cores/javatuples-1.2.jar:cores/mina-core-2.0.19.jar:cores/mysql-connector-java-bin.jar:cores/nashorn-core-15.4.jar:cores/slf4j-api-1.7.21.jar:cores/slf4j-jdk14-1.7.5.jar" \
+                net.server.Server
+          ports:
+            - name: login
+              containerPort: 8484
+              protocol: TCP
+            - name: world-0
+              containerPort: 7575
+              protocol: TCP
+            - name: world-1
+              containerPort: 7675
+              protocol: TCP
+            - name: world-2
+              containerPort: 7775
+              protocol: TCP
+            - name: world-3
+              containerPort: 7875
+              protocol: TCP
+            - name: world-4
+              containerPort: 7975
+              protocol: TCP
+          volumeMounts:
+            - name: maple-work
+              mountPath: /run/maple-work
+            - name: maple-db-secret
+              mountPath: /run/secrets/maple
+              readOnly: true
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "4"
+              memory: "3Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 8484
+            initialDelaySeconds: 8
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: 8484
+            initialDelaySeconds: 25
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 4
+      volumes:
+        - name: maple-work
+          emptyDir: {}
+        - name: maple-db-secret
+          secret:
+            secretName: maple-db-secret
+            defaultMode: 384

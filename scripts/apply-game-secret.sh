@@ -25,7 +25,7 @@ if [[ "$MODE" != "600" && "$MODE" != "400" ]]; then
 fi
 
 python3 - "$NS" "$NAME" "$ENV_FILE" "$API" <<'PY'
-import base64, json, sys, urllib.error, urllib.request
+import json, sys, urllib.error, urllib.request
 
 ns, name, env_file, api = sys.argv[1:5]
 data = {}
@@ -42,7 +42,8 @@ with open(env_file, "r", encoding="utf-8") as fh:
             raise SystemExit(f"ERROR: invalid env key on line {lineno}")
         if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
             v = v[1:-1]
-        data[k] = base64.b64encode(v.encode("utf-8")).decode("ascii")
+        # k3as kubelet (env.rs + volumes.rs) projects Secret.data as plain strings (never base64)
+        data[k] = v
 
 if not data:
     raise SystemExit("ERROR: env file contains zero keys")
