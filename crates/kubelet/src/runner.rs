@@ -53,14 +53,23 @@ pub fn default_node_name() -> String {
 }
 
 /// Spawn the kubelet tasks; join handles drain on shutdown.
-///
-/// Five loops: pod watch, sync cycle, node/lease heartbeat, the local
-/// log/exec HTTP listener ([`crate::server::serve`], Q31 — the apiserver
-/// relay dials it on `cfg.node_ip:cfg.kubelet_port`), and the T4.6/Q39
-/// log-rotation sweep over `cfg.log_root()`.
 pub fn spawn(
     cfg: KubeletConfig,
     cri: Arc<dyn CriBackend>,
+    shutdown: infra::Shutdown,
+) -> Vec<JoinHandle<()>> {
+    let gpu = Arc::new(std::sync::Mutex::new(crate::gpu::GpuRuntime::open(
+        &cfg.data_dir,
+        cfg.gpu_inventory.clone(),
+    )));
+    spawn_with_gpu(cfg, cri, gpu, shutdown)
+}
+
+/// Same as [`spawn`] with a caller-supplied shared [`crate::gpu::GpuHandle`] (TODO 04-2).
+pub fn spawn_with_gpu(
+    cfg: KubeletConfig,
+    cri: Arc<dyn CriBackend>,
+    gpu: crate::gpu::GpuHandle,
     shutdown: infra::Shutdown,
 ) -> Vec<JoinHandle<()>> {
     let client = match HttpJson::parse_for_agent(
@@ -76,12 +85,7 @@ pub fn spawn(
     };
     let desired: Arc<Mutex<BTreeMap<String, PodView>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let desired_synced = Arc::new(AtomicBool::new(false));
-    // T7.2 (Q61): the shared GPU plane (durable ledger + inventory cache)
-    // behind a std Mutex — critical sections never span an await.
-    let gpu: crate::gpu::GpuHandle = Arc::new(std::sync::Mutex::new(crate::gpu::GpuRuntime::open(
-        &cfg.data_dir,
-        cfg.gpu_inventory.clone(),
-    )));
+
     tracing::info!(
         target: "init-pro",
         node = %cfg.node_name, server = %cfg.server_url,
@@ -106,10 +110,7 @@ pub fn spawn(
             shutdown.clone(),
         )),
         tokio::spawn(node_task(client, cfg.clone(), gpu, shutdown.clone())),
-        // Task 4 (T4.2 Scope C / Q31): plain-HTTP container logs + exec for
-        // the apiserver relay. Same `CriCtl`-backed seam as the sync loop;
-        // a bind failure must not take the whole kubelet down, so the error
-        // is logged inside [`server_task`] instead of failing `spawn`.
+        // Task 4 (T4.2 Scope C / Q31): plain-HTTP container logs + exec relay.
         tokio::spawn(server_task(cfg.clone(), cri, shutdown.clone())),
         // Task 5 (T4.6/Q39): copytruncate rotation of oversized pod logs
         // (>= 100 MiB, 5 generations retained). Runs off the async runtime

@@ -19,6 +19,7 @@ mod engine_probe;
 mod flags;
 mod flannel;
 mod flannel_keeper;
+mod llm_runtime;
 mod netpol_cidr;
 mod netpol_compile;
 #[cfg(test)] // T4.4 (Q64) pure compile cases (file size limit)

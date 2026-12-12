@@ -281,6 +281,7 @@ pub(crate) fn run_supervised(
         // (agent keeps booting) when the staged crictl tree (T4.1) or a
         // v1-compatible http:// URL is missing.
         let mut kubelet_drain: Option<Vec<tokio::task::JoinHandle<()>>> = None;
+        let mut shared_gpu = None;
         // The same CRI handle the kubelet drives, kept for the drain's
         // "sandboxes gone" confirmation (T4.1 follow-up, Sprint 28).
         let mut cri_drain: Option<node_runtime::CriCtl> = None;
@@ -336,8 +337,9 @@ pub(crate) fn run_supervised(
                         Ok(backend) => {
                             // Q49: adopt-or-clean leftover engine sockets.
                             backend.recover().await;
-                            let handles =
-                                kubelet::spawn(kc, Arc::new(backend), shutdown.clone());
+                            let g = crate::llm_runtime::open_shared_gpu(&kc.data_dir, kc.gpu_inventory.clone());
+                            shared_gpu = Some(g.clone());
+                            let handles = kubelet::spawn_with_gpu(kc, Arc::new(backend), g, shutdown.clone());
                             tracing::info!(
                                 target: "init-pro",
                                 role,
@@ -358,11 +360,9 @@ pub(crate) fn run_supervised(
                     match node_runtime::CriCtl::for_paths(&paths) {
                         Some(cri) => {
                             let kc = kubelet_config(&url, &node, &kubelet_addr, &cfg, &server_token);
-                            let handles = kubelet::spawn(
-                                kc,
-                                Arc::new(kubelet::CriCtlBackend::new(cri.clone())),
-                                shutdown.clone(),
-                            );
+                            let g = crate::llm_runtime::open_shared_gpu(&kc.data_dir, kc.gpu_inventory.clone());
+                            shared_gpu = Some(g.clone());
+                            let handles = kubelet::spawn_with_gpu(kc, Arc::new(kubelet::CriCtlBackend::new(cri.clone())), g, shutdown.clone());
                             tracing::info!(
                                 target: "init-pro",
                                 role,
@@ -440,6 +440,7 @@ pub(crate) fn run_supervised(
                     drain.extend(handles);
                     kubelet_drain = Some(drain);
                 }
+                crate::llm_runtime::spawn_node_llms(&url, &node, &kubelet_addr, &cfg.data_dir, &server_token, &gpu_inventory, shared_gpu, shutdown.clone(), &mut kubelet_drain);
                 // T4.3 Scope A (Q34): embedded flanneld as the kube subnet
                 // manager — same apiserver URL as the kubelet (plain HTTP,
                 // no auth in v1). Independent of the kubelet's staged
