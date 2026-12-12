@@ -205,7 +205,7 @@ inference track.
     否则明确收窄支持范围和 Q59 matrix。全 fake green 而无真机证据时本卡保持
     not-done；hardware-required 模式缺硬件/驱动必须 FAIL，不得以 fake 替代。
 
-- **状态 / Status** — in-progress (S47 fake-scope 落地: `kubelet/src/gpu{,_/}` — `--gpu-inventory auto|none|fake:<res>:<n>` 清单 (nvidia-smi/rocm-smi/sysfs best-effort, 仅 host-direct-capable 节点发布), `engine/gpu-ledger.json` Pod-UID×container 持久整卡账本 (tmp+rename 原子写, 重启稳定复用, teardown 完成才释放, grace 防泄漏), 调度器扩展资源 assigned-pod 核算 + GPU1 指针转义修复, CUDA/HIP_VISIBLE_DEVICES 稳定注入, `status.initProRuntime` (gpuLedger+released) 节点心跳发布, containerd 回退硬拒绝; GPU1-GPU5 单测 + fake e2e IF7; GPU6 真硬件 per-vendor recorded evidence 未有——T7.2 保持开放)
+- **状态 / Status** — done (NVIDIA 真机 GPU1–GPU6 收口 2026-12-12, commit `ff9fa1d`; AMD ROCm 仍维持 fake/offline 范围直至接入真实 `amdgpu` 算力节点)
 - **证据 / Evidence** — planned fake-inventory CI + mandatory recorded run for every
   supported hardware vendor (opt-in in normal CI); no implementation or hardware
   evidence yet.
@@ -215,6 +215,12 @@ inference track.
 - **As-built (长稳清扫 2026-11-26, P-D K6)** — `gpu/inventory.rs` vendor
   CLI (`nvidia-smi`/`rocm-smi`) 探测 `TOOL_TIMEOUT` 3 s + `kill_on_drop`:
   卡死的 helper 随超时 future 被 SIGKILL, 不再每心跳泄漏一个进程。
+- **As-built (真机 GPU6 收口 2026-12-12, commits `d0a130a`..`ff9fa1d`)** —
+  1) `gpu/topology.rs` + `gpu/telemetry.rs` 发布每卡 UUID/型号/显存/`sm_*`/PCIe/NUMA 与死区去抖实时遥测（`vramUsedMib`/`utilizationPct`/`temperatureC`/`activePids`）及 `gpu.init-pro.io/*` 节点标签，`sysfs_vendor_counts` 按 PCI 路径去重并排除亮机 `radeon` 驱动；
+  2) `gpu/lease.rs` + `gpu/ledger.rs` 升级为统一 `Pod + Llm` v2 持久账本（v1 自动迁移、显式多卡预留、连续卡优先、`sync_all` 原子写）；
+  3) `scheduler/src/gpu_policy.rs` + `gpu_score.rs` 实现 `Pod+Llm` 统一记账、arch/VRAM/product 过滤、`BinPack`/`VramHeadroom` 打分，并引入 `node_gpu_capacity_and_used` 修复多卡节点二次扣减 (`ff9fa1d`)；
+  4) `gpu/device.rs` 强化 `/dev/nvidia*` 预检、`NVIDIA_DRIVER_CAPABILITIES=compute,utility` 与逻辑索引映射；`kubelet/src/runner.rs` 补齐 `desired_synced` 启动门控修复重启误释放 GPU 租约 (`c7bf16c`)；
+  5) 三节点真机 (`node02` 4060Ti / `node03` 3×V100 / `node04` 2080Ti) GPU1–GPU6 全量验收报告落盘 `plans/init-pro/ops/gpu6-real-hardware-report-2026-12-12.md`。
 
 - **依赖 / Depends on** — T4.15, T3.2
 
