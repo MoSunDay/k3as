@@ -1,0 +1,140 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianmeng-ws-domain
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: xianmeng.k3as.local
+      http:
+        paths:
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: xianmeng-server
+                port:
+                  number: 8082
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianmeng-web-domain
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/deny-paths: "dotfiles"
+spec:
+  rules:
+    - host: xianmeng.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: xianmeng-server
+                port:
+                  number: 8082
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianmeng-ws-path
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/strip-prefix: "/xianmeng"
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /xianmeng/ws
+            pathType: Prefix
+            backend:
+              service:
+                name: xianmeng-server
+                port:
+                  number: 8082
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianmeng-web-path
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/strip-prefix: "/xianmeng"
+    router.init-pro.io/deny-paths: "dotfiles"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /xianmeng
+            pathType: Prefix
+            backend:
+              service:
+                name: xianmeng-server
+                port:
+                  number: 8082
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianforge-studio-domain
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/deny-paths: "dotfiles"
+spec:
+  rules:
+    - host: studio.xianmeng.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: xianforge-studio
+                port:
+                  number: 18085
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: xianforge-studio-path
+  namespace: game-xianmeng
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+  annotations:
+    router.init-pro.io/strip-prefix: "/xianmeng-studio"
+    router.init-pro.io/deny-paths: "dotfiles"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /xianmeng-studio
+            pathType: Prefix
+            backend:
+              service:
+                name: xianforge-studio
+                port:
+                  number: 18085

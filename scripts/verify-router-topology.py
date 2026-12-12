@@ -268,6 +268,33 @@ def main():
             assert st == 206 and "accept-ranges: bytes" in hdr.lower() and body == "0123456789ABCDEF", (st, hdr, body)
             print("  [PASS] dhzg.k3as.local Range 206 Partial Content on HTTPS:443")
 
+        # XianMeng live HTTPS:443 + /admin/* 401 defense + WSS (:443) + studio check
+        if "game-xianmeng" in live_ns:
+            st_xh, _, b_xh = raw_http(args.router_ip, 443, "xianmeng.k3as.local", "/health", True, args.ca_cert)
+            assert st_xh == 200 and "\"status\":\"ok\"" in b_xh, (st_xh, b_xh)
+            st_xm, _, _ = raw_http(args.router_ip, 443, "xianmeng.k3as.local", "/metrics", True, args.ca_cert)
+            assert st_xm == 200, st_xm
+            st_xa, _, _ = raw_http(args.router_ip, 443, "xianmeng.k3as.local", "/admin/war/status", True, args.ca_cert)
+            assert st_xa == 401, f"unauth xianmeng /admin/war/status -> {st_xa}"
+            st_xp, _, b_xp = raw_http(args.router_ip, 443, args.router_ip, "/xianmeng/health", True, args.ca_cert)
+            assert st_xp == 200 and "\"status\":\"ok\"" in b_xp, (st_xp, b_xp)
+            st_xs, _, _ = raw_http(args.router_ip, 443, args.router_ip, "/xianmeng-studio/api/overview", True, args.ca_cert)
+            assert st_xs == 200, st_xs
+            ctx_x = ssl.create_default_context(cafile=args.ca_cert)
+            for ws_host, ws_path in [("xianmeng.k3as.local", "/ws"), (args.router_ip, "/xianmeng/ws")]:
+                ws_s = ctx_x.wrap_socket(socket.create_connection((args.router_ip, 443), timeout=10), server_hostname=ws_host)
+                try:
+                    ws_s.sendall((
+                        f"GET {ws_path} HTTP/1.1\r\nHost: {ws_host}\r\n"
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                    ).encode())
+                    ws_resp = ws_s.recv(1024).decode("utf-8", "replace")
+                    assert ws_resp.startswith("HTTP/1.1 101"), f"live xianmeng WSS {ws_host}{ws_path} failed: {ws_resp}"
+                finally:
+                    ws_s.close()
+            print("  [PASS] live xianmeng.k3as.local + /xianmeng /health, /metrics, /admin/* 401, studio & WSS (:443)")
+
         # Encrypted WSS (:443) synthetic subprotocol probe over remaining planned domain + IP strip-prefix path
         wss_dom = "kop.k3as.local" if "game-dhzg" in live_ns else "dhzg.k3as.local"
         wss_path = "/kop/ws/game" if "game-mu" in live_ns else "/mu/ws/game"
