@@ -163,6 +163,7 @@ async fn boot(node_port_bind: std::net::IpAddr) -> Plane {
     let cfg = router::NodePortConfig {
         addr: node_port_bind,
         ingress_listen: None,
+        ingress_tls: None,
     };
     let plane = router::spawn_nodeport_plane(resolver.clone(), cfg, shutdown.clone());
     Plane {

@@ -68,6 +68,17 @@ pub fn validate_server(cmd: &ServerCmd, seen_noop: &[String]) -> Result<(), Fata
             "invalid flag use; cannot use --ingress-listen with --disable-kube-proxy".to_string(),
         ));
     }
+    if cmd.ingress_tls_listen.is_some() && cmd.disable_kube_proxy {
+        return Err(Fatal(
+            "invalid flag use; cannot use --ingress-tls-listen with --disable-kube-proxy"
+                .to_string(),
+        ));
+    }
+    if cmd.ingress_tls_listen.is_some() && cmd.ingress_listen.is_none() {
+        return Err(Fatal(
+            "invalid flag use; --ingress-tls-listen requires --ingress-listen".to_string(),
+        ));
+    }
 
     // Rule: unknown --disable token
     for item in &cmd.disable {
@@ -121,6 +132,8 @@ mod tests {
             disable_cloud_controller: false,
             disable_kube_proxy: false,
             ingress_listen: None,
+            ingress_tls_listen: None,
+            ingress_tls_san: vec![],
             disable_network_policy: false,
             disable_helm_controller: false,
             datastore_endpoint: None,

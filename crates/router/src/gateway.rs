@@ -45,9 +45,11 @@ const CONFIG_PATH: &str = "init-pro://router/ingress";
 /// `bound` once listening.
 pub(crate) async fn run(
     listen: SocketAddr,
+    ingress_tls: Option<crate::tls::IngressTlsConfig>,
     resolver: EndpointsResolver,
     shutdown: Shutdown,
     bound: Arc<std::sync::OnceLock<SocketAddr>>,
+    bound_tls: Arc<std::sync::OnceLock<SocketAddr>>,
 ) {
     let listener = match serve::bind(listen).await {
         Ok(l) => l,
@@ -90,6 +92,32 @@ pub(crate) async fn run(
         GateRoute::Table(Arc::new(table_rx)),
         resolver.clone(),
     );
+    if let Some(tls_cfg) = ingress_tls {
+        match crate::tls::load_or_generate_ingress_tls(&tls_cfg.cert_dir, &tls_cfg.sans)
+            .and_then(|m| crate::tls::build_tls_acceptor(&m))
+        {
+            Ok(acceptor) => match serve::bind(tls_cfg.listen).await {
+                Ok(tls_listener) => {
+                    let tls_addr = tls_listener.local_addr().unwrap_or(tls_cfg.listen);
+                    let _ = bound_tls.set(tls_addr);
+                    tokio::spawn(serve::serve_tls_until(
+                        tls_listener,
+                        acceptor,
+                        gated.clone(),
+                        shutdown.clone(),
+                    ));
+                    tracing::info!(
+                        target: "init-pro",
+                        %tls_addr,
+                        cert_dir = %tls_cfg.cert_dir.display(),
+                        "ingress TLS/WSS gateway up (TODO 05-4)"
+                    );
+                }
+                Err(e) => tracing::warn!(target: "init-pro", error = %e, "ingress TLS bind failed"),
+            },
+            Err(e) => tracing::warn!(target: "init-pro", error = %e, "ingress TLS setup failed"),
+        }
+    }
     tokio::spawn(serve::serve_until(listener, gated, shutdown.clone()));
     tracing::info!(target: "init-pro", %addr, rules = table.len(), "ingress gateway up");
 

@@ -40,7 +40,7 @@ use crate::split::PeerWeight;
 const RETRY_TICK: Duration = Duration::from_secs(5);
 
 /// Bind configuration for the nodePort listeners.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NodePortConfig {
     /// Interface to bind nodePorts on (kube-proxy binds the node address;
     /// we bind all interfaces by default).
@@ -49,6 +49,8 @@ pub struct NodePortConfig {
     /// (the default) keeps the gateway off; the CLI wires it when
     /// ingress serving is enabled (Q32).
     pub ingress_listen: Option<SocketAddr>,
+    /// Optional Ingress TLS/WSS listener (`--ingress-tls-listen`, TODO 05-4).
+    pub ingress_tls: Option<crate::tls::IngressTlsConfig>,
 }
 
 impl Default for NodePortConfig {
@@ -56,6 +58,7 @@ impl Default for NodePortConfig {
         Self {
             addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             ingress_listen: None,
+            ingress_tls: None,
         }
     }
 }
@@ -66,6 +69,7 @@ impl NodePortConfig {
         Self {
             addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             ingress_listen: None,
+            ingress_tls: None,
         }
     }
 }
@@ -98,6 +102,8 @@ pub fn spawn(
 ) -> NodePortPlane {
     let ingress_addr = Arc::new(std::sync::OnceLock::new());
     let ingress_handle = Arc::clone(&ingress_addr);
+    let ingress_tls_addr = Arc::new(std::sync::OnceLock::new());
+    let ingress_tls_handle = Arc::clone(&ingress_tls_addr);
     let thread = std::thread::Builder::new()
         .name("nodeport-plane".into())
         .spawn(move || {
@@ -105,12 +111,19 @@ pub fn spawn(
                 .enable_all()
                 .build()
                 .expect("nodePort plane runtime");
-            rt.block_on(reconcile_loop(resolver, config, shutdown, ingress_handle));
+            rt.block_on(reconcile_loop(
+                resolver,
+                config,
+                shutdown,
+                ingress_handle,
+                ingress_tls_handle,
+            ));
         })
         .expect("nodePort plane thread");
     NodePortPlane {
         thread,
         ingress_addr,
+        ingress_tls_addr,
     }
 }
 
@@ -120,6 +133,7 @@ pub fn spawn(
 pub struct NodePortPlane {
     thread: std::thread::JoinHandle<()>,
     ingress_addr: Arc<std::sync::OnceLock<SocketAddr>>,
+    ingress_tls_addr: Arc<std::sync::OnceLock<SocketAddr>>,
 }
 
 impl NodePortPlane {
@@ -127,6 +141,11 @@ impl NodePortPlane {
     /// yet listening).
     pub fn ingress_addr(&self) -> Option<SocketAddr> {
         self.ingress_addr.get().copied()
+    }
+
+    /// The address the optional Ingress TLS/WSS listener bound (TODO 05-4).
+    pub fn ingress_tls_addr(&self) -> Option<SocketAddr> {
+        self.ingress_tls_addr.get().copied()
     }
 
     /// Stop every listener, join their tasks, then join the worker thread.
@@ -141,24 +160,25 @@ async fn reconcile_loop(
     config: NodePortConfig,
     shutdown: Shutdown,
     ingress_addr: Arc<std::sync::OnceLock<SocketAddr>>,
+    ingress_tls_addr: Arc<std::sync::OnceLock<SocketAddr>>,
 ) {
     let mut listeners: BTreeMap<u16, Listener> = BTreeMap::new();
     let mut reaped: Vec<JoinHandle<()>> = Vec::new();
     if let Some(listen) = config.ingress_listen {
-        // Same dedicated thread/runtime: the gateway shares the resolver and
-        // the shutdown; its serve task is dropped with the runtime on drain.
         tokio::spawn(crate::gateway::run(
             listen,
+            config.ingress_tls.clone(),
             resolver.clone(),
             shutdown.clone(),
             ingress_addr,
+            ingress_tls_addr,
         ));
     }
     let mut state_rx = resolver.subscribe();
     loop {
         let counts = {
             let state = state_rx.borrow_and_update().clone();
-            reconcile(&mut listeners, &mut reaped, config, &resolver, &state).await
+            reconcile(&mut listeners, &mut reaped, &config, &resolver, &state).await
         };
         let retry = retry_pending(counts.0, counts.1);
         tokio::select! {
@@ -200,7 +220,7 @@ fn retry_pending(desired: usize, have: usize) -> bool {
 async fn reconcile(
     listeners: &mut BTreeMap<u16, Listener>,
     reaped: &mut Vec<JoinHandle<()>>,
-    config: NodePortConfig,
+    config: &NodePortConfig,
     resolver: &EndpointsResolver,
     state: &ResolverState,
 ) -> (usize, usize) {

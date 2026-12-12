@@ -37,6 +37,9 @@ pub struct ServerBind {
     /// `None` (the default) keeps it off. Mutually exclusive with
     /// `disable_kube_proxy` (Table B fatal — the gateway rides that plane).
     pub ingress_listen: Option<SocketAddr>,
+    /// Optional Ingress TLS/WSS listen address + SANs (TODO 05-4).
+    pub ingress_tls_listen: Option<SocketAddr>,
+    pub ingress_tls_san: Vec<String>,
     /// `--llm-router-listen` (TODO 05-2): dedicated openrusty LLM Router listener.
     pub llm_router_listen: Option<SocketAddr>,
     /// `--kube-scheduler-arg KEY=VALUE` passthrough (`config=<path>` wires
@@ -303,6 +306,11 @@ pub(crate) async fn spawn_server_plane(
                 resolver,
                 router::NodePortConfig {
                     ingress_listen: b.ingress_listen,
+                    ingress_tls: b.ingress_tls_listen.map(|listen| router::IngressTlsConfig {
+                        listen,
+                        cert_dir: cfg.data_dir.join("server").join("router-tls"),
+                        sans: b.ingress_tls_san.clone(),
+                    }),
                     ..router::NodePortConfig::default()
                 },
                 shutdown.clone(),

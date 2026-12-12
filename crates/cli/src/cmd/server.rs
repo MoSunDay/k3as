@@ -86,6 +86,26 @@ pub struct ServerCmd {
     )]
     pub ingress_listen: Option<String>,
 
+    /// Optional Ingress TLS/WSS listen address (TODO 05-4, e.g. `0.0.0.0:443`).
+    /// Shares the live openrusty Ingress gateway; requires `--ingress-listen`.
+    /// env `INIT_PRO_INGRESS_TLS_LISTEN`.
+    #[arg(
+        long = "ingress-tls-listen",
+        env = "INIT_PRO_INGRESS_TLS_LISTEN",
+        value_name = "ADDR"
+    )]
+    pub ingress_tls_listen: Option<String>,
+
+    /// SANs (IP or DNS, repeatable or comma-separated) for the auto-managed
+    /// Ingress TLS certificate stored under `<data-dir>/server/router-tls/`.
+    /// env `INIT_PRO_INGRESS_TLS_SAN`.
+    #[arg(
+        long = "ingress-tls-san",
+        env = "INIT_PRO_INGRESS_TLS_SAN",
+        value_name = "SAN"
+    )]
+    pub ingress_tls_san: Vec<String>,
+
     /// Embedded anyhome NFSv3 memory service listen address (T-anyhome,
     /// Q36): NFS/MOUNT/portmap multiplex on this ONE port; export `/`.
     /// env `INIT_PRO_ANYHOME_ADDR`. v1 assumes bind==advertise: pods dial

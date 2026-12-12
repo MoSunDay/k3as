@@ -148,6 +148,7 @@ async fn boot() -> Gateway {
     let cfg = router::NodePortConfig {
         addr: std::net::Ipv4Addr::LOCALHOST.into(),
         ingress_listen: Some("127.0.0.1:0".parse().unwrap()),
+        ingress_tls: None,
     };
     let plane = router::spawn_nodeport_plane(resolver, cfg, shutdown.clone());
     Gateway {
