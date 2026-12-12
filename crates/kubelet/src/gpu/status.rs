@@ -309,6 +309,10 @@ mod tests {
             compute_cap: "sm_70".into(),
             pci_bus_id: "0000:03:00.0".into(),
             numa_node: Some(0),
+            vram_used_mib: None,
+            utilization_pct: None,
+            temperature_c: None,
+            active_pids: Vec::new(),
         }];
         let mut s = base_status();
         decorate_node_status_with_devices(&mut s, &totals, &devs, true, &LedgerState::default());

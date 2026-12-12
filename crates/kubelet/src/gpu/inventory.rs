@@ -211,15 +211,28 @@ pub async fn detect_host_gpu_snapshot() -> GpuSnapshot {
     if let Some(stdout) = run_tool_stdout_within(
         &[
             "nvidia-smi",
-            "--query-gpu=index,uuid,name,memory.total,compute_cap,pci.bus_id",
+            "--query-gpu=index,uuid,name,memory.total,compute_cap,pci.bus_id,memory.used,utilization.gpu,temperature.gpu",
             "--format=csv,noheader,nounits",
         ],
         TOOL_TIMEOUT,
     )
     .await
     {
-        let nv = parse_nvidia_smi_csv(&stdout, read_pci_numa_node);
+        let mut nv = parse_nvidia_smi_csv(&stdout, read_pci_numa_node);
         if !nv.is_empty() {
+            if let Some(apps_out) = run_tool_stdout_within(
+                &[
+                    "nvidia-smi",
+                    "--query-compute-apps=gpu_uuid,pid,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                TOOL_TIMEOUT,
+            )
+            .await
+            {
+                let apps = super::telemetry::parse_compute_apps_csv(&apps_out);
+                super::telemetry::attach_active_pids(&mut nv, &apps);
+            }
             totals.insert(GPU_RESOURCE_NVIDIA.to_string(), nv.len() as u64);
             devices.extend(nv);
         }

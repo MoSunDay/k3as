@@ -17,6 +17,7 @@ pub mod inventory;
 pub mod lease;
 pub mod ledger;
 pub mod status;
+pub mod telemetry;
 pub mod topology;
 
 use std::collections::BTreeMap;
@@ -74,7 +75,7 @@ impl GpuRuntime {
     }
 
     /// Store one rich detection snapshot (called once per heartbeat).
-    fn cache_refresh_snapshot(&mut self, detected: inventory::GpuSnapshot, ttl: Duration) {
+    fn cache_refresh_snapshot(&mut self, mut detected: inventory::GpuSnapshot, ttl: Duration) {
         let now = std::time::Instant::now();
         let mut updated = false;
         let _ = self.cache.refresh(ttl, now, || {
@@ -82,6 +83,7 @@ impl GpuRuntime {
             detected.totals.clone()
         });
         if updated {
+            telemetry::debounce_devices(&self.devices, &mut detected.devices);
             self.devices = detected.devices;
         }
     }
