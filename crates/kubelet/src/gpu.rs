@@ -12,6 +12,7 @@
 //!   [`prepare`] allocation pass and the teardown-completion
 //!   [`release_finished`] pass.
 
+pub mod device;
 pub mod inventory;
 pub mod lease;
 pub mod ledger;
@@ -201,19 +202,39 @@ pub fn prepare(
             block_pod(env_table, key, view, &wants, &reason);
             continue;
         }
+        let verify_dev = matches!(rt.source_kind(), inventory::GpuInventorySource::Auto);
         match rt.ledger.allocate_pod(&view.uid, &wants, &totals, now_unix) {
             Ok(per_container) => {
+                let mut dev_err: Option<String> = None;
+                let mut pairs: Vec<(String, String, Vec<u64>)> = Vec::new();
                 for (container, devices) in per_container {
                     let resource = wants
                         .iter()
                         .find(|(c, _, _)| c == &container)
                         .map(|(_, r, _)| r.clone())
                         .unwrap_or_default();
-                    prepared
-                        .devices
-                        .insert((key.clone(), container), (resource, devices));
+                    if verify_dev {
+                        if let Err(e) = device::verify_host_gpu_devices(&resource, &devices) {
+                            dev_err = Some(e);
+                            break;
+                        }
+                    }
+                    pairs.push((container, resource, devices));
                 }
-                let _ = rt.ledger.save();
+                if let Some(err) = dev_err {
+                    let _ = rt
+                        .ledger
+                        .release(&view.uid, now_unix, "gpu-device-unavailable");
+                    let _ = rt.ledger.save();
+                    block_pod(env_table, key, view, &wants, &err);
+                } else {
+                    for (container, resource, devices) in pairs {
+                        prepared
+                            .devices
+                            .insert((key.clone(), container), (resource, devices));
+                    }
+                    let _ = rt.ledger.save();
+                }
             }
             Err(e) => block_pod(env_table, key, view, &wants, &e),
         }

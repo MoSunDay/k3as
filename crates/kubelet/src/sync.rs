@@ -384,7 +384,7 @@ fn resolved_env_with_gpu(
 ) -> Vec<(String, String)> {
     let mut pairs = resolved_env(envs, key, container);
     if let Some((resource, devices)) = gpu.and_then(|g| g.devices_for(key, container)) {
-        crate::env::upsert_gpu_env(&mut pairs, resource, devices);
+        crate::gpu::device::inject_gpu_runtime_env(&mut pairs, resource, devices);
     }
     pairs
 }
@@ -410,7 +410,7 @@ pub(crate) fn gpu_backend_guard(
     }
     if !engine_builtin {
         return Some(
-            "GPU/host-direct pods require the builtin engine; \
+            "GpuUnavailable: GPU/host-direct pods require the builtin engine; \
              containerd execution is forbidden (Q60/Q61, no fallback)"
                 .to_string(),
         );
@@ -418,7 +418,7 @@ pub(crate) fn gpu_backend_guard(
     if uses_gpu {
         if !gpu_capable {
             return Some(
-                "node is not GPU-capable (builtin engine with host \
+                "GpuUnavailable: node is not GPU-capable (builtin engine with host \
                  rootfs and a healthy host-direct probe required; GPU5/Q61)"
                     .to_string(),
             );
