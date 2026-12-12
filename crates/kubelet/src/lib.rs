@@ -67,6 +67,10 @@ pub mod gpu;
 pub mod host_mounts;
 pub mod http;
 pub mod image_gc;
+pub mod llms;
+pub mod llms_exec;
+pub mod llms_probe;
+pub mod llms_spec;
 pub mod log_retention;
 pub mod log_rotate;
 pub mod nfs_mount;
@@ -105,6 +109,8 @@ pub use exec::{execute, snapshot};
 pub use gpu::{parse_inventory, GpuInventorySource, GpuRuntime};
 pub use host_mounts::{collect, HostMount, HOST_MOUNTS_ANNOTATION};
 pub use http::{HttpError, HttpJson};
+pub use llms::spawn_llm_runner;
+pub use llms_exec::LlmRunnerConfig;
 pub use objects::{
     node_object, pod_view, ContainerSpec, PodView, VolumeKind, VolumeMount, VolumeSpec,
 };
@@ -113,7 +119,7 @@ pub use probes::{
     pod_identity, ready_sandbox, HttpGetSpec, PodProbeState, ProbeDecl, ProbeHandler, ProbeSpec,
 };
 pub use resources::{linux_resources, parse_requirements, qos_class, QoS, ResourceRequirements};
-pub use runner::{default_node_name, spawn};
+pub use runner::{default_node_name, spawn, spawn_with_gpu};
 pub use server::serve;
 pub use status::{build_pod_status, merge_pod_for_status, status_semantically_eq};
 pub use sync::{plan, Action, Snapshot};
