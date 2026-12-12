@@ -207,12 +207,16 @@ pub(crate) fn ingress_config(
         }
         Some(name)
     };
-    let push = |cfg: &mut Config, host: Option<String>, prefix: String, upstream: String| {
+    let push = |cfg: &mut Config,
+                host: Option<String>,
+                prefix: String,
+                upstream: String,
+                timeout_ms: u64| {
         cfg.routes.push(RouteConfig {
             path_prefix: prefix,
             host,
             upstream,
-            timeout_ms: 0,
+            timeout_ms,
             // Prefix semantics: pathType Exact is emulated upstream of here
             // (exact path + "{p}/" fallback routes); see `compile`.
             exact: false,
@@ -230,16 +234,21 @@ pub(crate) fn ingress_config(
         let Some(name) = ensure_upstream(&mut cfg, &rule.upstream) else {
             continue; // no live peers -> gate 503s this subtree
         };
+        let tms = rule.policy.timeout_ms;
+        if let Some(ihost) = rule.internal_host() {
+            push(&mut cfg, Some(ihost), "/".to_string(), name, tms);
+            continue;
+        }
         match &rule.path {
             PathMatcher::Exact(p) => {
-                push(&mut cfg, host.clone(), p.clone(), name);
+                push(&mut cfg, host.clone(), p.clone(), name, tms);
                 if let Some(fallback) = exact_fallback(table, p) {
                     if let Some(fb_name) = ensure_upstream(&mut cfg, &fallback) {
-                        push(&mut cfg, host.clone(), format!("{}/", p), fb_name);
+                        push(&mut cfg, host.clone(), format!("{}/", p), fb_name, 0);
                     }
                 }
             }
-            PathMatcher::Prefix(p) => push(&mut cfg, host.clone(), p.clone(), name),
+            PathMatcher::Prefix(p) => push(&mut cfg, host.clone(), p.clone(), name, tms),
         }
     }
 
@@ -247,7 +256,7 @@ pub(crate) fn ingress_config(
     // class is only consulted after host-specific classes).
     if let Some(default) = table.default_upstream() {
         if let Some(name) = ensure_upstream(&mut cfg, default) {
-            push(&mut cfg, None, "/".to_string(), name);
+            push(&mut cfg, None, "/".to_string(), name, 0);
         }
     }
 
@@ -305,6 +314,7 @@ mod tests {
             path,
             upstream: UpstreamRef::port(svc, 80),
             origin: format!("test/{svc}"),
+            policy: crate::ingress_policy::RoutePolicy::default(),
         }
     }
 

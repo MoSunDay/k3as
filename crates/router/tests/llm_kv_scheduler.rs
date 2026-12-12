@@ -260,6 +260,7 @@ fn ordinary_ingress_keeps_zero_plugin_overhead_when_disabled() {
         path: PathMatcher::new("Prefix", "/"),
         upstream: UpstreamRef::port("default/web", 80),
         origin: "default/web".to_string(),
+        policy: router::ingress_policy::RoutePolicy::default(),
     });
     let table = table.finalise();
     let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();

@@ -1,0 +1,379 @@
+diff --git a/crates/openrusty-proxy/src/forward.rs b/crates/openrusty-proxy/src/forward.rs
+index 44dd983..8d3a4a8 100644
+--- a/crates/openrusty-proxy/src/forward.rs
++++ b/crates/openrusty-proxy/src/forward.rs
+@@ -215,6 +215,77 @@ where
+     }
+ }
+ 
++/// Bidirectionally copy two upgraded streams with a sliding idle timeout
++/// (resets on every read/write in either direction). Active long-lived
++/// WebSocket connections stay open indefinitely; truly silent/orphaned tunnels
++/// close cleanly once `idle_timeout` elapses with zero traffic.
++pub async fn tunnel_with_idle_timeout<A, B>(
++    a: A,
++    b: B,
++    idle_timeout: std::time::Duration,
++) -> std::io::Result<()>
++where
++    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
++    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
++{
++    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    let (mut ar, mut aw) = tokio::io::split(a);
++    let (mut br, mut bw) = tokio::io::split(b);
++    let mut buf_a = [0u8; 8192];
++    let mut buf_b = [0u8; 8192];
++    let (mut a_eof, mut b_eof) = (false, false);
++    let idle = tokio::time::sleep(idle_timeout);
++    tokio::pin!(idle);
++
++    let is_benign = |e: &std::io::Error| {
++        matches!(
++            e.kind(),
++            UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
++        )
++    };
++
++    while !(a_eof && b_eof) {
++        tokio::select! {
++            _ = &mut idle => {
++                let _ = aw.shutdown().await;
++                let _ = bw.shutdown().await;
++                return Ok(());
++            }
++            res = ar.read(&mut buf_a), if !a_eof => match res {
++                Ok(0) => {
++                    a_eof = true;
++                    let _ = bw.shutdown().await;
++                }
++                Ok(n) => {
++                    idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
++                    if let Err(e) = bw.write_all(&buf_a[..n]).await {
++                        return if is_benign(&e) { Ok(()) } else { Err(e) };
++                    }
++                    let _ = bw.flush().await;
++                }
++                Err(e) => return if is_benign(&e) { Ok(()) } else { Err(e) },
++            },
++            res = br.read(&mut buf_b), if !b_eof => match res {
++                Ok(0) => {
++                    b_eof = true;
++                    let _ = aw.shutdown().await;
++                }
++                Ok(n) => {
++                    idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
++                    if let Err(e) = aw.write_all(&buf_b[..n]).await {
++                        return if is_benign(&e) { Ok(()) } else { Err(e) };
++                    }
++                    let _ = aw.flush().await;
++                }
++                Err(e) => return if is_benign(&e) { Ok(()) } else { Err(e) },
++            },
++        }
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -232,7 +303,10 @@ mod tests {
+     #[test]
+     fn idempotent_methods_are_the_safe_list() {
+         for m in ["GET", "HEAD", "OPTIONS", "TRACE"] {
+-            assert!(is_idempotent(&hyper::Method::from_bytes(m.as_bytes()).unwrap()), "{m}");
++            assert!(
++                is_idempotent(&hyper::Method::from_bytes(m.as_bytes()).unwrap()),
++                "{m}"
++            );
+         }
+         for m in ["POST", "PUT", "PATCH", "DELETE", "FOO"] {
+             assert!(
+diff --git a/crates/openrusty-proxy/src/health.rs b/crates/openrusty-proxy/src/health.rs
+index e7f14e8..3e2f21e 100644
+--- a/crates/openrusty-proxy/src/health.rs
++++ b/crates/openrusty-proxy/src/health.rs
+@@ -159,7 +159,9 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+ /// Shared handle to one registered peer, if present.
+ fn lookup(h: &HealthRegistry, upstream: &str, idx: usize) -> Option<Arc<PeerSlots>> {
+     let map = h.upstreams.lock().unwrap();
+-    map.get(upstream).filter(|slots| idx < slots.peers.len()).cloned()
++    map.get(upstream)
++        .filter(|slots| idx < slots.peers.len())
++        .cloned()
+ }
+ 
+ /// True when the peer is not currently marked down.
+diff --git a/crates/openrusty-proxy/src/lib.rs b/crates/openrusty-proxy/src/lib.rs
+index 4aecb9d..a4e3fa8 100644
+--- a/crates/openrusty-proxy/src/lib.rs
++++ b/crates/openrusty-proxy/src/lib.rs
+@@ -40,8 +40,8 @@ pub use balancer::{ip_hash_pick, swrr_next};
+ pub use client::{evict_except, get, new_pool, ClientPool, HttpBody, HttpClient};
+ pub use detect::{detect, Protocol};
+ pub use forward::{
+-    failure_kind, forward, is_idempotent, may_retry, merge_xff, tunnel, FailureKind, ForwardError,
+-    ForwardRequest,
++    failure_kind, forward, is_idempotent, may_retry, merge_xff, tunnel, tunnel_with_idle_timeout,
++    FailureKind, ForwardError, ForwardRequest,
+ };
+ pub use health::{
+     active_peers, evaluate_active, evaluate_failure, healthy_indices, is_active_healthy,
+diff --git a/crates/openrusty-server/src/ws.rs b/crates/openrusty-server/src/ws.rs
+index e52539b..b91b98b 100644
+--- a/crates/openrusty-server/src/ws.rs
++++ b/crates/openrusty-server/src/ws.rs
+@@ -20,6 +20,10 @@ use std::time::Duration;
+ const CONNECTION_UPGRADE: &str = "upgrade";
+ /// `Upgrade` value for the re-issued handshake.
+ const UPGRADE_WEBSOCKET: &str = "websocket";
++/// Default idle timeout for upgraded WebSocket tunnels (3600s = 1h) when route timeout_ms == 0.
++pub const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
++/// Upper bound on each upstream WebSocket HTTP 101 handshake attempt.
++const MAX_WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+ 
+ /// Build the outbound handshake headers from the client request headers.
+ ///
+@@ -47,10 +51,7 @@ pub(crate) fn handshake_headers(
+         CONNECTION.as_str().to_string(),
+         CONNECTION_UPGRADE.to_string(),
+     ));
+-    out.push((
+-        UPGRADE.as_str().to_string(),
+-        UPGRADE_WEBSOCKET.to_string(),
+-    ));
++    out.push((UPGRADE.as_str().to_string(), UPGRADE_WEBSOCKET.to_string()));
+     out.push((
+         "x-forwarded-for".to_string(),
+         proxy::merge_xff(client_headers, client_ip),
+@@ -124,8 +125,7 @@ pub async fn proxy_websocket(
+             finish_log(&mut session, 502);
+             return text_response(502, "502 bad request\n");
+         };
+-        for (name, value) in
+-            handshake_headers(&client_headers, &peer.addr.to_string(), &client_ip)
++        for (name, value) in handshake_headers(&client_headers, &peer.addr.to_string(), &client_ip)
+         {
+             let (Ok(hn), Ok(hv)) = (
+                 HeaderName::from_bytes(name.as_bytes()),
+@@ -150,10 +150,10 @@ pub async fn proxy_websocket(
+             up_rt.up.pool_idle_timeout,
+         );
+         let fut = client.request(outbound);
+-        let outcome = match timeout {
+-            Some(t) => tokio::time::timeout(t, fut).await.ok(),
+-            None => Some(fut.await),
+-        };
++        let hs_timeout = timeout
++            .map(|t| t.min(MAX_WS_HANDSHAKE_TIMEOUT))
++            .unwrap_or(MAX_WS_HANDSHAKE_TIMEOUT);
++        let outcome = tokio::time::timeout(hs_timeout, fut).await.ok();
+         match outcome {
+             Some(Ok(r)) => break (r, idx),
+             Some(Err(e)) => {
+@@ -206,7 +206,12 @@ pub async fn proxy_websocket(
+     if let Some(hm) = resp.headers_mut() {
+         for (name, value) in out_resp.headers() {
+             let n = name.as_str();
+-            if !(n == "upgrade" || n == "connection" || n == "sec-websocket-accept") {
++            if !(n == "upgrade"
++                || n == "connection"
++                || n == "sec-websocket-accept"
++                || n == "sec-websocket-protocol"
++                || n == "sec-websocket-extensions")
++            {
+                 continue;
+             }
+             let Ok(v) = value.to_str() else { continue };
+@@ -226,6 +231,7 @@ pub async fn proxy_websocket(
+         return text_response(502, "502 bad response\n");
+     };
+ 
++    let idle_timeout = timeout.unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
+     // Tunnel task: owns the session; log phase runs when it closes.
+     let session = Arc::new(Mutex::new(session));
+     let log_session = session.clone();
+@@ -247,9 +253,10 @@ pub async fn proxy_websocket(
+                 return;
+             }
+         };
+-        let res = proxy::tunnel(
++        let res = proxy::tunnel_with_idle_timeout(
+             hyper_util::rt::TokioIo::new(in_io),
+             hyper_util::rt::TokioIo::new(out_io),
++            idle_timeout,
+         )
+         .await;
+         if let Err(e) = res {
+@@ -331,9 +338,15 @@ mod tests {
+         let out = handshake_headers(&client, "10.0.0.9:9000", "203.0.113.7");
+         assert_eq!(find(&out, "Authorization"), Some("Bearer abc"));
+         assert_eq!(find(&out, "Cookie"), Some("sid=42"));
+-        assert_eq!(find(&out, "Sec-WebSocket-Key"), Some("dGhlIHNhbXBsZSBub25jZQ=="));
++        assert_eq!(
++            find(&out, "Sec-WebSocket-Key"),
++            Some("dGhlIHNhbXBsZSBub25jZQ==")
++        );
+         // Existing XFF chain is appended to, not replaced.
+-        assert_eq!(find(&out, "X-Forwarded-For"), Some("198.51.100.1, 203.0.113.7"));
++        assert_eq!(
++            find(&out, "X-Forwarded-For"),
++            Some("198.51.100.1, 203.0.113.7")
++        );
+     }
+ 
+     /// A peer that completes the TCP + HTTP exchange up to the request,
+@@ -351,11 +364,7 @@ mod tests {
+                     // Consume the request head so the failure is squarely
+                     // "no response" (not a connect/send error), then park.
+                     let mut buf = [0u8; 512];
+-                    let _ = tokio::time::timeout(
+-                        Duration::from_secs(2),
+-                        sock.read(&mut buf),
+-                    )
+-                    .await;
++                    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+                     futures::future::pending::<()>().await;
+                 });
+             }
+@@ -374,11 +383,7 @@ mod tests {
+                 };
+                 tokio::spawn(async move {
+                     let mut buf = [0u8; 512];
+-                    let _ = tokio::time::timeout(
+-                        Duration::from_secs(2),
+-                        sock.read(&mut buf),
+-                    )
+-                    .await;
++                    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+                     let _ = sock.write_all(head.as_bytes()).await;
+                     let _ = sock.shutdown().await;
+                 });
+@@ -415,9 +420,7 @@ mod tests {
+         builder.body(Body::empty()).unwrap()
+     }
+ 
+-    fn ws_session(
+-        state: &Arc<AppState>,
+-    ) -> (RequestSession, Arc<UpstreamRt>) {
++    fn ws_session(state: &Arc<AppState>) -> (RequestSession, Arc<UpstreamRt>) {
+         let rt = state.runtime.load();
+         let up_rt = rt.upstreams["u"].clone();
+         drop(rt);
+@@ -450,12 +453,9 @@ mod tests {
+     }
+ 
+     async fn body_text(resp: &mut Response) -> String {
+-        let bytes = axum::body::to_bytes(
+-            std::mem::take(resp.body_mut()),
+-            usize::MAX,
+-        )
+-        .await
+-        .unwrap();
++        let bytes = axum::body::to_bytes(std::mem::take(resp.body_mut()), usize::MAX)
++            .await
++            .unwrap();
+         String::from_utf8_lossy(&bytes).to_string()
+     }
+ 
+diff --git a/plugins/vllm-kv-scheduler/src/choice.rs b/plugins/vllm-kv-scheduler/src/choice.rs
+index 229f58d..36432b2 100644
+--- a/plugins/vllm-kv-scheduler/src/choice.rs
++++ b/plugins/vllm-kv-scheduler/src/choice.rs
+@@ -42,6 +42,28 @@ pub fn parse_extract(cfg: &str) -> Option<ExtractRule> {
+     None
+ }
+ 
++/// Parse one or more comma-separated extract rules (`body:cache_salt,body:prompt_cache_key`).
++/// Bare field names after a `body:` rule inherit the `body:` prefix.
++pub fn parse_extract_list(cfg: &str) -> Vec<ExtractRule> {
++    let mut out = Vec::new();
++    let mut saw_body = false;
++    for raw in cfg.split(',') {
++        let part = raw.trim();
++        if part.is_empty() {
++            continue;
++        }
++        if let Some(rule) = parse_extract(part) {
++            if matches!(rule, ExtractRule::BodyField(_)) {
++                saw_body = true;
++            }
++            out.push(rule);
++        } else if saw_body && !part.contains(':') {
++            out.push(ExtractRule::BodyField(String::from(part)));
++        }
++    }
++    out
++}
++
+ /// Extract the first JSON string value whose key is exactly `"<field>"`.
+ ///
+ /// Scanning is textual, not tree-aware: the first occurrence of the
+diff --git a/plugins/vllm-kv-scheduler/src/lib.rs b/plugins/vllm-kv-scheduler/src/lib.rs
+index 1ad50cd..602da8e 100644
+--- a/plugins/vllm-kv-scheduler/src/lib.rs
++++ b/plugins/vllm-kv-scheduler/src/lib.rs
+@@ -73,29 +73,40 @@ openrusty_sdk::dispatch! {
+     log => on_log,
+ }
+ 
+-/// Extract the task key from the request per the `extract` setting.
++/// Extract the task key from `extract` (plus optional `extract_fallbacks`, e.g.
++/// `body:prompt_cache_key,body:session_id` when `extract = "body:cache_salt"`).
+ fn task_key() -> Option<String> {
+-    let rule = choice::parse_extract(&host::cfg("extract")?)?;
+-    match rule {
+-        ExtractRule::QueryParam(param) => {
+-            let query = host::req_meta_str("query")?;
+-            url::query_param(&query, &param)
+-        }
+-        ExtractRule::PathSegment(n) => {
+-            let path = host::req_meta_str("path")?;
+-            url::path_segment(&path, n)
+-        }
+-        ExtractRule::BodyField(field) => {
+-            let body = host::req_body()?;
+-            let raw = choice::json_string_field(&body, &field)?;
+-            let s = String::from_utf8_lossy(&raw).into_owned();
+-            let s = s.trim();
+-            if s.is_empty() {
+-                return None;
+-            }
+-            Some(String::from(s))
++    let primary = host::cfg("extract")?;
++    let mut rules = choice::parse_extract_list(&primary);
++    if let Some(fb) = host::cfg("extract_fallbacks") {
++        rules.extend(choice::parse_extract_list(&fb));
++    }
++    if rules.is_empty() {
++        return None;
++    }
++    let body_cache = rules
++        .iter()
++        .any(|r| matches!(r, ExtractRule::BodyField(_)))
++        .then(host::req_body)
++        .flatten();
++    for rule in rules {
++        let found = match rule {
++            ExtractRule::QueryParam(param) => host::req_meta_str("query")
++                .and_then(|q| url::query_param(&q, &param)),
++            ExtractRule::PathSegment(n) => host::req_meta_str("path")
++                .and_then(|p| url::path_segment(&p, n)),
++            ExtractRule::BodyField(field) => body_cache.as_deref().and_then(|body| {
++                let raw = choice::json_string_field(body, &field)?;
++                let s = String::from_utf8_lossy(&raw).into_owned();
++                let t = s.trim();
++                (!t.is_empty()).then(|| String::from(t))
++            }),
++        };
++        if found.is_some() {
++            return found;
+         }
+     }
++    None
+ }
+ 
+ /// Resolve a live affinity record to a healthy peer index, if any.

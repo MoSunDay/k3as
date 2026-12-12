@@ -43,6 +43,7 @@ mod gate;
 mod gateway;
 mod gateway_config;
 mod ingress;
+pub mod ingress_policy;
 mod ingress_watch;
 pub mod llm_gateway;
 pub mod llm_http_watch;

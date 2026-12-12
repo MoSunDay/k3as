@@ -10,6 +10,8 @@
 //! wildcard (`*.bar`); paths are `Prefix` (element-wise), `Exact`, or
 //! `ImplementationSpecific` (treated as `Prefix` for v1).
 
+use crate::ingress_policy::{internal_rule_host, RoutePolicy};
+
 /// A compiled upstream reference: the Service to forward to + which port.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UpstreamRef {
@@ -164,6 +166,20 @@ pub struct RouteRule {
     pub upstream: UpstreamRef,
     /// Human-readable origin (e.g. `ingress/<ns>/<name>`) for tracing.
     pub origin: String,
+    /// Annotation-driven gateway policy (strip-prefix, response headers, deny paths, timeout).
+    pub policy: RoutePolicy,
+}
+
+impl RouteRule {
+    /// Internal openrusty host route when URI prefix stripping is enabled (TODO 05-3).
+    pub fn internal_host(&self) -> Option<String> {
+        let prefix = self.policy.strip_prefix.as_deref()?;
+        let key = format!(
+            "{:?}|{:?}|{}|{}|{}",
+            self.host, self.path, self.upstream.service, prefix, self.policy.timeout_ms
+        );
+        Some(internal_rule_host(&key))
+    }
 }
 
 /// A specificity rank used to order rules (higher wins on ties).
@@ -298,12 +314,14 @@ mod tests {
             path: PathMatcher::new("Prefix", "/"),
             upstream: UpstreamRef::port("catch", 80),
             origin: "default".into(),
+            policy: RoutePolicy::default(),
         });
         t.push(RouteRule {
             host: HostMatcher::Exact("api.io".into()),
             path: PathMatcher::new("Exact", "/v1/health"),
             upstream: UpstreamRef::port("health", 80),
             origin: "exact".into(),
+            policy: RoutePolicy::default(),
         });
         let t = t.finalise();
         let r = t.lookup("api.io", "/v1/health").unwrap();

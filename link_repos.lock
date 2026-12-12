@@ -50,8 +50,8 @@
 name = "openrusty"
 url  = "https://github.com/MoSunDay/openrusty.git"
 sha  = "4180ad39832c911b16297d6083823bde5903d60c"
-patch = "scripts/patches/openrusty-vllm-kv-scheduler-extract.patch"
-patch_marker = "plugins/vllm-kv-scheduler/.extract-fallback-patch"
+patch = "scripts/patches/openrusty-k3as-router.patch"
+patch_marker = "plugins/vllm-kv-scheduler/.k3as-router-patch"
 
 [[repo]]
 name = "rdb"
