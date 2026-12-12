@@ -58,14 +58,28 @@ pub(crate) enum LlmRecreateHold {
     },
 }
 
-/// Deterministic FNV-1a 64-bit hex fingerprint of the runtime-shaping fields
-/// (`engine`, `gpu`, `models`, `runtime`, `serve.port`).
+/// Deterministic FNV-1a 64-bit hex fingerprint of process-shaping fields
+/// (`engine`, `gpu`, `models` minus `default`, `runtime` minus `defaultModel`,
+/// `serve.port`). Hot-swappable active-model selectors are stripped so
+/// declarative Host-RAM<->GPU swaps never trigger a recreate teardown hold.
 pub(crate) fn llm_runtime_fingerprint(llm: &Value) -> String {
+    let mut models = llm.pointer("/spec/models").cloned().unwrap_or(Value::Null);
+    if let Some(arr) = models.as_array_mut() {
+        for m in arr {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("default");
+            }
+        }
+    }
+    let mut runtime = llm.pointer("/spec/runtime").cloned().unwrap_or(Value::Null);
+    if let Some(obj) = runtime.as_object_mut() {
+        obj.remove("defaultModel");
+    }
     let canonical = json!({
         "engine": llm.pointer("/spec/engine").unwrap_or(&Value::Null),
         "gpu": llm.pointer("/spec/gpu").unwrap_or(&Value::Null),
-        "models": llm.pointer("/spec/models").unwrap_or(&Value::Null),
-        "runtime": llm.pointer("/spec/runtime").unwrap_or(&Value::Null),
+        "models": models,
+        "runtime": runtime,
         "port": llm.pointer("/spec/serve/port").unwrap_or(&Value::Null),
     });
     fnv1a64_hex(&canonical.to_string())
@@ -279,4 +293,42 @@ fn annotation<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_object)
         .and_then(|m| m.get(key))
         .and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod hotswap_fp_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hotswap_default_model_keeps_runtime_fingerprint_stable() {
+        let base = json!({
+            "spec": {
+                "engine": "orlm",
+                "gpu": { "count": 2 },
+                "models": [
+                    { "alias": "qwen4", "path": "/opt/models/qwen4", "default": true },
+                    { "alias": "coder", "path": "/opt/models/coder", "default": false }
+                ],
+                "runtime": { "keepInRam": true, "defaultModel": "qwen4" },
+                "serve": { "port": 9001 }
+            }
+        });
+        let mut swapped = base.clone();
+        swapped["spec"]["runtime"]["defaultModel"] = json!("coder");
+        swapped["spec"]["models"][0]["default"] = json!(false);
+        swapped["spec"]["models"][1]["default"] = json!(true);
+        assert_eq!(
+            llm_runtime_fingerprint(&base),
+            llm_runtime_fingerprint(&swapped),
+            "hot-swap active-model edits must not trigger recreate teardown hold"
+        );
+        let mut real_change = base.clone();
+        real_change["spec"]["runtime"]["maxBatch"] = json!(4);
+        assert_ne!(
+            llm_runtime_fingerprint(&base),
+            llm_runtime_fingerprint(&real_change),
+            "process-shaping runtime edits must still change fingerprint"
+        );
+    }
 }

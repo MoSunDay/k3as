@@ -71,6 +71,7 @@ pub mod llms;
 pub mod llms_compile;
 pub mod llms_engine;
 pub mod llms_exec;
+pub mod llms_metrics;
 pub mod llms_probe;
 pub mod llms_spec;
 pub mod log_retention;

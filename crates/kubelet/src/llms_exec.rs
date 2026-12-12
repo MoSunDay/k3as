@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::llm::{
-    LlmCondition, LlmMetrics, LlmStatus, PHASE_DEGRADED, PHASE_FAILED, PHASE_LOADING,
-    PHASE_PENDING, PHASE_READY, PHASE_SWAPPING, PHASE_WARMUP,
+    LlmCondition, LlmStatus, PHASE_DEGRADED, PHASE_FAILED, PHASE_LOADING, PHASE_PENDING,
+    PHASE_READY, PHASE_SWAPPING, PHASE_TERMINATING, PHASE_WARMUP,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -26,7 +26,11 @@ use crate::llms_compile::{compile_orlm_argv, isolated_spill_dir};
 use crate::llms_engine::{
     is_engine_container_running, start_via_engine, stop_via_engine, EngineLaunch,
 };
-use crate::llms_probe::{probe_local_orlm, LlmHealthVerdict};
+use crate::llms_metrics::{
+    call_orlm_model_admin, plan_hotswap_actions, should_publish_status, HotSwapAction,
+    LlmHotSwapDesired,
+};
+use crate::llms_probe::{probe_inflight_requests, probe_local_orlm, LlmHealthVerdict};
 use crate::llms_spec::{
     build_status_put_body, effective_serve_port, llm_status_path, remove_pid_file,
     requested_gpu_count, send_sigterm, write_pid_file, LlmRecord,
@@ -51,6 +55,14 @@ pub struct LlmRunnerConfig {
     pub stop_grace: Duration,
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
+    /// Minimum interval between metrics-only `/status` PUT writes (TODO 04-4).
+    pub metrics_debounce: Duration,
+    /// Timeout for one ORLM `POST /v1/models/{load,unload}` hot-swap call.
+    pub hotswap_timeout: Duration,
+    /// Maximum graceful drain wait after setting `phase=Terminating` before `SIGTERM`.
+    pub drain_timeout: Duration,
+    /// Poll interval while waiting for `orlm_requests_inflight == 0` during drain.
+    pub drain_poll: Duration,
     pub backend: Option<Arc<dyn CriBackend>>,
 }
 
@@ -81,6 +93,10 @@ impl LlmRunnerConfig {
             stop_grace: Duration::from_secs(10),
             retry_base_delay: Duration::from_secs(2),
             retry_max_delay: Duration::from_secs(60),
+            metrics_debounce: Duration::from_secs(10),
+            hotswap_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(15),
+            drain_poll: Duration::from_millis(250),
             backend: None,
         }
     }
@@ -222,6 +238,7 @@ pub async fn run_llm_attempt(
     gpu: &GpuHandle,
     rec: &LlmRecord,
     mut cancel_rx: watch::Receiver<bool>,
+    mut hotswap_rx: watch::Receiver<LlmHotSwapDesired>,
 ) -> AttemptOutcome {
     if !*cancel_rx.borrow() {
         return AttemptOutcome::StoppedCleanly;
@@ -363,9 +380,13 @@ pub async fn run_llm_attempt(
         }
     }
 
-    // 4. Supervise clone3 container / subprocess + probe state machine.
+    // 4. Supervise clone3 container / subprocess + probe + metrics debounce +
+    //    zero-restart hot-swap + graceful Terminating drain (TODO 04-4).
     let started_at = Instant::now();
     let mut ready_once = false;
+    let mut last_written_status = status.clone();
+    let mut last_status_write = Instant::now();
+    let declared_aliases: Vec<String> = rec.spec.models.iter().map(|m| m.alias.clone()).collect();
     let first_delay = cfg.probe_interval.min(Duration::from_millis(250));
     let mut tick = tokio::time::interval_at(
         tokio::time::Instant::now() + first_delay,
@@ -377,6 +398,9 @@ pub async fn run_llm_attempt(
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_err() || !*cancel_rx.borrow() {
+                    if ready_once {
+                        drain_before_shutdown(cfg, client, rec, port, &mut status).await;
+                    }
                     if let (Some(b), Some(l)) = (&cfg.backend, &engine_launch) {
                         stop_via_engine(b, l).await;
                     }
@@ -384,6 +408,17 @@ pub async fn run_llm_attempt(
                         stop_child(c, cfg.stop_grace).await;
                     }
                     break (AttemptOutcome::StoppedCleanly, "cancelled", None);
+                }
+            }
+            hs_changed = hotswap_rx.changed() => {
+                if hs_changed.is_ok() && ready_once {
+                    let desired_hs = hotswap_rx.borrow().clone();
+                    let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
+                    if !actions.is_empty() {
+                        execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
+                        last_written_status = status.clone();
+                        last_status_write = Instant::now();
+                    }
                 }
             }
             wait_res = async {
@@ -407,7 +442,6 @@ pub async fn run_llm_attempt(
                     }
                 }
                 let snap = probe_local_orlm(port, cfg.probe_timeout).await;
-                let prev = status.clone();
                 match snap.verdict {
                     LlmHealthVerdict::Loading if !ready_once => {
                         status.phase = PHASE_LOADING.to_string();
@@ -418,13 +452,13 @@ pub async fn run_llm_attempt(
                         status.phase = PHASE_WARMUP.to_string();
                         status.conditions = make_cond("False", "Warmup", "Warming up CUDA graphs");
                     }
-                    LlmHealthVerdict::Ready { max_context_tokens } => {
+                    LlmHealthVerdict::Ready { .. } => {
                         ready_once = true;
                         status.phase = PHASE_READY.to_string();
                         status.loaded_models = snap.loaded_models;
                         status.resident_models = snap.resident_models;
-                        if let Some(ctx) = max_context_tokens {
-                            status.metrics.get_or_insert_with(LlmMetrics::default).max_context_tokens = Some(ctx);
+                        if snap.metrics.is_some() {
+                            status.metrics = snap.metrics;
                         }
                         status.conditions = make_cond("True", "Serving", "ORLM inference server ready");
                     }
@@ -432,6 +466,9 @@ pub async fn run_llm_attempt(
                         status.phase = PHASE_SWAPPING.to_string();
                         status.loaded_models = snap.loaded_models;
                         status.resident_models = snap.resident_models;
+                        if snap.metrics.is_some() {
+                            status.metrics = snap.metrics;
+                        }
                         status.conditions = make_cond("False", "Swapping", "Hot-swapping GPU model");
                     }
                     LlmHealthVerdict::Unhealthy(err) => {
@@ -449,13 +486,28 @@ pub async fn run_llm_attempt(
                         }
                     }
                 }
-                if status != prev {
+                if should_publish_status(
+                    &last_written_status,
+                    &status,
+                    last_status_write.elapsed(),
+                    cfg.metrics_debounce,
+                ) {
                     write_status(client, rec, &status).await;
+                    last_written_status = status.clone();
+                    last_status_write = Instant::now();
+                }
+                if ready_once && status.phase == PHASE_READY {
+                    let desired_hs = hotswap_rx.borrow().clone();
+                    let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
+                    if !actions.is_empty() {
+                        execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
+                        last_written_status = status.clone();
+                        last_status_write = Instant::now();
+                    }
                 }
             }
         }
     };
-
     // 5. Guaranteed teardown & GPU ledger release BEFORE SlotGuard drops.
     remove_pid_file(&cfg.data_dir, &rec.uid);
     release_gpus(gpu, &rec.uid, release_reason);
@@ -476,4 +528,113 @@ pub async fn run_llm_attempt(
         write_status(client, rec, &status).await;
     }
     outcome
+}
+
+/// Execute declarative `POST /v1/models/{unload,load}` actions in-place
+/// without restarting the ORLM process or discarding `salt_context` sessions.
+async fn execute_hotswap(
+    cfg: &LlmRunnerConfig,
+    client: &Arc<HttpJson>,
+    rec: &LlmRecord,
+    port: u16,
+    actions: &[HotSwapAction],
+    status: &mut LlmStatus,
+) {
+    let summary: Vec<String> = actions
+        .iter()
+        .map(|a| match a {
+            HotSwapAction::Unload(m) => format!("unload:{m}"),
+            HotSwapAction::Load(m) => format!("load:{m}"),
+        })
+        .collect();
+    status.phase = PHASE_SWAPPING.to_string();
+    status.conditions = make_cond(
+        "False",
+        "Swapping",
+        &format!("Hot-swapping GPU models ({})", summary.join(", ")),
+    );
+    write_status(client, rec, status).await;
+
+    for action in actions {
+        match call_orlm_model_admin(port, action, cfg.hotswap_timeout).await {
+            Ok(reply) => {
+                tracing::info!(
+                    target: "init-pro",
+                    llm = %rec.key,
+                    model = %reply.model,
+                    status = %reply.status,
+                    switch_ms = ?reply.switch_ms,
+                    evicted_salt_contexts = ?reply.evicted_salt_contexts,
+                    "kubelet::llms: hot-swap admin action succeeded"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "init-pro",
+                    llm = %rec.key,
+                    error = %err,
+                    "kubelet::llms: hot-swap admin action failed"
+                );
+                status.phase = PHASE_DEGRADED.to_string();
+                status.conditions = make_cond("False", "HotSwapFailed", &err);
+                write_status(client, rec, status).await;
+                return;
+            }
+        }
+    }
+
+    let snap = probe_local_orlm(port, cfg.probe_timeout).await;
+    if matches!(snap.verdict, LlmHealthVerdict::Ready { .. }) {
+        status.phase = PHASE_READY.to_string();
+        status.loaded_models = snap.loaded_models;
+        status.resident_models = snap.resident_models;
+        if snap.metrics.is_some() {
+            status.metrics = snap.metrics;
+        }
+        status.conditions = make_cond("True", "Serving", "ORLM hot-swap complete");
+        write_status(client, rec, status).await;
+    }
+}
+
+/// Graceful shutdown drain: transition `status.phase` to `Terminating` first
+/// so Router stops sending new requests, then wait for `orlm_requests_inflight`
+/// to reach 0 (bounded by `cfg.drain_timeout`) before delivering `SIGTERM`.
+async fn drain_before_shutdown(
+    cfg: &LlmRunnerConfig,
+    client: &Arc<HttpJson>,
+    rec: &LlmRecord,
+    port: u16,
+    status: &mut LlmStatus,
+) {
+    status.phase = PHASE_TERMINATING.to_string();
+    status.conditions = make_cond(
+        "False",
+        "Terminating",
+        "Draining inflight inference requests before SIGTERM",
+    );
+    write_status(client, rec, status).await;
+
+    if cfg.drain_timeout.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + cfg.drain_timeout;
+    let poll = cfg.drain_poll.max(Duration::from_millis(20));
+    tokio::time::sleep(poll.min(Duration::from_millis(100))).await;
+    loop {
+        match probe_inflight_requests(port, cfg.probe_timeout).await {
+            Some(0) | None => return,
+            Some(inflight) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        target: "init-pro",
+                        llm = %rec.key,
+                        inflight,
+                        "kubelet::llms: drain timeout reached; proceeding with SIGTERM"
+                    );
+                    return;
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+    }
 }

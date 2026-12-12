@@ -40,6 +40,7 @@ pub const PHASE_WARMUP: &str = "Warmup";
 pub const PHASE_READY: &str = "Ready";
 pub const PHASE_SWAPPING: &str = "Swapping";
 pub const PHASE_DEGRADED: &str = "Degraded";
+pub const PHASE_TERMINATING: &str = "Terminating";
 pub const PHASE_FAILED: &str = "Failed";
 
 fn default_engine() -> String {
@@ -193,6 +194,9 @@ pub struct LlmRuntimeSpec {
     pub keep_in_ram: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pin_model_weights: bool,
+    /// Declarative active/default model alias for zero-restart Host-RAM<->GPU hot-swap (TODO 04-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
 }
 
 /// Network exposure & built-in `openrusty` Router integration settings.
@@ -255,9 +259,21 @@ pub struct LlmMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_inflight: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_usage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt_hit_ratio_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_swaps_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_contexts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_model_sessions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_switch_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_used_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

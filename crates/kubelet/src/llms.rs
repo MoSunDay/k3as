@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::agents::{cancel_slot, Killers, SlotGuard};
@@ -27,6 +27,7 @@ use crate::gpu::lease::OwnerKind;
 use crate::gpu::{self, GpuHandle};
 use crate::http::HttpJson;
 use crate::llms_exec::{run_llm_attempt, AttemptOutcome, LlmRunnerConfig};
+use crate::llms_metrics::LlmHotSwapDesired;
 use crate::llms_spec::{is_bound_to_node, parse_llm_record, sweep_orphan_llm_pids, LlmRecord};
 use crate::watch_backoff::{log_watch_pause, watch_pause};
 
@@ -38,6 +39,20 @@ type DesiredMap = Arc<Mutex<BTreeMap<String, LlmRecord>>>;
 /// Tracks the running spec fingerprint per key so spec edits trigger cancel +
 /// sequential restart without overlapping GPU leases.
 type ActiveFingerprints = Arc<Mutex<BTreeMap<String, (String, String)>>>;
+type HotSwapSenders = Arc<Mutex<BTreeMap<String, watch::Sender<LlmHotSwapDesired>>>>;
+
+async fn notify_hotswap(senders: &HotSwapSenders, key: &str, desired: &LlmHotSwapDesired) {
+    if let Some(tx) = senders.lock().await.get(key) {
+        tx.send_if_modified(|cur| {
+            if cur != desired {
+                *cur = desired.clone();
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
 
 /// Per-key exponential failure backoff state.
 #[derive(Clone, Debug)]
@@ -88,6 +103,7 @@ pub fn spawn_llm_runner(
     let synced = Arc::new(AtomicBool::new(false));
     let killers: Killers = Arc::new(Mutex::new(BTreeMap::new()));
     let active_fps: ActiveFingerprints = Arc::new(Mutex::new(BTreeMap::new()));
+    let hotswap_senders: HotSwapSenders = Arc::new(Mutex::new(BTreeMap::new()));
     let backoffs: BackoffMap = Arc::new(Mutex::new(BTreeMap::new()));
 
     tracing::info!(
@@ -104,14 +120,25 @@ pub fn spawn_llm_runner(
             synced.clone(),
             killers.clone(),
             active_fps.clone(),
+            hotswap_senders.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(llm_run_task(
-            client, cfg, gpu, desired, synced, killers, active_fps, backoffs, shutdown,
+            client,
+            cfg,
+            gpu,
+            desired,
+            synced,
+            killers,
+            active_fps,
+            hotswap_senders,
+            backoffs,
+            shutdown,
         )),
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn llm_watch_task(
     client: Arc<HttpJson>,
     node_name: String,
@@ -119,6 +146,7 @@ async fn llm_watch_task(
     synced: Arc<AtomicBool>,
     killers: Killers,
     active_fps: ActiveFingerprints,
+    hotswap_senders: HotSwapSenders,
     shutdown: infra::Shutdown,
 ) {
     let mut attempt: u32 = 0;
@@ -127,7 +155,16 @@ async fn llm_watch_task(
             return;
         }
         let cycle_start = Instant::now();
-        let rv = match list_llms(&client, &node_name, &desired, &killers, &active_fps).await {
+        let rv = match list_llms(
+            &client,
+            &node_name,
+            &desired,
+            &killers,
+            &active_fps,
+            &hotswap_senders,
+        )
+        .await
+        {
             Ok(rv) => {
                 synced.store(true, Ordering::Release);
                 attempt = 0;
@@ -176,7 +213,15 @@ async fn llm_watch_task(
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            apply_watch_event(&ev, &node_name, &desired, &killers, &active_fps).await;
+            apply_watch_event(
+                &ev,
+                &node_name,
+                &desired,
+                &killers,
+                &active_fps,
+                &hotswap_senders,
+            )
+            .await;
         }
     }
 }
@@ -187,6 +232,7 @@ async fn list_llms(
     desired: &DesiredMap,
     killers: &Killers,
     active_fps: &ActiveFingerprints,
+    hotswap_senders: &HotSwapSenders,
 ) -> Result<String, String> {
     let (code, body) = client
         .get_json(LLMS_PATH)
@@ -211,12 +257,20 @@ async fn list_llms(
         }
     }
     let to_cancel = diff_cancellations(&next_map, active_fps).await;
+    let hotswaps: Vec<(String, LlmHotSwapDesired)> = next_map
+        .iter()
+        .filter(|(k, r)| !r.deleting && !r.teardown_hold_active && !to_cancel.contains(*k))
+        .map(|(k, r)| (k.clone(), r.hotswap.clone()))
+        .collect();
     {
         let mut d = desired.lock().await;
         *d = next_map;
     }
     for key in to_cancel {
         cancel_slot(killers, &key, None, false).await;
+    }
+    for (key, hs) in hotswaps {
+        notify_hotswap(hotswap_senders, &key, &hs).await;
     }
     Ok(rv)
 }
@@ -227,6 +281,7 @@ async fn apply_watch_event(
     desired: &DesiredMap,
     killers: &Killers,
     active_fps: &ActiveFingerprints,
+    hotswap_senders: &HotSwapSenders,
 ) {
     let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(obj) = ev.get("object") else {
@@ -237,6 +292,7 @@ async fn apply_watch_event(
     };
     let key = rec.key.clone();
     let should_keep = ty != "DELETED" && is_bound_to_node(&rec, node_name);
+    let mut live_hotswap: Option<LlmHotSwapDesired> = None;
     let cancel = if !should_keep {
         desired.lock().await.remove(&key);
         true
@@ -248,11 +304,16 @@ async fn apply_watch_event(
                 .map(|(uid, fp)| uid != &rec.uid || fp != &rec.spec_fingerprint)
                 .unwrap_or(false)
         };
+        if !needs_stop {
+            live_hotswap = Some(rec.hotswap.clone());
+        }
         desired.lock().await.insert(key.clone(), rec);
         needs_stop
     };
     if cancel {
         cancel_slot(killers, &key, None, false).await;
+    } else if let Some(hs) = live_hotswap {
+        notify_hotswap(hotswap_senders, &key, &hs).await;
     }
 }
 
@@ -285,6 +346,7 @@ async fn llm_run_task(
     synced: Arc<AtomicBool>,
     killers: Killers,
     active_fps: ActiveFingerprints,
+    hotswap_senders: HotSwapSenders,
     backoffs: BackoffMap,
     shutdown: infra::Shutdown,
 ) {
@@ -298,7 +360,7 @@ async fn llm_run_task(
                 for k in keys {
                     cancel_slot(&killers, &k, None, false).await;
                 }
-                let deadline = Instant::now() + cfg.stop_grace + Duration::from_secs(2);
+                let deadline = Instant::now() + cfg.drain_timeout + cfg.stop_grace + Duration::from_secs(2);
                 while !killers.lock().await.is_empty() && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -353,21 +415,26 @@ async fn llm_run_task(
             let Some((guard, cancel_rx)) =
                 SlotGuard::acquire(Arc::clone(&killers), &rec.key, &rec.uid).await
             else {
+                notify_hotswap(&hotswap_senders, &rec.key, &rec.hotswap).await;
                 continue;
             };
             active_fps.lock().await.insert(
                 rec.key.clone(),
                 (rec.uid.clone(), rec.spec_fingerprint.clone()),
             );
+            let (hs_tx, hs_rx) = watch::channel(rec.hotswap.clone());
+            hotswap_senders.lock().await.insert(rec.key.clone(), hs_tx);
 
             let c = client.clone();
             let cfg_c = cfg.clone();
             let gpu_c = gpu.clone();
             let fps_c = active_fps.clone();
+            let hs_c = hotswap_senders.clone();
             let bo_c = backoffs.clone();
             tokio::spawn(async move {
-                let outcome = run_llm_attempt(&cfg_c, &c, &gpu_c, &rec, cancel_rx).await;
+                let outcome = run_llm_attempt(&cfg_c, &c, &gpu_c, &rec, cancel_rx, hs_rx).await;
                 fps_c.lock().await.remove(&rec.key);
+                hs_c.lock().await.remove(&rec.key);
                 match outcome {
                     AttemptOutcome::StoppedCleanly => {
                         bo_c.lock().await.remove(&rec.key);

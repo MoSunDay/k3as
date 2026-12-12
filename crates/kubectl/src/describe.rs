@@ -171,6 +171,31 @@ fn render_describe_llm(item: &Value) -> String {
 
     append_string_list(&mut out, "Loaded Models", &status["loadedModels"]);
     append_string_list(&mut out, "Resident Models", &status["residentModels"]);
+    if let Some(m) = status["metrics"].as_object() {
+        let _ = writeln!(out, "Metrics:");
+        if let Some(v) = m.get("tokensPerSec").and_then(Value::as_f64) {
+            let _ = writeln!(out, "  Decode Tok/s:   {v:.1}");
+        }
+        if let Some(v) = m
+            .get("activeBatch")
+            .or_else(|| m.get("requestsInflight"))
+            .and_then(Value::as_u64)
+        {
+            let _ = writeln!(out, "  Active Batch:   {v}");
+        }
+        if let Some(v) = m.get("kvCacheUsagePct").and_then(Value::as_f64) {
+            let _ = writeln!(out, "  KV Cache Usage: {v:.1}%");
+        }
+        if let Some(v) = m.get("cacheSaltHitRatioPct").and_then(Value::as_f64) {
+            let _ = writeln!(out, "  Salt Cache Hit: {v:.1}%");
+        }
+        if let Some(v) = m.get("modelSwapsTotal").and_then(Value::as_u64) {
+            let _ = writeln!(out, "  Model Swaps:    {v}");
+        }
+        if let Some(v) = m.get("maxContextTokens").and_then(Value::as_u64) {
+            let _ = writeln!(out, "  Max Context:    {v}");
+        }
+    }
 
     if let Some(conds) = status["conditions"].as_array() {
         if !conds.is_empty() {

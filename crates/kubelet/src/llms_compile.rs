@@ -138,7 +138,14 @@ pub fn compile_orlm_argv(
         args.push("-m".to_string());
         args.push(spec_str);
     }
-    if let Some(def) = default_alias {
+    let effective_default = rec
+        .spec
+        .runtime
+        .default_model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(default_alias);
+    if let Some(def) = effective_default {
         args.push("--default-model".to_string());
         args.push(def.to_string());
     }
