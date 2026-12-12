@@ -52,6 +52,15 @@ pub fn pod_request(pod: &Value, resource: &str) -> f64 {
             }
         }
     }
+    if total == 0.0 {
+        if let Some(q) = pod
+            .pointer(&format!("/spec/resources/requests/{key}"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_quantity)
+        {
+            total += q;
+        }
+    }
     total
 }
 
@@ -83,7 +92,8 @@ pub fn node_requested(info: &NodeInfo, resource: &str) -> f64 {
             .sum();
         pod_sum + llm_sum
     } else {
-        pod_sum
+        let llm_sum: f64 = info.llms.iter().map(|l| pod_request(l, resource)).sum();
+        pod_sum + llm_sum
     }
 }
 

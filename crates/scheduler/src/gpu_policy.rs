@@ -127,6 +127,11 @@ pub fn workload_gpu_request(workload: &Value, resource: &str) -> f64 {
                 return devs.len() as f64;
             }
         }
+        if workload.get("kind").and_then(Value::as_str) == Some("Llm")
+            && workload.pointer("/spec/gpu").is_none()
+        {
+            return 1.0;
+        }
     }
     let key = escape_pointer_token(resource);
     workload

@@ -38,7 +38,8 @@ use crate::cycle::schedule_one;
 use crate::extender::{ExtenderConfig, ExtenderSet};
 use crate::gpu_policy::GpuScoringStrategy;
 use crate::plugin::{
-    default_filters, is_agent_pending, is_pending, is_terminal, scheduler_scores, Filter, Score,
+    default_filters, is_agent_pending, is_llm_pending, is_pending, is_terminal, scheduler_scores,
+    Filter, Score,
 };
 
 /// Default scheduler name (`spec.schedulerName` values we claim).
@@ -51,6 +52,8 @@ const WORKERS: usize = 2;
 /// Dedicated agent workers (TODO A4): one is plenty — agents arrive at a
 /// far lower rate than pods and share the same snapshot-building cycle.
 const AGENT_WORKERS: usize = 1;
+/// Dedicated Llm workers (TODO 03-3): mirror agent workers over the llm queue.
+const LLM_WORKERS: usize = 1;
 
 /// Runtime configuration.
 #[derive(Debug, Clone)]
@@ -151,6 +154,7 @@ impl SchedulerManager {
             let caches = Arc::new(Caches::new());
             let queue = Arc::new(WorkQueue::new());
             let agent_queue = Arc::new(WorkQueue::new());
+            let llm_queue = Arc::new(WorkQueue::new());
             let extenders = match ExtenderSet::from_configs(&cfg.extenders) {
                 Ok(set) => Arc::new(set),
                 Err(e) => {
@@ -178,6 +182,7 @@ impl SchedulerManager {
                     &caches,
                     &queue,
                     &agent_queue,
+                    &llm_queue,
                     &extenders,
                     stop.clone(),
                 );
@@ -237,6 +242,19 @@ fn enqueue_pending_agents(agents: &ObjectStore, queue: &WorkQueue, scheduler_nam
     }
 }
 
+/// Pending-Llm keys from a cache snapshot (TODO 03-3) — node/pod/llm release
+/// fan-out and 30s backstop sweep into the dedicated Llm queue.
+fn enqueue_pending_llms(llms: &ObjectStore, queue: &WorkQueue, scheduler_name: &str) {
+    for l in llms.list(None) {
+        if is_llm_pending(&l, scheduler_name) {
+            if let Some(name) = object::name(&l) {
+                let ns = object::namespace(&l).unwrap_or("default");
+                queue.add(format!("{ns}/{name}"));
+            }
+        }
+    }
+}
+
 /// Informer caches shared across leadership terms (one per object kind).
 pub struct Caches {
     pub pods: Arc<ObjectStore>,
@@ -245,6 +263,8 @@ pub struct Caches {
     /// `init-pro.io/v1 Agent` objects (TODO A4) — scheduled through the SAME
     /// filter/score/binding loop as pods via a dedicated queue + worker.
     pub agents: Arc<ObjectStore>,
+    /// `init-pro.io/v1 Llm` inference workloads (TODO 03-3).
+    pub llms: Arc<ObjectStore>,
 }
 
 impl Default for Caches {
@@ -260,6 +280,7 @@ impl Caches {
             nodes: Arc::new(ObjectStore::new()),
             pvcs: Arc::new(ObjectStore::new()),
             agents: Arc::new(ObjectStore::new()),
+            llms: Arc::new(ObjectStore::new()),
         }
     }
 }
@@ -272,6 +293,7 @@ fn spawn_set(
     caches: &Arc<Caches>,
     queue: &Arc<WorkQueue>,
     agent_queue: &Arc<WorkQueue>,
+    llm_queue: &Arc<WorkQueue>,
     extenders: &Arc<ExtenderSet>,
     stop: Stop,
 ) -> Vec<JoinHandle<()>> {
@@ -280,6 +302,7 @@ fn spawn_set(
         nodes,
         pvcs,
         agents,
+        llms,
     } = &**caches;
     let scheduler_name = cfg.scheduler_name().to_string();
     let gpu_scoring = cfg.gpu_scoring;
@@ -287,16 +310,20 @@ fn spawn_set(
     // Pod events -> enqueue when pending; on deletion or terminal transition,
     // immediately wake waiting pods so freed GPU/CPU capacity reschedules promptly.
     let q = queue.clone();
+    let lq = llm_queue.clone();
     let pods_for_pods = pods.clone();
+    let llms_for_pods = llms.clone();
     let gate = scheduler_name.clone();
     let pod_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
         if matches!(ev, WatchEvent::Delete { .. }) {
             enqueue_pending(&pods_for_pods, &q, &gate);
+            enqueue_pending_llms(&llms_for_pods, &lq, &gate);
             return;
         }
         let Some(obj) = event_object(ev) else { return };
         if is_terminal(&obj) {
             enqueue_pending(&pods_for_pods, &q, &gate);
+            enqueue_pending_llms(&llms_for_pods, &lq, &gate);
         } else if is_pending(&obj, &gate) {
             if let Some(k) = event_object_key(ev) {
                 q.add(k);
@@ -318,12 +345,39 @@ fn spawn_set(
         }
     });
 
-    // Node events (Put only) -> retry every pending pod AND every pending
-    // agent: capacity changed for both workloads (TODO A4).
+    // Llm events (TODO 03-3): enqueue when pending; on deletion or terminal
+    // transition, immediately wake BOTH pending Pods and pending Llms so freed
+    // GPU capacity reschedules without waiting for the 30s backstop.
+    let pq = queue.clone();
+    let lq = llm_queue.clone();
+    let pods_for_llms = pods.clone();
+    let llms_for_llms = llms.clone();
+    let gate = scheduler_name.clone();
+    let llm_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
+        if matches!(ev, WatchEvent::Delete { .. }) {
+            enqueue_pending(&pods_for_llms, &pq, &gate);
+            enqueue_pending_llms(&llms_for_llms, &lq, &gate);
+            return;
+        }
+        let Some(obj) = event_object(ev) else { return };
+        if is_terminal(&obj) {
+            enqueue_pending(&pods_for_llms, &pq, &gate);
+            enqueue_pending_llms(&llms_for_llms, &lq, &gate);
+        } else if is_llm_pending(&obj, &gate) {
+            if let Some(k) = event_object_key(ev) {
+                lq.add(k);
+            }
+        }
+    });
+
+    // Node events (Put only) -> retry every pending pod, agent, and Llm:
+    // capacity / GPU inventory changed across all workloads (TODO A4 / 03-3).
     let q = queue.clone();
     let aq = agent_queue.clone();
+    let lq = llm_queue.clone();
     let pods_for_nodes = pods.clone();
     let agents_for_nodes = agents.clone();
+    let llms_for_nodes = llms.clone();
     let gate = scheduler_name.clone();
     let node_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
         if !matches!(ev, WatchEvent::Put(_)) {
@@ -331,6 +385,7 @@ fn spawn_set(
         }
         enqueue_pending(&pods_for_nodes, &q, &gate);
         enqueue_pending_agents(&agents_for_nodes, &aq, &gate);
+        enqueue_pending_llms(&llms_for_nodes, &lq, &gate);
     });
 
     // PVC informer feeds the (v1 passthrough) VolumeBinding snapshot.
@@ -340,6 +395,11 @@ fn spawn_set(
             KeyPrefix::new("init-pro.io", "agents", None),
             agents.clone(),
             agent_handler,
+        ),
+        (
+            KeyPrefix::new("init-pro.io", "llms", None),
+            llms.clone(),
+            llm_handler,
         ),
         (
             KeyPrefix::new("", "nodes", None),
@@ -369,8 +429,10 @@ fn spawn_set(
     {
         let queue = queue.clone();
         let agent_queue = agent_queue.clone();
+        let llm_queue = llm_queue.clone();
         let pods = pods.clone();
         let agents = agents.clone();
+        let llms = llms.clone();
         let gate = scheduler_name.clone();
         let stop = stop.clone();
         handles.push(tokio::spawn(async move {
@@ -381,6 +443,7 @@ fn spawn_set(
                     _ = tick.tick() => {
                         enqueue_pending(&pods, &queue, &gate);
                         enqueue_pending_agents(&agents, &agent_queue, &gate);
+                        enqueue_pending_llms(&llms, &llm_queue, &gate);
                     }
                 }
             }
@@ -393,6 +456,8 @@ fn spawn_set(
         let pods = pods.clone();
         let nodes = nodes.clone();
         let pvcs = pvcs.clone();
+        let agents = agents.clone();
+        let llms = llms.clone();
         let queue = queue.clone();
         let extenders = extenders.clone();
         let stop = stop.clone();
@@ -406,7 +471,7 @@ fn spawn_set(
                     key = queue.next() => {
                         let Some(key) = key else { break };
                         reconcile_key(
-                            &client, &gate, &pods, &nodes, &pvcs, &queue,
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
                             &filters, &scores, Some(extenders.as_ref()), &key,
                         ).await;
                     }
@@ -423,6 +488,7 @@ fn spawn_set(
         let nodes = nodes.clone();
         let pvcs = pvcs.clone();
         let agents = agents.clone();
+        let llms = llms.clone();
         let queue = agent_queue.clone();
         let extenders = extenders.clone();
         let stop = stop.clone();
@@ -436,7 +502,37 @@ fn spawn_set(
                     key = queue.next() => {
                         let Some(key) = key else { break };
                         reconcile_agent_key(
-                            &client, &gate, &pods, &nodes, &pvcs, &agents, &queue,
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
+                            &filters, &scores, Some(extenders.as_ref()), &key,
+                        ).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    // Llm workers (TODO 03-3): dedicated queue over unified Pod+Agent+Llm snapshot.
+    for _ in 0..LLM_WORKERS {
+        let client = client.clone();
+        let pods = pods.clone();
+        let nodes = nodes.clone();
+        let pvcs = pvcs.clone();
+        let agents = agents.clone();
+        let llms = llms.clone();
+        let queue = llm_queue.clone();
+        let extenders = extenders.clone();
+        let stop = stop.clone();
+        let gate = scheduler_name.clone();
+        handles.push(tokio::spawn(async move {
+            let filters: Vec<Box<dyn Filter>> = default_filters();
+            let scores: Vec<Box<dyn Score>> = scheduler_scores(gpu_scoring);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    key = queue.next() => {
+                        let Some(key) = key else { break };
+                        reconcile_llm_key(
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
                             &filters, &scores, Some(extenders.as_ref()), &key,
                         ).await;
                     }
@@ -455,6 +551,8 @@ async fn reconcile_key(
     pods: &Arc<ObjectStore>,
     nodes: &Arc<ObjectStore>,
     pvcs: &Arc<ObjectStore>,
+    agents: &Arc<ObjectStore>,
+    llms: &Arc<ObjectStore>,
     queue: &Arc<WorkQueue>,
     filters: &[Box<dyn Filter>],
     scores: &[Box<dyn Score>],
@@ -472,10 +570,12 @@ async fn reconcile_key(
                 queue.done(key);
                 return; // bound / not ours: drop quietly (no requeue)
             }
-            let snap = crate::plugin::Snapshot::build(
+            let snap = crate::plugin::Snapshot::build_with_workloads(
                 &pods.list(None),
                 &nodes.list(None),
                 &pvcs.list(None),
+                &agents.list(None),
+                &llms.list(None),
             );
             match schedule_one(&pod, &snap, filters, scores, extenders).await {
                 crate::Outcome {
@@ -517,6 +617,7 @@ async fn reconcile_agent_key(
     nodes: &Arc<ObjectStore>,
     pvcs: &Arc<ObjectStore>,
     agents: &Arc<ObjectStore>,
+    llms: &Arc<ObjectStore>,
     queue: &Arc<WorkQueue>,
     filters: &[Box<dyn Filter>],
     scores: &[Box<dyn Score>],
@@ -534,11 +635,12 @@ async fn reconcile_agent_key(
                 queue.done(key);
                 return; // bound / not ours / terminal: drop quietly
             }
-            let snap = crate::plugin::Snapshot::build_with_agents(
+            let snap = crate::plugin::Snapshot::build_with_workloads(
                 &pods.list(None),
                 &nodes.list(None),
                 &pvcs.list(None),
                 &agents.list(None),
+                &llms.list(None),
             );
             match schedule_one(&agent, &snap, filters, scores, extenders).await {
                 crate::Outcome {
@@ -560,6 +662,67 @@ async fn reconcile_agent_key(
         Err(e) => {
             tracing::warn!(target: "init-pro", agent = %key, error = %e,
                 "agent scheduling attempt failed; rate-limited retry");
+            queue.add_rate_limited(key.to_string());
+            queue.done(key);
+        }
+    }
+}
+
+/// One Llm reconciliation (TODO 03-3): gate -> Pod+Agent+Llm snapshot ->
+/// cycle -> `bind_llm` / `mark_llm_unschedulable` (RV-silent anti-churn).
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_llm_key(
+    client: &Arc<dyn Client>,
+    scheduler_name: &str,
+    pods: &Arc<ObjectStore>,
+    nodes: &Arc<ObjectStore>,
+    pvcs: &Arc<ObjectStore>,
+    agents: &Arc<ObjectStore>,
+    llms: &Arc<ObjectStore>,
+    queue: &Arc<WorkQueue>,
+    filters: &[Box<dyn Filter>],
+    scores: &[Box<dyn Score>],
+    extenders: Option<&ExtenderSet>,
+    key: &str,
+) {
+    let (ns, name) = match key.split_once("/") {
+        Some((ns, name)) => (ns, name),
+        None => ("default", key),
+    };
+    let result = match llms.get(ns, name) {
+        None => Ok(()),
+        Some(llm) => {
+            if !is_llm_pending(&llm, scheduler_name) {
+                queue.done(key);
+                return;
+            }
+            let snap = crate::plugin::Snapshot::build_with_workloads(
+                &pods.list(None),
+                &nodes.list(None),
+                &pvcs.list(None),
+                &agents.list(None),
+                &llms.list(None),
+            );
+            match schedule_one(&llm, &snap, filters, scores, extenders).await {
+                crate::Outcome {
+                    node: Some(node), ..
+                } => bind::bind_llm(client, &llm, &node).await,
+                crate::Outcome { node: None, reason } => {
+                    bind::mark_llm_unschedulable(client, &llm, &reason)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        }
+    };
+    match result {
+        Ok(()) => queue.done(key),
+        Err(e) if e.is_conflict() || e.is_not_found() => {
+            queue.done(key);
+        }
+        Err(e) => {
+            tracing::warn!(target: "init-pro", llm = %key, error = %e,
+                "llm scheduling attempt failed; rate-limited retry");
             queue.add_rate_limited(key.to_string());
             queue.done(key);
         }
