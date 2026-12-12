@@ -61,6 +61,7 @@ mod item_orphan;
 // (build_hop_request / parse_hop_response / call_kubelet) instead of
 // re-implementing it.
 pub mod kubelet_hop;
+pub(crate) mod llm_status;
 pub(crate) mod node_status;
 // T1.2c follow-up: PATCH optimistic-concurrency retry policy (the
 // "merge-patch 并发 409" defect registered in plans/init-pro/plan/01-api.md).

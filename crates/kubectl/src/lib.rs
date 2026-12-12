@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod describe;
 mod discovery;
 #[cfg(test)]
 mod discovery_tests;
@@ -24,6 +25,9 @@ mod exec_cmd;
 mod exec_wire_tests;
 mod http;
 mod kubeconfig;
+mod llm_view;
+#[cfg(test)]
+mod llm_view_tests;
 mod logs;
 #[cfg(test)] // pure follow/parser cases split out of logs.rs (file size limit)
 mod logs_tests;
@@ -115,6 +119,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Some("get") => return run_get(args),
         Some("apply") => return run_apply(args),
         Some("delete") => return run_delete(args),
+        Some("describe") => return run_describe(args),
         // T4.2 Scope C (Q31): pod log + exec over the apiserver relay.
         Some("logs") => return crate::logs::run(args),
         Some("exec") => return crate::exec_cmd::run(args),
@@ -388,6 +393,42 @@ fn run_delete(args: &[String]) -> ExitCode {
     }
 }
 
+/// `kubectl describe (TYPE/NAME | TYPE NAME)` (TODO 03-2).
+fn run_describe(args: &[String]) -> ExitCode {
+    let (flags, (api_version, plural), name) =
+        match parse_verb_flags(args, false, false).and_then(|(flags, positional)| {
+            let (target, name) = resolve_positionals(&positional, true)?;
+            Ok((flags, target, name))
+        }) {
+            Ok(v) => v,
+            Err(msg) => return verb_error(msg),
+        };
+    let Some(name) = name else {
+        return verb_error("resource must be specified as TYPE/NAME or TYPE NAME".to_string());
+    };
+    let http = match connect_transport(&flags.server, flags.server_explicit) {
+        Ok(h) => h,
+        Err(msg) => return verb_error(msg),
+    };
+    let rt = match runtime() {
+        Ok(rt) => rt,
+        Err(msg) => return verb_error(msg),
+    };
+    match rt.block_on(crate::describe::describe(
+        &http,
+        &flags.namespace,
+        api_version,
+        plural,
+        &name,
+    )) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(msg) => verb_error(msg),
+    }
+}
+
 /// `kubectl api-versions` / `kubectl api-resources` (T7.3 optional
 /// enhancement, Q30). Neither takes positional args; only the shared
 /// flags (`--server`, `-n`) apply, so both share one thin runner.
@@ -567,7 +608,7 @@ fn usage() -> String {
         String::new(),
         "v1 surface: rollout status for Deployments (T3.1b, Q21 plain-HTTP transport)".into(),
         "plus argoproj.io/v1alpha1 get/apply/delete (T7.3 Scope A, Q30),".into(),
-        "the init-pro.io/v1 Agent, TrafficSplit, ServicePipeline and Build kinds".into(),
+        "the init-pro.io/v1 Agent, Llm, TrafficSplit, ServicePipeline and Build kinds".into(),
         "for get/apply/delete (T7.1/Q35, T8.2/Q57, T8.3/Q56),".into(),
         "the discovery listing verbs api-versions / api-resources (T7.3, Q30),".into(),
         "and pod logs / exec over the apiserver relay (T4.2 Scope C, Q31).".into(),
@@ -584,7 +625,7 @@ fn usage() -> String {
         String::new(),
         "Target forms: deployment/NAME, deployments/NAME, deploy/NAME (deployment only in v1).".into(),
         "argoproj types: workflow (wf), cronworkflow (cwf, cronwf) — argoproj.io/v1alpha1.".into(),
-        "init-pro types: agent (agents, ag), trafficsplit (trafficsplits, ts),".into(),
+        "init-pro types: agent (agents, ag), llm (llms), trafficsplit (trafficsplits, ts),".into(),
         "servicepipeline (servicepipelines, sp), build (builds, bld) — init-pro.io/v1".into(),
         "(T7.1/Q35, T8.2/Q57, T8.3/Q56).".into(),
         String::new(),

@@ -42,6 +42,8 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 pub(crate) fn resolve_target(kind: &str) -> Result<(&'static str, &'static str), String> {
     match kind.to_ascii_lowercase().as_str() {
         "agent" | "agents" | "ag" => Ok((INITPRO_API_VERSION, "agents")),
+        // TODO 03-2: first-class ORLM inference workload.
+        "llm" | "llms" => Ok((INITPRO_API_VERSION, "llms")),
         // T8.2 (Q57): weighted traffic switching for the entry Service.
         "trafficsplit" | "trafficsplits" | "ts" => Ok((INITPRO_API_VERSION, "trafficsplits")),
         // T8.3 (Q56): per-service CI/CD config + its build records.
@@ -58,6 +60,7 @@ pub(crate) fn resolve_target(kind: &str) -> Result<(&'static str, &'static str),
              workflow (aliases: workflows, wf) and cronworkflow \
              (aliases: cronworkflows, cwf, cronwf) in v1 (T7.3 Scope A); \
              init-pro.io/v1 supports agent (aliases: agents, ag), \
+             llm (aliases: llms), \
              trafficsplit (aliases: trafficsplits, ts), \
              servicepipeline (aliases: servicepipelines, sp) and \
              build (aliases: builds, bld) in v1 (T7.1/Q35, T8.2/Q57, T8.3/Q56)"
@@ -324,6 +327,7 @@ pub(crate) async fn get(
     };
     match output {
         Output::Table if items.is_empty() => Ok(format!("No resources found in {ns} namespace.\n")),
+        Output::Table if plural == "llms" => Ok(crate::llm_view::render_llm_table(&items)),
         Output::Table => Ok(render_table(&items, now_epoch())),
         Output::Json => serde_json::to_string_pretty(&body)
             .map(|s| s + "\n")

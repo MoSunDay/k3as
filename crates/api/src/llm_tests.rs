@@ -74,7 +74,7 @@ fn fully_populated_llm() -> Llm {
                     alias: "qwen4".to_string(),
                     path: "/opt/models/qwen4.gguf".to_string(),
                     gpu_partition: Some("0,1".to_string()),
-                    mtp_draft: Some("/opt/models/qwen4-draft.gguf".to_string()),
+                    mtp_draft: Some(3),
                     precision: Some(PRECISION_BF16.to_string()),
                     default: true,
                 },
@@ -90,7 +90,7 @@ fn fully_populated_llm() -> Llm {
             runtime: LlmRuntimeSpec {
                 adaptive_mtp: true,
                 cuda_graph: true,
-                max_batch: Some(8),
+                max_batch: Some(6),
                 host_ram_gb: Some(24),
                 max_contexts: Some(312_000),
                 spill_dir: Some("/var/lib/orlm/spill".to_string()),
@@ -158,7 +158,7 @@ fn llm_json_round_trip_and_wire_shape_contract() {
         "\"computeArch\": \"sm_70\"",
         "\"deviceIndices\"",
         "\"gpuPartition\": \"0,1\"",
-        "\"mtpDraft\": \"/opt/models/qwen4-draft.gguf\"",
+        "\"mtpDraft\": 3",
         "\"adaptiveMtp\": true",
         "\"cudaGraph\": true",
         "\"exposeViaRouter\": true",
@@ -315,6 +315,34 @@ fn admit_validates_llm_and_rejects_illegal_fields() {
         (
             "bad prefix",
             json!({"spec": {"serve": {"routerPathPrefix": "v1"}, "models": [{"alias": "a", "path": "/m"}]}}),
+        ),
+        (
+            "maxBatch > 6",
+            json!({"spec": {"runtime": {"maxBatch": 7}, "models": [{"alias": "a", "path": "/m"}]}}),
+        ),
+        (
+            "maxBatch == 0",
+            json!({"spec": {"runtime": {"maxBatch": 0}, "models": [{"alias": "a", "path": "/m"}]}}),
+        ),
+        (
+            "mtpDraft > 5",
+            json!({"spec": {"models": [{"alias": "a", "path": "/m", "mtpDraft": 6}]}}),
+        ),
+        (
+            "secret api key in alias",
+            json!({"spec": {"models": [{"alias": "sk-live-secret123", "path": "/m"}]}}),
+        ),
+        (
+            "secret bearer in gpuPartition",
+            json!({"spec": {"models": [{"alias": "a", "path": "/m", "gpuPartition": "Bearer abc123"}]}}),
+        ),
+        (
+            "secret key name in spec",
+            json!({"spec": {"api_key": "hardcoded", "models": [{"alias": "a", "path": "/m"}]}}),
+        ),
+        (
+            "private key in spillDir",
+            json!({"spec": {"runtime": {"spillDir": "/tmp/-----BEGIN PRIVATE KEY-----"}, "models": [{"alias": "a", "path": "/m"}]}}),
         ),
     ];
     for (label, body) in cases {
