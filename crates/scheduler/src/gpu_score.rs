@@ -46,11 +46,10 @@ impl Score for GpuTopologyScore {
         if !req.is_gpu_workload() {
             return 0;
         }
-        let alloc = resources::node_allocatable_strict(&info.node, &req.resource);
+        let (alloc, used) = resources::node_gpu_capacity_and_used(info, &req.resource);
         if alloc <= 0.0 {
             return 0;
         }
-        let used = resources::node_requested(info, &req.resource);
         let want = req.count.max(1) as f64;
         let free_before = (alloc - used).max(0.0);
         let free_after = (free_before - want).max(0.0);

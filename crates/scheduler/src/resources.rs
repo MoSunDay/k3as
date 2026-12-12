@@ -117,6 +117,36 @@ pub fn node_allocatable_strict(node: &Value, resource: &str) -> f64 {
     0.0
 }
 
+/// Effective GPU `(total_capacity, effective_used)` on one node (TODO 02-5).
+/// Kubelet publishes `capacity = total` and `allocatable = total - ledger_used`.
+/// Reading `capacity` as total and taking `max(bound_objects_used, capacity - allocatable)`
+/// prevents double-subtraction on multi-GPU nodes while honoring both freshly
+/// bound workloads before heartbeat and tearing-down ledger holds (GPU4).
+pub fn node_gpu_capacity_and_used(info: &NodeInfo, resource: &str) -> (f64, f64) {
+    let key = escape_pointer_token(resource);
+    let cap = info
+        .node
+        .pointer(&format!("/status/capacity/{key}"))
+        .and_then(Value::as_str)
+        .and_then(parse_quantity);
+    let alloc = info
+        .node
+        .pointer(&format!("/status/allocatable/{key}"))
+        .and_then(Value::as_str)
+        .and_then(parse_quantity);
+    let total = match (cap, alloc) {
+        (Some(c), _) => c,
+        (None, Some(a)) => a,
+        (None, None) => 0.0,
+    };
+    let used_by_objects = node_requested(info, resource);
+    let used_by_ledger = match (cap, alloc) {
+        (Some(c), Some(a)) => (c - a).max(0.0),
+        _ => 0.0,
+    };
+    (total, used_by_objects.max(used_by_ledger))
+}
+
 /// The GPU whole-device fit verdict (T7.2, Q61): `None` fits; otherwise a
 /// kubectl-style rejection reason. Semantics:
 /// - fractional GPU requests (e.g. `500m` of `nvidia.com/gpu`) reject
@@ -136,8 +166,7 @@ pub fn gpu_fit_reason(pod: &Value, info: &NodeInfo) -> Option<String> {
                  supported; whole devices only, Q61)"
             ));
         }
-        let alloc = node_allocatable_strict(&info.node, resource);
-        let used = node_requested(info, resource);
+        let (alloc, used) = node_gpu_capacity_and_used(info, resource);
         if want > alloc - used + f64::EPSILON {
             let free = (alloc - used).max(0.0);
             return Some(format!(

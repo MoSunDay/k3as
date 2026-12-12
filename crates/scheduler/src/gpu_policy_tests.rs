@@ -295,3 +295,27 @@ fn label_fallback_works_when_init_pro_runtime_gpus_absent() {
         .unwrap()
         .starts_with("GpuVramInsufficient"));
 }
+
+#[test]
+fn multi_gpu_kubelet_allocatable_is_not_double_subtracted_and_honors_teardown_hold() {
+    let mut n3 = make_gpu_node("node03", 3, "sm_70", "Tesla V100-SXM2-32GB", 32768);
+    n3["status"]["allocatable"]["nvidia.com/gpu"] = json!("1");
+    let bound_pp2 = Arc::new(gpu_pod("pp2", "2", Some("node03"), json!({})));
+    let info = NodeInfo {
+        node: Arc::new(n3.clone()),
+        pods: vec![bound_pp2.clone()],
+        llms: vec![],
+    };
+    let third = gpu_pod("p3", "1", None, json!({}));
+    assert!(gpu_topology_fit_reason(&third, &info).is_none());
+
+    let mut n3_hold = n3;
+    n3_hold["status"]["allocatable"]["nvidia.com/gpu"] = json!("0");
+    let info_hold = NodeInfo {
+        node: Arc::new(n3_hold),
+        pods: vec![bound_pp2],
+        llms: vec![],
+    };
+    let err = gpu_topology_fit_reason(&third, &info_hold).unwrap();
+    assert!(err.contains("Insufficient nvidia.com/gpu"), "{err}");
+}
