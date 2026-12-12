@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dhzg-web
+  namespace: game-dhzg
+  labels:
+    app: dhzg-web
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dhzg-web
+  template:
+    metadata:
+      labels:
+        app: dhzg-web
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "host"
+        init-pro.io/host-mounts: "/srv/dhzg/client/export/web=/data2/dhzg/client/export/web:ro,/srv/dhzg/client/assets/audio=/data2/dhzg/client/assets/audio:ro,/srv/dhzg/legacy-client/music=/data2/dhzg/legacy-client/music:ro"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: dhzg-web
+          image: "game-static-runtime"
+          command:
+            - /usr/local/bin/k3as-game-static
+            - --listen
+            - "0.0.0.0:18092"
+            - --mount
+            - "/assets/audio=/srv/dhzg/client/assets/audio|public, max-age=86400"
+            - --mount
+            - "/=/srv/dhzg/client/export/web|no-cache"
+            - --allow-symlink-root
+            - /srv/dhzg/legacy-client/music
+          ports:
+            - name: http
+              containerPort: 18092
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18092
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 18092
+            initialDelaySeconds: 5
+            periodSeconds: 15

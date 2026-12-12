@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: dhzg-web
+  namespace: game-dhzg
+  labels:
+    app: dhzg-web
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  type: ClusterIP
+  selector:
+    app: dhzg-web
+  ports:
+    - name: http
+      port: 18092
+      targetPort: 18092
+      protocol: TCP

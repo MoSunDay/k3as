@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: dhzg-server
+  namespace: game-dhzg
+  labels:
+    app: dhzg-server
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  type: ClusterIP
+  selector:
+    app: dhzg-server
+  ports:
+    - name: ws-http
+      port: 8089
+      targetPort: 8889
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dhzg-tcp
+  namespace: game-dhzg
+  labels:
+    app: dhzg-server
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: dhzg-server
+  ports:
+    - name: game-tcp
+      port: 8888
+      targetPort: 8888
+      protocol: TCP

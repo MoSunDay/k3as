@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dhzg-server
+  namespace: game-dhzg
+  labels:
+    app: dhzg-server
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dhzg-server
+  template:
+    metadata:
+      labels:
+        app: dhzg-server
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/dhzg/data=/data2/dhzg/data:ro,/srv/dhzg/config.toml=/data2/dhzg/config.toml:ro,/srv/dhzg/state=/data2/dhzg/db:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: dhzg-server
+          image: "/"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cd /run/dhzg-work
+              ln -sfn /srv/dhzg/data /run/dhzg-work/data
+              sed -e 's|^db_path = .*|db_path = "/srv/dhzg/state/dhzg.db"|' \
+                  -e 's|^data_dir = .*|data_dir = "/srv/dhzg/data"|' \
+                  /srv/dhzg/config.toml > /run/dhzg-work/config.toml
+              trap 'kill -TERM "$CHILD" 2>/dev/null; wait "$CHILD"' TERM INT
+              /usr/local/bin/dhzg-server &
+              CHILD=$!
+              wait "$CHILD"
+          env:
+            - name: RUST_LOG
+              value: "info"
+          ports:
+            - name: game-tcp
+              containerPort: 8888
+              protocol: TCP
+            - name: game-ws
+              containerPort: 8889
+              protocol: TCP
+          volumeMounts:
+            - name: dhzg-work
+              mountPath: /run/dhzg-work
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8889
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8889
+            initialDelaySeconds: 10
+            periodSeconds: 15
+      volumes:
+        - name: dhzg-work
+          emptyDir: {}

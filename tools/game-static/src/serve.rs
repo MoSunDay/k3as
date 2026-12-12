@@ -14,6 +14,9 @@ use axum::response::Response;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+const MAX_GZIP_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct MountRule {
@@ -25,6 +28,7 @@ pub struct MountRule {
 #[derive(Clone, Debug)]
 pub struct StaticConfig {
     pub mounts: Vec<MountRule>,
+    pub allow_symlink_roots: Vec<PathBuf>,
     pub spa_fallback: Option<PathBuf>,
     pub deny_exts_404: Vec<String>,
     pub health_path: String,
@@ -173,7 +177,12 @@ pub async fn handle_request(cfg: &StaticConfig, method: &Method, raw_path: &str,
         candidate = candidate.join("index.html");
     }
     let resolved = match tokio::fs::canonicalize(&candidate).await {
-        Ok(p) if p.starts_with(&mount.root) => p,
+        Ok(p)
+            if p.starts_with(&mount.root)
+                || cfg.allow_symlink_roots.iter().any(|r| p.starts_with(r)) =>
+        {
+            p
+        }
         _ => {
             if mount.prefix == "/" {
                 if let Some(fb) = &cfg.spa_fallback {
@@ -218,11 +227,7 @@ async fn serve_file(path: &Path, cache_control: &str, method: &Method, headers: 
                         if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
                             return plain(StatusCode::INTERNAL_SERVER_ERROR, "seek error\n");
                         }
-                        let mut buf = vec![0u8; len as usize];
-                        if f.read_exact(&mut buf).await.is_err() {
-                            return plain(StatusCode::INTERNAL_SERVER_ERROR, "read error\n");
-                        }
-                        Body::from(buf)
+                        Body::from_stream(ReaderStream::with_capacity(f.take(len), 64 * 1024))
                     };
                     Response::builder()
                         .status(StatusCode::PARTIAL_CONTENT)
@@ -243,7 +248,8 @@ async fn serve_file(path: &Path, cache_control: &str, method: &Method, headers: 
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("gzip"))
         && is_compressible(mime)
-        && total >= 1024;
+        && total >= 1024
+        && total <= MAX_GZIP_BYTES;
 
     if method == Method::HEAD {
         let mut b = Response::builder()
@@ -258,10 +264,10 @@ async fn serve_file(path: &Path, cache_control: &str, method: &Method, headers: 
         return b.body(Body::empty()).unwrap();
     }
 
-    let Ok(bytes) = tokio::fs::read(path).await else {
-        return plain(StatusCode::INTERNAL_SERVER_ERROR, "read error\n");
-    };
     if wants_gzip {
+        let Ok(bytes) = tokio::fs::read(path).await else {
+            return plain(StatusCode::INTERNAL_SERVER_ERROR, "read error\n");
+        };
         match tokio::task::spawn_blocking(move || {
             let mut enc = GzEncoder::new(Vec::new(), Compression::new(5));
             if enc.write_all(&bytes).is_ok() {
@@ -300,12 +306,15 @@ async fn serve_file(path: &Path, cache_control: &str, method: &Method, headers: 
 "),
         }
     }
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "open error\n");
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
         .header(ACCEPT_RANGES, "bytes")
         .header(CONTENT_LENGTH, total.to_string())
         .header(CACHE_CONTROL, cache_control)
-        .body(Body::from(bytes))
+        .body(Body::from_stream(ReaderStream::with_capacity(file, 64 * 1024)))
         .unwrap()
 }

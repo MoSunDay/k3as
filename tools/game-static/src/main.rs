@@ -19,6 +19,7 @@ fn parse_args() -> Result<(SocketAddr, StaticConfig), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut listen = "0.0.0.0:18084".to_string();
     let mut mounts = Vec::new();
+    let mut allow_symlink_roots = Vec::new();
     let mut spa_fallback: Option<PathBuf> = None;
     let mut deny_exts_404 = Vec::new();
     let mut health_path = "/healthz".to_string();
@@ -46,6 +47,14 @@ fn parse_args() -> Result<(SocketAddr, StaticConfig), String> {
                 let root = std::fs::canonicalize(dir_raw)
                     .map_err(|e| format!("cannot canonicalize mount root {dir_raw}: {e}"))?;
                 mounts.push(MountRule { prefix, root, cache_control: cache });
+            }
+            "--allow-symlink-root" => {
+                i += 1;
+                let p = args.get(i).ok_or("--allow-symlink-root requires path")?;
+                allow_symlink_roots.push(
+                    std::fs::canonicalize(p)
+                        .map_err(|e| format!("cannot canonicalize symlink root {p}: {e}"))?,
+                );
             }
             "--spa-fallback" => {
                 i += 1;
@@ -81,6 +90,7 @@ fn parse_args() -> Result<(SocketAddr, StaticConfig), String> {
         addr,
         StaticConfig {
             mounts: sort_mounts(mounts),
+            allow_symlink_roots,
             spa_fallback,
             deny_exts_404,
             health_path,
