@@ -79,6 +79,8 @@ patch_marker = "src/identity.rs"
 name = "arust-workflow"
 url  = "https://github.com/MoSunDay/arust-workflow.git"
 sha  = "687ed3257b47240ac3564ebbef0b6181490708b3"
+patch = "scripts/patches/arust-workflow-pod-metadata.patch"
+patch_marker = ".pod-metadata-patch"
 
 # Zig+CUDA LLM inference engine (TODO 04-1; built natively per node CUDA arch via scripts/stage-orlm.sh:
 #   default CUDA_ARCH=sm_70 for V100 peak perf, or CUDA_ARCH=sm_75|sm_89|fatbin for heterogeneous nodes).

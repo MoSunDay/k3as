@@ -1,0 +1,45 @@
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: games-backup-node02-daily
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/backup-node: node02
+spec:
+  schedules:
+    - "0 3 * * *"
+  timezone: "Asia/Shanghai"
+  concurrencyPolicy: "Forbid"
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  workflowSpec:
+    podMetadata:
+      annotations:
+        init-pro.io/rootfs: "/"
+    volumes:
+      - name: workspace
+        emptyDir: {}
+    entrypoint: backup-node02
+    templates:
+      - name: backup-node02
+        nodeSelector:
+          kubernetes.io/hostname: node02
+        activeDeadlineSeconds: 1800
+        container:
+          image: "/"
+          command:
+            - /usr/local/bin/k3as-game-backup
+            - --node
+            - node02
+            - --backup-root
+            - /data2/k3as-backups/games
+            - --retain-days
+            - "14"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
