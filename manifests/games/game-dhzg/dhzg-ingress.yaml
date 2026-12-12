@@ -1,0 +1,109 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dhzg-ws-domain
+  namespace: game-dhzg
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+  annotations:
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: dhzg.k3as.local
+      http:
+        paths:
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: dhzg-server
+                port:
+                  number: 8089
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: dhzg-server
+                port:
+                  number: 8089
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dhzg-web-domain
+  namespace: game-dhzg
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+  annotations:
+    router.init-pro.io/deny-paths: "dotfiles"
+    router.init-pro.io/timeout-ms: "300000"
+spec:
+  rules:
+    - host: dhzg.k3as.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dhzg-web
+                port:
+                  number: 18092
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dhzg-ws-path
+  namespace: game-dhzg
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+  annotations:
+    router.init-pro.io/strip-prefix: "/dhzg"
+    router.init-pro.io/ws-idle-timeout: "3600s"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /dhzg/ws
+            pathType: Prefix
+            backend:
+              service:
+                name: dhzg-server
+                port:
+                  number: 8089
+          - path: /dhzg/healthz
+            pathType: Exact
+            backend:
+              service:
+                name: dhzg-server
+                port:
+                  number: 8089
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dhzg-web-path
+  namespace: game-dhzg
+  labels:
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: dhzg
+  annotations:
+    router.init-pro.io/strip-prefix: "/dhzg"
+    router.init-pro.io/deny-paths: "dotfiles"
+    router.init-pro.io/timeout-ms: "300000"
+spec:
+  rules:
+    - host: "192.168.31.57"
+      http:
+        paths:
+          - path: /dhzg
+            pathType: Prefix
+            backend:
+              service:
+                name: dhzg-web
+                port:
+                  number: 18092

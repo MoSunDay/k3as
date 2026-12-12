@@ -241,15 +241,39 @@ def main():
             assert st == 403, f"mu {bad} -> {st}"
         print("  [PASS] mu.k3as.local security defense (*.php 404 + deny-paths 403) on HTTPS:443")
 
-        # dhzg Range: bytes=0-15 -> 206 Partial Content over HTTPS:443
-        st, hdr, body = raw_http(args.router_ip, 443, "dhzg.k3as.local", "/bgm.mp3", True, args.ca_cert, "Range: bytes=0-15\r\n")
-        assert st == 206 and "accept-ranges: bytes" in hdr.lower() and body == "0123456789ABCDEF", (st, hdr, body)
-        print("  [PASS] dhzg.k3as.local Range 206 Partial Content on HTTPS:443")
+        # dhzg Range: bytes=0-15 -> 206 Partial Content + /healthz + live WSS over HTTPS:443
+        if "game-dhzg" in live_ns:
+            st, hdr, body = raw_http(args.router_ip, 443, "dhzg.k3as.local", "/assets/audio/bgm/000.mp3", True, args.ca_cert, "Range: bytes=0-15\r\n")
+            assert st == 206 and "accept-ranges: bytes" in hdr.lower() and "audio/mpeg" in hdr.lower() and len(body) == 16, (st, hdr, len(body))
+            st_h, _, b_h = raw_http(args.router_ip, 443, "dhzg.k3as.local", "/healthz", True, args.ca_cert)
+            assert st_h == 200 and "\"ok\":true" in b_h, (st_h, b_h)
+            st_hp, _, b_hp = raw_http(args.router_ip, 443, args.router_ip, "/dhzg/healthz", True, args.ca_cert)
+            assert st_hp == 200 and "\"ok\":true" in b_hp, (st_hp, b_hp)
+            ctx_w = ssl.create_default_context(cafile=args.ca_cert)
+            for ws_host, ws_path in [("dhzg.k3as.local", "/ws?fmt=json"), (args.router_ip, "/dhzg/ws?fmt=json")]:
+                ws_s = ctx_w.wrap_socket(socket.create_connection((args.router_ip, 443), timeout=10), server_hostname=ws_host)
+                try:
+                    ws_s.sendall((
+                        f"GET {ws_path} HTTP/1.1\r\nHost: {ws_host}\r\n"
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                    ).encode())
+                    ws_resp = ws_s.recv(1024).decode("utf-8", "replace")
+                    assert ws_resp.startswith("HTTP/1.1 101"), f"live dhzg WSS {ws_host}{ws_path} failed: {ws_resp}"
+                finally:
+                    ws_s.close()
+            print("  [PASS] live dhzg.k3as.local + /dhzg Range 206 MP3, /healthz & WSS (:443)")
+        else:
+            st, hdr, body = raw_http(args.router_ip, 443, "dhzg.k3as.local", "/bgm.mp3", True, args.ca_cert, "Range: bytes=0-15\r\n")
+            assert st == 206 and "accept-ranges: bytes" in hdr.lower() and body == "0123456789ABCDEF", (st, hdr, body)
+            print("  [PASS] dhzg.k3as.local Range 206 Partial Content on HTTPS:443")
 
-        # Encrypted WSS (:443) over domain AND IP strip-prefix path!
-        raw_wss_probe(args.router_ip, 443, "dhzg.k3as.local", "/ws", args.ca_cert)
-        raw_wss_probe(args.router_ip, 443, args.router_ip, "/kop/ws/game" if "game-mu" in live_ns else "/mu/ws/game", args.ca_cert)
-        print("  [PASS] Encrypted WSS (wss://) on :443 (domain + /mu strip-prefix + subprotocol)")
+        # Encrypted WSS (:443) synthetic subprotocol probe over remaining planned domain + IP strip-prefix path
+        wss_dom = "kop.k3as.local" if "game-dhzg" in live_ns else "dhzg.k3as.local"
+        wss_path = "/kop/ws/game" if "game-mu" in live_ns else "/mu/ws/game"
+        raw_wss_probe(args.router_ip, 443, wss_dom, "/ws", args.ca_cert)
+        raw_wss_probe(args.router_ip, 443, args.router_ip, wss_path, args.ca_cert)
+        print(f"  [PASS] Encrypted WSS (wss://) on :443 ({wss_dom} + {wss_path} strip-prefix + subprotocol)")
     finally:
         for name in created_ingresses:
             k8s_req(args.apiserver, "DELETE", f"/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses/{name}")
