@@ -127,8 +127,29 @@ def backup_maple(out_dir: pathlib.Path) -> list[dict]:
     return [mysqldump_gz(cmd, out_dir / "maplestory.sql.gz", dict(os.environ), "maple:maplestory")]
 
 
+def mu_mysql_netns_prefix() -> list[str]:
+    """Return nsenter prefix if MU MySQL :3308 runs inside a private CLONE_NEWNET Pod."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 3308), timeout=1):
+            return []
+    except OSError:
+        pass
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if "mysqld" in cmd and ("mu-mysql55" in cmd or "mu-work/mysql" in cmd):
+            return ["/usr/bin/nsenter", "-t", entry.name, "-n"]
+    return []
+
+
 def backup_mu(out_dir: pathlib.Path) -> list[dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    ns_pfx = mu_mysql_netns_prefix()
     artifacts = []
     # 1. Core MU game/global/log DBs via s1/configs/dbpool.xml (read-only in-memory creds)
     s1_xml = pathlib.Path("/data/mu/server/muserver/s1/configs/dbpool.xml")
@@ -136,7 +157,7 @@ def backup_mu(out_dir: pathlib.Path) -> list[dict]:
         user, pwd = load_xml_db_creds(s1_xml)
         env = dict(os.environ)
         env["MYSQL_PWD"] = pwd
-        cmd = [
+        cmd = ns_pfx + [
             "/usr/bin/mysqldump",
             "-h", "127.0.0.1", "-P", "3308", "-u", user,
             "--single-transaction", "--quick", "--lock-tables=false",
@@ -152,11 +173,11 @@ def backup_mu(out_dir: pathlib.Path) -> list[dict]:
             env["MYSQL_PWD"] = pwd
             # Check whether muuser is visible to this credential
             chk = subprocess.run(
-                ["/usr/bin/mysql", "-h", "127.0.0.1", "-P", "3308", "-u", user, "-N", "-e", "SHOW DATABASES LIKE 'muuser';"],
+                ns_pfx + ["/usr/bin/mysql", "-h", "127.0.0.1", "-P", "3308", "-u", user, "-N", "-e", "SHOW DATABASES LIKE 'muuser';"],
                 env=env, capture_output=True, text=True, timeout=10,
             )
             if chk.returncode == 0 and "muuser" in chk.stdout:
-                cmd = [
+                cmd = ns_pfx + [
                     "/usr/bin/mysqldump",
                     "-h", "127.0.0.1", "-P", "3308", "-u", user,
                     "--single-transaction", "--quick", "--lock-tables=false",
@@ -169,7 +190,7 @@ def backup_mu(out_dir: pathlib.Path) -> list[dict]:
         cfg = load_env_file(web_env_file)
         env = dict(os.environ)
         env["MYSQL_PWD"] = cfg.get("MU_DB_PASSWORD", "")
-        cmd = [
+        cmd = ns_pfx + [
             "/usr/bin/mysqldump",
             "-h", cfg.get("MU_DB_HOST", "127.0.0.1"),
             "-P", cfg.get("MU_DB_PORT", "3308"),

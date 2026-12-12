@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mu-core
+  namespace: game-mu
+  labels:
+    app: mu-core
+    app.kubernetes.io/part-of: k3as-games
+spec:
+  type: ClusterIP
+  selector:
+    app: mu-core
+  ports:
+    - name: mysql
+      port: 3308
+      targetPort: 3308
+      protocol: TCP
+    - name: secure
+      port: 843
+      targetPort: 843
+      protocol: TCP
+    - name: login-servlet
+      port: 7517
+      targetPort: 7517
+      protocol: TCP
+    - name: login-game
+      port: 9001
+      targetPort: 9001
+      protocol: TCP
+    - name: game-main
+      port: 4088
+      targetPort: 4088
+      protocol: TCP
+    - name: game-gateway
+      port: 4089
+      targetPort: 4089
+      protocol: TCP
+    - name: game-servlet
+      port: 7417
+      targetPort: 7417
+      protocol: TCP

@@ -1,0 +1,396 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mu-core
+  namespace: game-mu
+  labels:
+    app: mu-core
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: mu
+spec:
+  serviceName: mu-core
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mu-core
+  template:
+    metadata:
+      labels:
+        app: mu-core
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        # Q55 host-staged rootfs with private CLONE_NEWNET (flannel 10.244.1.x + isolated lo).
+        # Naturally isolates 3308/843/4088/4089/7417/7517/9001 from host NIC enp5s0 without iptables.
+        init-pro.io/rootfs: "host"
+        init-pro.io/host-mounts: "/srv/mu/mysql55-data=/data/mu/mysql55-data:rw,/srv/mu/mysql55-logs=/data/mu/mysql55-logs:rw,/srv/mu/muserver=/data/mu/server/muserver:ro,/srv/mu/gclog-843=/data/mu/server/muserver/843/gclog:rw,/srv/mu/gclog-login=/data/mu/server/muserver/mulogin_7517/gclog:rw,/srv/mu/gclog-game=/data/mu/server/muserver/s1/gclog:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: mu-mysql
+          image: "mu-runtime"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              mkdir -p /run/mu-work/mysql
+              cat > /run/mu-work/mysql/my.cnf <<'CNF'
+              [client]
+              port=3308
+              socket=/run/mu-work/mysql/mysql.sock
+              default-character-set=utf8
+
+              [mysqld]
+              port=3308
+              bind-address=0.0.0.0
+              basedir=/opt/mu-mysql55
+              datadir=/srv/mu/mysql55-data
+              socket=/run/mu-work/mysql/mysql.sock
+              character-set-server=utf8
+              default-storage-engine=MyISAM
+              lower_case_table_names=1
+              sql-mode="NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+              max_connections=512
+              query_cache_size=0
+              table_cache=256
+              tmp_table_size=18M
+              thread_cache_size=8
+              key_buffer_size=25M
+              read_buffer_size=64K
+              read_rnd_buffer_size=256K
+              sort_buffer_size=256K
+              innodb_buffer_pool_size=512M
+              innodb_log_file_size=25165824
+              innodb_log_files_in_group=2
+              log-error=/srv/mu/mysql55-logs/mysqld.err
+              pid-file=/run/mu-work/mysql/mysqld.pid
+              user=root
+              skip-name-resolve
+              performance_schema=0
+              CNF
+              exec /opt/mu-mysql55/bin/mysqld --defaults-file=/run/mu-work/mysql/my.cnf
+          ports:
+            - name: mysql
+              containerPort: 3308
+              protocol: TCP
+          volumeMounts:
+            - name: mu-work
+              mountPath: /run/mu-work
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "1536Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 3308
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 3308
+            initialDelaySeconds: 15
+            periodSeconds: 15
+
+        - name: mu-secure
+          image: "mu-runtime"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              mkdir -p /run/mu-work/843
+              cd /run/mu-work/843
+              ln -sfn /srv/mu/muserver/843/secure.jar ./secure.jar
+              ln -sfn /srv/mu/muserver/843/secure_lib ./secure_lib
+              ln -sfn /srv/mu/gclog-843 ./gclog
+              exec /usr/lib/jvm/java-8-openjdk-amd64/bin/java -server -Xss1024K \
+                -Djava.util.Arrays.useLegacyMergeSort=true -XX:+DisableExplicitGC \
+                -Djxl.nowarnings=true -Xms256M -Xmx512M -jar secure.jar
+          ports:
+            - name: secure
+              containerPort: 843
+              protocol: TCP
+          volumeMounts:
+            - name: mu-work
+              mountPath: /run/mu-work
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "768Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 843
+            initialDelaySeconds: 4
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 843
+            initialDelaySeconds: 15
+            periodSeconds: 15
+
+        - name: mu-login
+          image: "mu-runtime"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              for ((i=1; i<=90; i++)); do
+                if (exec 3<>/dev/tcp/127.0.0.1/3308) 2>/dev/null; then exec 3>&-; sleep 1; break; fi
+                sleep 1
+              done
+              mkdir -p /run/mu-work/login/configs
+              cd /run/mu-work/login
+              ln -sfn /srv/mu/muserver/mulogin_7517/login.jar ./login.jar
+              ln -sfn /srv/mu/muserver/mulogin_7517/muserver_lib ./muserver_lib
+              ln -sfn /srv/mu/gclog-login ./gclog
+              umask 077
+              DB_PASS="$(tr -d '\r\n' < /run/secrets/mu/MU_LOGIN_DB_PASS)"
+              LOGIN_KEY="$(tr -d '\r\n' < /run/secrets/mu/MU_LOGIN_KEY)"
+              PAY_KEY="$(tr -d '\r\n' < /run/secrets/mu/MU_PAY_KEY)"
+              APP_KEY="$(tr -d '\r\n' < /run/secrets/mu/MU_APP_KEY)"
+              CERT_KEY="$(tr -d '\r\n' < /run/secrets/mu/MU_CERT_KEY)"
+              cat > configs/globalpool.xml <<XML
+              <?xml version='1.0' encoding='utf-8'?>
+              <root>
+                <pool name="user">
+                  <property name="name" value="user"/>
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/muuser?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="mulogin"/>
+                  <property name="password" value="${DB_PASS}"/>
+                  <property name="initialSize" value="1"/>
+                  <property name="minIdle" value="1"/>
+                  <property name="maxActive" value="50"/>
+                  <property name="maxWait" value="60000"/>
+                  <property name="timeBetweenEvictionRunsMillis" value="60000"/>
+                  <property name="minEvictableIdleTimeMillis" value="300000"/>
+                  <property name="validationQuery" value="SELECT 'x'"/>
+                  <property name="testWhileIdle" value="true"/>
+                  <property name="testOnBorrow" value="false"/>
+                  <property name="testOnReturn" value="false"/>
+                  <property name="poolPreparedStatements" value="true"/>
+                  <property name="maxPoolPreparedStatementPerConnectionSize" value="100"/>
+                  <property name="filters" value="stat"/>
+                </pool>
+                <pool name="globallog">
+                  <property name="name" value="globallog"/>
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/mugloballog?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="mulogin"/>
+                  <property name="password" value="${DB_PASS}"/>
+                  <property name="initialSize" value="1"/>
+                  <property name="minIdle" value="1"/>
+                  <property name="maxActive" value="10"/>
+                  <property name="maxWait" value="60000"/>
+                  <property name="timeBetweenEvictionRunsMillis" value="60000"/>
+                  <property name="minEvictableIdleTimeMillis" value="300000"/>
+                  <property name="validationQuery" value="SELECT 'x'"/>
+                  <property name="testWhileIdle" value="true"/>
+                  <property name="testOnBorrow" value="false"/>
+                  <property name="testOnReturn" value="false"/>
+                  <property name="poolPreparedStatements" value="true"/>
+                  <property name="maxPoolPreparedStatementPerConnectionSize" value="100"/>
+                  <property name="filters" value="stat"/>
+                </pool>
+              </root>
+              XML
+              cat > configs/login.xml <<XML
+              <?xml version='1.0' encoding='utf-8'?>
+              <global>
+                <login parser="6" port="7517" gameid="54" platformid="6" gamename="生命之光" isFcm="false" defaultServer="10"/>
+                <key>
+                  <login>${LOGIN_KEY}</login>
+                  <pay>${PAY_KEY}</pay>
+                  <app>${APP_KEY}</app>
+                  <cert>${CERT_KEY}</cert>
+                  <gkey>yhqj</gkey>
+                  <apiId>12206</apiId>
+                </key>
+                <url>
+                  <game>http://127.0.0.1:83/qj/gl/index.html</game>
+                  <test>http://127.0.0.1:83/qj/gl/index.html</test>
+                  <home></home>
+                  <pay></pay>
+                  <client>http://127.0.0.1:83/qj/gl</client>
+                </url>
+                <fcm value="false" url=""/>
+              </global>
+              XML
+              unset DB_PASS LOGIN_KEY PAY_KEY APP_KEY CERT_KEY
+              exec /usr/lib/jvm/java-8-openjdk-amd64/bin/java -server -Xss1024K \
+                -Djava.util.Arrays.useLegacyMergeSort=true -XX:+DisableExplicitGC \
+                -Djxl.nowarnings=true -Xms512M -Xmx1024M -jar login.jar
+          ports:
+            - name: login-servlet
+              containerPort: 7517
+              protocol: TCP
+            - name: login-game
+              containerPort: 9001
+              protocol: TCP
+          volumeMounts:
+            - name: mu-work
+              mountPath: /run/mu-work
+            - name: mu-core-secrets
+              mountPath: /run/secrets/mu
+              readOnly: true
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "1536Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 7517
+            initialDelaySeconds: 8
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            tcpSocket:
+              port: 7517
+            initialDelaySeconds: 25
+            periodSeconds: 15
+
+        - name: mu-game
+          image: "mu-runtime"
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              for ((i=1; i<=90; i++)); do
+                if (exec 3<>/dev/tcp/127.0.0.1/3308) 2>/dev/null \
+                  && (exec 4<>/dev/tcp/127.0.0.1/7517) 2>/dev/null \
+                  && (exec 5<>/dev/tcp/127.0.0.1/9001) 2>/dev/null; then
+                  exec 3>&- 4>&- 5>&-
+                  sleep 2
+                  break
+                fi
+                sleep 1
+              done
+              mkdir -p /run/mu-work/game/configs
+              cd /run/mu-work/game
+              ln -sfn /srv/mu/muserver/s1/muserver_01.jar ./muserver_01.jar
+              ln -sfn /srv/mu/muserver/s1/muserver_lib ./muserver_lib
+              ln -sfn /srv/mu/gclog-game ./gclog
+              ln -sfn /srv/mu/muserver/s1/configs/game.xml ./configs/game.xml
+              ln -sfn /srv/mu/muserver/s1/configs/log4j.xml ./configs/log4j.xml
+              umask 077
+              DB_PASS="$(tr -d '\r\n' < /run/secrets/mu/MU_GAME_DB_PASS)"
+              cat > configs/dbpool.xml <<XML
+              <?xml version='1.0' encoding='utf-8'?>
+              <root>
+                <pool name="game">
+                  <property name="name" value="game"/>
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/mugame_0001?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="muserver"/>
+                  <property name="password" value="${DB_PASS}"/>
+                  <property name="initialSize" value="1"/>
+                  <property name="minIdle" value="1"/>
+                  <property name="maxActive" value="50"/>
+                  <property name="maxWait" value="60000"/>
+                  <property name="timeBetweenEvictionRunsMillis" value="60000"/>
+                  <property name="minEvictableIdleTimeMillis" value="180000"/>
+                  <property name="validationQuery" value="SELECT 'x'"/>
+                  <property name="testWhileIdle" value="true"/>
+                  <property name="testOnBorrow" value="false"/>
+                  <property name="testOnReturn" value="false"/>
+                  <property name="poolPreparedStatements" value="true"/>
+                  <property name="maxPoolPreparedStatementPerConnectionSize" value="100"/>
+                  <property name="filters" value="stat"/>
+                </pool>
+                <pool name="log">
+                  <property name="name" value="log"/>
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/mulog?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="muserver"/>
+                  <property name="password" value="${DB_PASS}"/>
+                  <property name="initialSize" value="1"/>
+                  <property name="minIdle" value="1"/>
+                  <property name="maxActive" value="5"/>
+                  <property name="maxWait" value="60000"/>
+                  <property name="timeBetweenEvictionRunsMillis" value="60000"/>
+                  <property name="minEvictableIdleTimeMillis" value="300000"/>
+                  <property name="validationQuery" value="SELECT 'x'"/>
+                  <property name="testWhileIdle" value="true"/>
+                  <property name="testOnBorrow" value="false"/>
+                  <property name="testOnReturn" value="false"/>
+                  <property name="poolPreparedStatements" value="true"/>
+                  <property name="maxPoolPreparedStatementPerConnectionSize" value="100"/>
+                  <property name="filters" value="stat"/>
+                </pool>
+                <pool name="globalLog">
+                  <property name="name" value="globallog"/>
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/mugloballog?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="muserver"/>
+                  <property name="password" value="${DB_PASS}"/>
+                  <property name="initialSize" value="1"/>
+                  <property name="minIdle" value="1"/>
+                  <property name="maxActive" value="10"/>
+                  <property name="maxWait" value="60000"/>
+                  <property name="timeBetweenEvictionRunsMillis" value="60000"/>
+                  <property name="minEvictableIdleTimeMillis" value="300000"/>
+                  <property name="validationQuery" value="SELECT 'x'"/>
+                  <property name="testWhileIdle" value="true"/>
+                  <property name="testOnBorrow" value="false"/>
+                  <property name="testOnReturn" value="false"/>
+                  <property name="poolPreparedStatements" value="true"/>
+                  <property name="maxPoolPreparedStatementPerConnectionSize" value="100"/>
+                  <property name="filters" value="stat"/>
+                </pool>
+                <pool name="global">
+                  <property name="url" value="jdbc:mysql://127.0.0.1:3308/muglobal?useUnicode=true&amp;characterEncoding=UTF-8&amp;rewriteBatchedStatements=true"/>
+                  <property name="username" value="muserver"/>
+                  <property name="password" value="${DB_PASS}"/>
+                </pool>
+              </root>
+              XML
+              unset DB_PASS
+              exec /usr/lib/jvm/java-8-openjdk-amd64/bin/java -server -Xss1024K \
+                -Djava.util.Arrays.useLegacyMergeSort=true -XX:+DisableExplicitGC \
+                -Djxl.nowarnings=true -Xms1024M -Xmx2048M -jar muserver_01.jar
+          ports:
+            - name: game-main
+              containerPort: 4088
+              protocol: TCP
+            - name: game-gateway
+              containerPort: 4089
+              protocol: TCP
+            - name: game-servlet
+              containerPort: 7417
+              protocol: TCP
+          volumeMounts:
+            - name: mu-work
+              mountPath: /run/mu-work
+            - name: mu-core-secrets
+              mountPath: /run/secrets/mu
+              readOnly: true
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "4"
+              memory: "3Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 4089
+            initialDelaySeconds: 12
+            periodSeconds: 5
+            failureThreshold: 18
+          livenessProbe:
+            tcpSocket:
+              port: 4089
+            initialDelaySeconds: 45
+            periodSeconds: 15
+            failureThreshold: 6
+      volumes:
+        - name: mu-work
+          emptyDir: {}
+        - name: mu-core-secrets
+          secret:
+            secretName: mu-core-secrets
+            defaultMode: 384
