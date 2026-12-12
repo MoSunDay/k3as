@@ -405,6 +405,7 @@ mod tests {
         let info = NodeInfo {
             node: n.clone(),
             pods: vec![existing.clone()],
+            llms: vec![],
         };
         let snap = Snapshot::build(&[existing], &[n], &[]);
         let conflicting = json!({

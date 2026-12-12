@@ -36,7 +36,10 @@ use controllers::workqueue::WorkQueue;
 use crate::bind;
 use crate::cycle::schedule_one;
 use crate::extender::{ExtenderConfig, ExtenderSet};
-use crate::plugin::{default_filters, default_scores, is_agent_pending, is_pending, Filter, Score};
+use crate::gpu_policy::GpuScoringStrategy;
+use crate::plugin::{
+    default_filters, is_agent_pending, is_pending, is_terminal, scheduler_scores, Filter, Score,
+};
 
 /// Default scheduler name (`spec.schedulerName` values we claim).
 pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
@@ -56,6 +59,8 @@ pub struct SchedulerConfig {
     pub scheduler_name: String,
     /// HTTP extenders (Q3 seam); empty = default plugins only.
     pub extenders: Vec<ExtenderConfig>,
+    /// GPU placement scoring strategy (TODO 02-3: BinPack default or VramHeadroom).
+    pub gpu_scoring: GpuScoringStrategy,
 }
 
 impl Default for SchedulerConfig {
@@ -69,6 +74,7 @@ impl SchedulerConfig {
         Self {
             scheduler_name: DEFAULT_SCHEDULER_NAME.into(),
             extenders: Vec::new(),
+            gpu_scoring: GpuScoringStrategy::BinPack,
         }
     }
 
@@ -99,6 +105,7 @@ impl SchedulerConfig {
         Ok(Self {
             scheduler_name: DEFAULT_SCHEDULER_NAME.into(),
             extenders,
+            gpu_scoring: GpuScoringStrategy::BinPack,
         })
     }
 
@@ -275,13 +282,22 @@ fn spawn_set(
         agents,
     } = &**caches;
     let scheduler_name = cfg.scheduler_name().to_string();
+    let gpu_scoring = cfg.gpu_scoring;
 
-    // Pod events -> enqueue when pending (ours to schedule).
+    // Pod events -> enqueue when pending; on deletion or terminal transition,
+    // immediately wake waiting pods so freed GPU/CPU capacity reschedules promptly.
     let q = queue.clone();
+    let pods_for_pods = pods.clone();
     let gate = scheduler_name.clone();
     let pod_handler: EventHandler = Arc::new(move |ev: &WatchEvent| {
+        if matches!(ev, WatchEvent::Delete { .. }) {
+            enqueue_pending(&pods_for_pods, &q, &gate);
+            return;
+        }
         let Some(obj) = event_object(ev) else { return };
-        if is_pending(&obj, &gate) {
+        if is_terminal(&obj) {
+            enqueue_pending(&pods_for_pods, &q, &gate);
+        } else if is_pending(&obj, &gate) {
             if let Some(k) = event_object_key(ev) {
                 q.add(k);
             }
@@ -383,7 +399,7 @@ fn spawn_set(
         let gate = scheduler_name.clone();
         handles.push(tokio::spawn(async move {
             let filters: Vec<Box<dyn Filter>> = default_filters();
-            let scores: Vec<Box<dyn Score>> = default_scores();
+            let scores: Vec<Box<dyn Score>> = scheduler_scores(gpu_scoring);
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
@@ -413,7 +429,7 @@ fn spawn_set(
         let gate = scheduler_name.clone();
         handles.push(tokio::spawn(async move {
             let filters: Vec<Box<dyn Filter>> = default_filters();
-            let scores: Vec<Box<dyn Score>> = default_scores();
+            let scores: Vec<Box<dyn Score>> = scheduler_scores(gpu_scoring);
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,

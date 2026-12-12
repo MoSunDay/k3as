@@ -28,6 +28,8 @@ pub mod bind;
 pub mod cycle;
 pub mod extender;
 pub mod filters;
+pub mod gpu_policy;
+pub mod gpu_score;
 pub mod http;
 pub mod plugin;
 pub mod resources;
@@ -36,7 +38,10 @@ pub mod scores;
 
 pub use cycle::{schedule_one, Outcome};
 pub use extender::{ExtenderConfig, ExtenderSet};
-pub use plugin::{default_filters, default_scores, Filter, NodeInfo, Score, Snapshot, Verdict};
+pub use gpu_policy::{GpuRequirementsFilter, GpuScoringStrategy, GpuTopologyScore};
+pub use plugin::{
+    default_filters, default_scores, scheduler_scores, Filter, NodeInfo, Score, Snapshot, Verdict,
+};
 pub use runner::{SchedulerConfig, SchedulerManager};
 
 #[cfg(test)]

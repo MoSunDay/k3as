@@ -12,6 +12,8 @@ use serde_json::Value;
 pub struct NodeInfo {
     pub node: Arc<Value>,
     pub pods: Vec<Arc<Value>>,
+    /// Bound non-terminal `init-pro.io/v1 Llm` workloads on this node (TODO 02-3).
+    pub llms: Vec<Arc<Value>>,
 }
 
 /// Immutable per-cycle world view: every schedulable node + every live pod.
@@ -31,6 +33,9 @@ pub struct Snapshot {
     /// today, so even a merged read would see zero requests — the explicit
     /// separation makes that accidental non-cost a documented contract.)
     pub agents: Vec<Arc<Value>>,
+    /// Non-terminal `init-pro.io/v1 Llm` workloads (TODO 02-3 — unlike informational
+    /// Agents, bound Llms deduct whole-GPU capacity in `resources::node_requested`).
+    pub llms: Vec<Arc<Value>>,
 }
 
 impl Snapshot {
@@ -48,18 +53,38 @@ impl Snapshot {
         pvcs: &[Arc<Value>],
         agents: &[Arc<Value>],
     ) -> Self {
+        Self::build_with_workloads(pods, nodes, pvcs, agents, &[])
+    }
+
+    /// Assemble a snapshot including bound non-terminal `Llm` workloads (TODO 02-3).
+    pub fn build_with_workloads(
+        pods: &[Arc<Value>],
+        nodes: &[Arc<Value>],
+        pvcs: &[Arc<Value>],
+        agents: &[Arc<Value>],
+        llms: &[Arc<Value>],
+    ) -> Self {
         let live: Vec<Arc<Value>> = pods.iter().filter(|p| !is_terminal(p)).cloned().collect();
         let live_agents: Vec<Arc<Value>> =
             agents.iter().filter(|a| !is_terminal(a)).cloned().collect();
+        let live_llms: Vec<Arc<Value>> = llms.iter().filter(|l| !is_terminal(l)).cloned().collect();
         let nodes = nodes
             .iter()
-            .map(|n| NodeInfo {
-                node: n.clone(),
-                pods: live
-                    .iter()
-                    .filter(|p| pod_on_node(p, &node_name(n).unwrap_or_default()))
-                    .cloned()
-                    .collect(),
+            .map(|n| {
+                let nname = node_name(n).unwrap_or_default();
+                NodeInfo {
+                    node: n.clone(),
+                    pods: live
+                        .iter()
+                        .filter(|p| pod_on_node(p, &nname))
+                        .cloned()
+                        .collect(),
+                    llms: live_llms
+                        .iter()
+                        .filter(|l| pod_on_node(l, &nname))
+                        .cloned()
+                        .collect(),
+                }
             })
             .collect();
         Snapshot {
@@ -67,6 +92,7 @@ impl Snapshot {
             pods: live,
             pvcs: pvcs.to_vec(),
             agents: live_agents,
+            llms: live_llms,
         }
     }
 
@@ -228,6 +254,18 @@ pub fn default_scores() -> Vec<Box<dyn Score>> {
         Box::new(crate::scores::NodeAffinityPreferredScore),
         Box::new(crate::scores::PodAntiAffinityPreferredScore),
     ]
+}
+
+/// Active scheduler score registry: upstream defaults plus the configurable
+/// GPU topology scorer (TODO 02-3, returns 0 for non-GPU workloads).
+pub fn scheduler_scores(
+    gpu_strategy: crate::gpu_policy::GpuScoringStrategy,
+) -> Vec<Box<dyn Score>> {
+    let mut scores = default_scores();
+    scores.push(Box::new(crate::gpu_policy::GpuTopologyScore::new(
+        gpu_strategy,
+    )));
+    scores
 }
 
 #[cfg(test)]
