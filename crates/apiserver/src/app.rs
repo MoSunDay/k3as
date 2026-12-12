@@ -222,6 +222,11 @@ pub(crate) fn router(state: AppState) -> Router {
                 .patch(item_http::core_patch_ns),
         )
         // --- grouped groups ---
+        // TODO 03-2: init-pro.io/v1 Llm status CAS subresource (only `.status` writable).
+        .route(
+            "/apis/init-pro.io/v1/namespaces/{namespace}/llms/{name}/status",
+            put(crate::llm_status::put_llm_status).patch(crate::llm_status::patch_llm_status),
+        )
         .route(
             "/apis/{group}/{version}/{resource}",
             get(collection::grp_list).post(collection::grp_create),

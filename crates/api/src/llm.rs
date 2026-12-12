@@ -164,7 +164,7 @@ pub struct LlmModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_partition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mtp_draft: Option<String>,
+    pub mtp_draft: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
