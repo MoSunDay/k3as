@@ -21,6 +21,8 @@ status of record lives in `plans/init-pro/index.md`.
 | anyhome-pod-mounts | done (T7.5, Q43) | [card](anyhome-pod-mounts.md) | apiserver, cli | `crates/apiserver/src/pod_workspace.rs`, `crates/cli/src/anyhome_keeper.rs`, `scripts/anyhome-e2e.sh` |
 | workflow-engine-extraction | done (T7.3, Q42) | [card](workflow-engine-extraction.md) | api, controllers | `crates/api/src/argoproj.rs`, `crates/controllers/src/controllers/workflow_bridge.rs` |
 | servicelb | done (T4.3 Scope B / T5.6, Q41) | [card](servicelb.md) | controllers, router | `crates/controllers/src/controllers/service_lb.rs`, `crates/router/src/servicelb.rs` |
+| builtin-llm | done (ORLM Llm + Router cache_salt, Q69/Q71) | [card](builtin-llm.md) | api, runtime, kubelet, controllers, router, kubectl | `crates/api/src/llm.rs`, `crates/kubelet/src/llms*.rs`, `crates/router/src/llm_*.rs`, `scripts/llm-router-e2e.sh` |
+| gpu-management | done (T7.2 NVIDIA GPU1-GPU6, Q61/Q70) | [card](gpu-management.md) | kubelet, scheduler | `crates/kubelet/src/gpu/`, `crates/scheduler/src/gpu_{policy,score}.rs`, `scripts/llm-real-gpu-e2e.sh` |
 
 Notes:
 - Cards summarize what an agent needs to orient quickly; they point back to

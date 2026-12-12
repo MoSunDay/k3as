@@ -1,0 +1,124 @@
+# k3as Unified Operations Runbook: ORLM `Llm`, GPU Fleet & 5 `clone3` Games
+
+Single operational manual for daily maintenance, model hot-swap, game rollouts, online backups, disaster recovery, and security patrols across `node02`, `node03`, and `node04`.
+
+---
+
+## 1. Cluster Topology & Service Anchors
+
+| Node | IP | Core Daemons | Hosted Workloads (`k3as clone3`) | Persistent Data / Backups |
+|------|----|--------------|----------------------------------|---------------------------|
+| `node02` | `192.168.31.57` | `k3as-server` (`:6443`, `:80`, `:443`, `:8180`), `k3as-node-agent` | `game-mu` (`mu-core-0` 5/5 `CLONE_NEWNET`, `mu-static`), `game-dhzg` (`dhzg-server` TCP `:8888`, `dhzg-web`), `game-kop` (`kop-server` TCP `:19733`, `kop-web`), `default/{code-grapher,echo}` | `/data/mu`, `/data2/dhzg`, `/var/lib/kop`, `/data/hdw/kop`; backups `/data2/k3as-backups/games` |
+| `node03` | `192.168.31.224` | `k3as-node-agent` (3×V100 `sm_70`) | `llm-system/qwen4-35b-a3b` (`:9001`, GPUs `[0,1]`), `llm-system/qwen38-27b` (`:9003`, GPU `[2]`) | `/opt/models/*`, `/opt/orlm/spill` |
+| `node04` | `192.168.31.159` | `k3as-agent` (`:8180` edge LLM Router), `opencoder-server` (`:8091`), `mysql` (`127.0.0.1:3306`) | `game-maple` (4 Pods, TCP `:8484`), `game-xianmeng` (`xianmeng-server` `:8082`, `xianforge-studio` `:18085`) | `/data/MapleStory-Server`, `/data/maplestory-wasm`, `/data/xianmeng`; backups `/data/k3as-backups/games` |
+
+- **Router TLS CA**: `node02:/root/k3as-d/server/server/router-tls/ca.crt` (covers `192.168.31.57`, `192.168.31.159`, `k3as.local`, `{llm,cg,echo,maple,mu,dhzg,xianmeng,kop}.k3as.local`).
+- **Dual-entry routing matrix**: see [router-ingress-topology.md](router-ingress-topology.md).
+- **Retired legacy artifacts & rollback anchors**: see [legacy-retirement-audit.md](legacy-retirement-audit.md).
+
+---
+
+## 2. Node Lifecycle & Binary Rollout SOP
+
+### 2.1 Safe `init-pro` Release Upgrade (`node02` / `node03` / `node04`)
+```bash
+# 1. Build & audit on node04
+cd /root/k3as
+bash scripts/unsafe-audit.sh && bash scripts/engine-singlethread-check.sh
+cargo build --release --locked --bin init-pro
+
+# 2. Back up current binary on target node BEFORE replacing
+ssh node02 'cp -a /root/k3as-d/bin/init-pro /root/k3as-backups/init-pro.prev'
+scp target/release/init-pro node02:/root/k3as-d/bin/init-pro.new
+
+# 3. Atomic swap + paired restart (CRITICAL on node02: restart BOTH server & node-agent!)
+ssh node02 'mv /root/k3as-d/bin/init-pro.new /root/k3as-d/bin/init-pro && \
+            systemctl restart k3as-server.service k3as-node-agent.service'
+
+# 4. Verify all pods + flannel CLONE_NEWNET endpoints + Router routes
+python3 scripts/games-patrol.py
+```
+> **Important (`node02` flannel rule)**: Whenever `k3as-node-agent` restarts, verify `CLONE_NEWNET` Pods (`mu-core-0`, `mu-static`, `dhzg-web`, `kop-web`) via `games-patrol.py`; recreate any Pod whose veth detached.
+
+### 2.2 Node Drain & Maintenance
+- Check active Pods/Llms before stopping an agent: `curl -sS http://192.168.31.57:6443/api/v1/pods` and `/apis/init-pro.io/v1/llms`.
+- Never evict `node03` active GPUs while training or inference jobs are active; `kubelet::runner` `WaitForCacheSync` preserves GPU leases across clean agent restarts.
+
+---
+
+## 3. ORLM `Llm` & GPU Operations SOP
+
+### 3.1 Inspect Live `Llm` & GPU Capacity
+```bash
+# Inspect all Llm resources and GPU allocations
+curl -sS http://192.168.31.57:6443/apis/init-pro.io/v1/namespaces/llm-system/llms | jq '.items[] | {name:.metadata.name, phase:.status.phase, gpus:.spec.gpu.deviceIndices, endpoint:.status.endpoint}'
+# Inspect node GPU capacity vs allocatable
+curl -sS http://192.168.31.57:6443/api/v1/nodes/node03 | jq '.status | {capacity, allocatable}'
+# Verify openrusty LLM Router models
+curl -sS http://192.168.31.57:8180/v1/models
+curl -sS http://192.168.31.159:8180/v1/models
+```
+
+### 3.2 Declarative Model Hot-Swap & Gate Verification
+- **Hot-swap (RAM-resident pool)**: annotate the `Llm` with `llm.init-pro.io/unload-models` / `llm.init-pro.io/load-models` (see `manifests/llm/orlm-multimodel-swap-example.yaml`); `kubelet::llms` invokes `POST /v1/models/{unload,load}` in-place without recreating GPUs.
+- **Offline CI gate**: `bash scripts/llm-router-e2e.sh` (also runs in `scripts/all-gates.sh`).
+- **Real 3×V100 hardware gate**: `bash scripts/llm-real-gpu-e2e.sh` (logs saved to `node04:/data/k3as-backups/gates/`).
+
+---
+
+## 4. Single-Game Rolling Update & Secret Rotation SOP
+
+1. **Secret rotation (ZERO plaintext in Git/manifests)**:
+   ```bash
+   umask 077 && TMP=$(mktemp /tmp/game-sec.XXXXXX)
+   # populate KEY=VALUE lines in $TMP without echoing to terminal
+   bash scripts/apply-game-secret.sh <namespace> <secret-name> "$TMP" http://192.168.31.57:6443
+   rm -f "$TMP"
+   ```
+   > `k3as` kubelet projects `Secret.data` as plain strings (never base64); always use `scripts/apply-game-secret.sh`.
+2. **Pre-deploy gates (MANDATORY before touching live Pods)**:
+   ```bash
+   bash scripts/scan-game-secrets.sh manifests/games
+   python3 scripts/validate-game-manifests.py manifests/games/game-<name> --apiserver http://192.168.31.57:6443
+   ```
+3. **Host-mount `:ro,noexec` rule**: binaries MUST live in `/usr/local/bin/` (for `rootfs: "/"`) or inside staged `CLONE_NEWNET` rootfs (`scripts/stage-mu-rootfs.sh`, `scripts/stage-static-rootfs.sh`); never `execve` from a `:ro` `host-mounts` directory.
+4. **Safe Deployment refresh**: for `strategy: Recreate` stateful games, take a read-only backup first (Section 5), apply updated manifest, wait for `Running / Ready=True`, and run the game's verifier (`scripts/verify-{maple-mu,dhzg,xianmeng,kop}-router-e2e.py`).
+
+---
+
+## 5. Strictly Read-Only Online Backup, Restore Drill & One-Click Rollback
+
+- **Automated daily `CronWorkflow`s**:
+  - `default/games-backup-node02-daily` (`03:00 Asia/Shanghai` → `mu`, `dhzg`, `kop` → `node02:/data2/k3as-backups/games`, 14d retention).
+  - `default/games-backup-node04-daily` (`03:30 Asia/Shanghai` → `maple`, `xianmeng` → `node04:/data/k3as-backups/games`, 14d retention).
+- **Manual on-demand backup + isolated restore drill**:
+  ```bash
+  # On node04 (maple MySQL + xianmeng Turso MVCC hot /admin/backup)
+  SNAP=$(/usr/local/bin/k3as-game-backup --node node04 | jq -r .snapshot_dir)
+  python3 /root/k3as/scripts/game-restore-drill.py --snapshot "$SNAP"
+
+  # On node02 (mu MySQL via nsenter CLONE_NEWNET + dhzg/kop SQLite online backup API)
+  ssh node02 '/usr/local/bin/k3as-game-backup --node node02'
+  ```
+- **Emergency rollback to pre-migration host services**:
+  - Every cutover stored a tested `rollback.sh` under `node02:/root/k3as-backups/{07-3,07-4,08-1,08-2,08-3,09-1,09-2}/` and `node04:/root/k3as-backups/{07-1,07-2,08-3,09-2}/`. Scale down or delete the `k3as` Deployment first to release ports, then run the target `rollback.sh`.
+
+---
+
+## 6. Unified Health Patrol, Security Audit & Scheduled Automation
+
+```bash
+# 1. One-command patrol for all 5 games + secrets + backups + port isolation (49 checks)
+python3 /root/k3as/scripts/games-patrol.py --format md
+python3 /root/k3as/scripts/games-patrol.py --format json --out-json /data/k3as-backups/gates/latest-patrol.json
+
+# 2. Dual-entry HTTP/HTTPS/WSS Router topology probe
+ssh node02 'cat /root/k3as-d/server/server/router-tls/ca.crt' > /tmp/k3as-ca.crt
+python3 /root/k3as/scripts/verify-router-topology.py --router-ip 192.168.31.57 --apiserver http://192.168.31.57:6443 --ca-cert /tmp/k3as-ca.crt --probe-ip 192.168.31.159
+
+# 3. Host legacy cleanliness check (zero Docker/Nginx/systemd game leftovers)
+bash /root/k3as/scripts/verify-host-cleanup.sh node04
+ssh node02 'bash -s node02' < /root/k3as/scripts/verify-host-cleanup.sh
+bash /root/k3as/scripts/verify-host-cleanup.sh pods
+```
+- **Periodic automation**: invoke `python3 /root/k3as/scripts/games-patrol.py --format json` from an `opencoder` `/schedule` cron job (non-zero exit code on any check failure, with exact `scope`/`check`/`target` attribution).
