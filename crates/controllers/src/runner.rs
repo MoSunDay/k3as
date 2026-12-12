@@ -115,6 +115,8 @@ pub(crate) struct Queues {
     pub(crate) servicepipelines: Arc<WorkQueue>,
     /// `Build` children (T8.3, Q56): one docker build + push per key.
     pub(crate) builds: Arc<WorkQueue>,
+    /// `Llm` recreate teardown-hold reconciliation (TODO 03-4).
+    pub(crate) llms: Arc<WorkQueue>,
 }
 
 impl Queues {
@@ -138,6 +140,7 @@ impl Queues {
             &self.service_lbs,
             &self.servicepipelines,
             &self.builds,
+            &self.llms,
         ]
     }
 }
@@ -160,6 +163,8 @@ pub(crate) enum Kind {
     ServicePipeline,
     /// `Build` (T8.3, Q56): the docker/registry phase machine.
     Build,
+    /// `Llm` (TODO 03-4): GPU recreate teardown-hold lifecycle.
+    Llm,
 }
 
 impl ControllerManager {
@@ -227,6 +232,7 @@ impl ControllerManager {
             service_lbs: Arc::new(WorkQueue::new()),
             servicepipelines: Arc::new(WorkQueue::new()),
             builds: Arc::new(WorkQueue::new()),
+            llms: Arc::new(WorkQueue::new()),
         });
 
         let supervisor = tokio::spawn(async move {
@@ -341,9 +347,10 @@ mod tests {
             service_lbs: Arc::new(WorkQueue::new()),
             servicepipelines: Arc::new(WorkQueue::new()),
             builds: Arc::new(WorkQueue::new()),
+            llms: Arc::new(WorkQueue::new()),
         };
         let all = queues.each();
-        assert_eq!(all.len(), 12, "one entry per workqueue of the set");
+        assert_eq!(all.len(), 13, "one entry per workqueue of the set");
         // Identity, not equality: `WorkQueue` has no `PartialEq`, so the
         // queues are told apart by address.
         let addrs: HashSet<usize> = all

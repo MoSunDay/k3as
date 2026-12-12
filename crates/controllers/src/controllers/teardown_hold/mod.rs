@@ -58,7 +58,7 @@ const NODE_HEARTBEAT_DEFAULT_SECS: u64 = 10;
 /// a node clock running behind merely delays confirmation by the margin
 /// (bounded, never deadlocks). Field assumption: control-plane vs node
 /// NTP skew <= margin (plans/init-pro/ops/node04-llama-migration.md).
-const CONFIRM_MARGIN_SECS: u64 = if NODE_HEARTBEAT_DEFAULT_SECS * 2 > 60 {
+pub(super) const CONFIRM_MARGIN_SECS: u64 = if NODE_HEARTBEAT_DEFAULT_SECS * 2 > 60 {
     NODE_HEARTBEAT_DEFAULT_SECS * 2
 } else {
     60
@@ -223,7 +223,7 @@ pub(crate) fn teardown_watch_to_annotation(watch: &[TeardownWatch]) -> String {
 /// offsets, and a node-side format drift must never deadlock the hold —
 /// it would make every ack unparseable forever. Accepts the canonical
 /// fixed-width form plus an optional `.frac` tail and `Z`/`±HH:MM`.
-fn parse_rfc3339_lenient(s: &str) -> Option<u64> {
+pub(super) fn parse_rfc3339_lenient(s: &str) -> Option<u64> {
     let head = s.get(..19)?;
     let secs = crate::time::parse_rfc3339(&format!("{head}Z"))?;
     let tail = &s[19..];
@@ -425,6 +425,8 @@ pub(crate) fn hold_message(
         since.unwrap_or("unset")
     )
 }
+
+pub(crate) mod llm_hold;
 
 #[cfg(test)]
 mod tests;

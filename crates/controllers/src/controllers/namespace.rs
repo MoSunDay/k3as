@@ -45,7 +45,7 @@ use crate::object::{name, resource_version};
 /// (a live CronWorkflow re-fires children), Builds before ServicePipelines
 /// (a live pipeline would recreate its child, T8.3/Q56), and leases
 /// (leader election) drain last.
-pub(crate) const DRAIN_KINDS: [(&str, &str); 25] = [
+pub(crate) const DRAIN_KINDS: [(&str, &str); 26] = [
     ("", "pods"),
     ("", "services"),
     ("", "endpoints"),
@@ -64,6 +64,7 @@ pub(crate) const DRAIN_KINDS: [(&str, &str); 25] = [
     ("init-pro.io", "builds"),
     ("init-pro.io", "servicepipelines"),
     ("init-pro.io", "agents"),
+    ("init-pro.io", "llms"),
     ("init-pro.io", "luarouters"),
     ("init-pro.io", "trafficsplits"),
     ("networking.k8s.io", "ingresses"),
@@ -237,6 +238,7 @@ mod tests {
         api::argoproj::register(&mut reg);
         api::initpro::register(&mut reg);
         api::agent::register(&mut reg);
+        api::llm::register(&mut reg);
         api::traffic::register(&mut reg);
         api::pipeline::register(&mut reg);
         api::build::register(&mut reg);
@@ -302,7 +304,7 @@ mod tests {
                 "DRAIN_KINDS row {group}/{resource} is not served"
             );
         }
-        assert_eq!(DRAIN_KINDS.len(), 25);
+        assert_eq!(DRAIN_KINDS.len(), 26);
     }
 
     /// The cross-validation is load-bearing: serving a new namespaced kind
@@ -373,6 +375,7 @@ mod tests {
             ("argoproj.io", "cronworkflows"),
             ("argoproj.io", "workflows"),
             ("init-pro.io", "agents"),
+            ("init-pro.io", "llms"),
             ("init-pro.io", "builds"),
             ("init-pro.io", "servicepipelines"),
             ("init-pro.io", "luarouters"),

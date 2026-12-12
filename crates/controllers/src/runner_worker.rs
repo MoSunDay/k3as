@@ -28,8 +28,8 @@ use tokio::task::JoinHandle;
 use crate::client::Client;
 use crate::controllers::gc_orphan::{GcTask, SubmitOutcome};
 use crate::controllers::{
-    cronworkflow, daemonset, deployment, endpoints, gc, namespace, node_cidr, pipeline, replicaset,
-    service_lb, statefulset, workflow, Caches,
+    cronworkflow, daemonset, deployment, endpoints, gc, llm, namespace, node_cidr, pipeline,
+    replicaset, service_lb, statefulset, workflow, Caches,
 };
 use crate::error::ControllerError;
 use crate::informer::event_object;
@@ -390,6 +390,17 @@ pub(crate) async fn reconcile_key(
                 return Ok(()); // pipeline plane disabled
             };
             pipeline::build::reconcile(client, &build, pipeline_cfg).await
+        }
+        Kind::Llm => {
+            let Some(obj) = caches.llms.get(ns, name) else {
+                return Ok(());
+            };
+            if let llm::ReconcileOutcome::WaitingForHold =
+                llm::reconcile(client, &obj, now()).await?
+            {
+                queue.add_after(key.to_string(), Duration::from_secs(2));
+            }
+            Ok(())
         }
     }
 }

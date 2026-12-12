@@ -18,8 +18,12 @@ use crate::client::Client;
 use crate::error::ControllerError;
 use storage::{Key as StoreKey, KeyPrefix as StoreKeyPrefix, StorageError};
 
-/// `Kube` implementation over the shared in-process client (Q19).
-pub(crate) struct EngineClient<'a>(pub &'a Arc<dyn Client>);
+/// `Kube` implementation over the shared in-process client (Q19), with
+/// optional `Llm` endpoint injection for `Workflow` children (TODO 03-4).
+pub(crate) struct EngineClient<'a> {
+    pub client: &'a Arc<dyn Client>,
+    pub llm_target: Option<api::llm_endpoint::ResolvedLlmEndpoint>,
+}
 
 fn store_key(k: &Key) -> StoreKey {
     StoreKey::new(
@@ -66,13 +70,23 @@ pub(crate) fn from_engine(e: EngineError) -> ControllerError {
 #[async_trait]
 impl Kube for EngineClient<'_> {
     async fn list(&self, prefix: &KeyPrefix) -> Result<Vec<Value>, EngineError> {
-        self.0.list(&store_prefix(prefix)).await.map_err(to_engine)
+        self.client
+            .list(&store_prefix(prefix))
+            .await
+            .map_err(to_engine)
     }
     async fn get(&self, key: &Key) -> Result<Option<Value>, EngineError> {
-        self.0.get(&store_key(key)).await.map_err(to_engine)
+        self.client.get(&store_key(key)).await.map_err(to_engine)
     }
-    async fn create(&self, key: &Key, value: Value) -> Result<Value, EngineError> {
-        self.0
+    async fn create(&self, key: &Key, mut value: Value) -> Result<Value, EngineError> {
+        if let Some(target) = &self.llm_target {
+            if key.group.is_empty() && key.resource == "pods" {
+                api::llm_endpoint::inject_llm_into_pod(&mut value, target);
+            } else if key.group == "init-pro.io" && key.resource == "agents" {
+                api::llm_endpoint::inject_llm_into_agent(&mut value, target);
+            }
+        }
+        self.client
             .create(&store_key(key), value)
             .await
             .map_err(to_engine)
@@ -83,13 +97,13 @@ impl Kube for EngineClient<'_> {
         value: Value,
         if_revision: Option<u64>,
     ) -> Result<Value, EngineError> {
-        self.0
+        self.client
             .update(&store_key(key), value, if_revision)
             .await
             .map_err(to_engine)
     }
     async fn delete(&self, key: &Key) -> Result<(), EngineError> {
-        self.0.delete(&store_key(key)).await.map_err(to_engine)
+        self.client.delete(&store_key(key)).await.map_err(to_engine)
     }
 }
 

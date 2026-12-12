@@ -17,7 +17,13 @@ use crate::error::ControllerError;
 /// Reconcile one `argoproj.io/v1alpha1` CronWorkflow into scheduled child
 /// Workflows.
 pub async fn reconcile(client: &Arc<dyn Client>, cwf: &Value) -> Result<(), ControllerError> {
-    workflow_engine::cron::reconcile(&EngineClient(client), cwf)
-        .await
-        .map_err(from_engine)
+    workflow_engine::cron::reconcile(
+        &EngineClient {
+            client,
+            llm_target: None,
+        },
+        cwf,
+    )
+    .await
+    .map_err(from_engine)
 }

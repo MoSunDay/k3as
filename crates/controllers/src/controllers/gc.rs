@@ -102,7 +102,7 @@ pub(crate) const ORPHAN_ANNOTATION: &str = "init-pro.io/deletion-propagation";
 /// step Agent children) join the sweep universe (Q35); T8.3/Q56 adds
 /// `init-pro.io/builds` (ServicePipeline children); T8.5/Q58 adds the canary
 /// `apps/deployments` + core `services` children a pipeline owns.
-pub(crate) const DEPENDENT_KINDS: [(&str, &str); 9] = [
+pub(crate) const DEPENDENT_KINDS: [(&str, &str); 10] = [
     ("", "pods"),
     ("apps", "replicasets"),
     ("", "endpoints"),
@@ -113,6 +113,7 @@ pub(crate) const DEPENDENT_KINDS: [(&str, &str); 9] = [
     ("apps", "controllerrevisions"),
     ("argoproj.io", "workflows"),
     ("init-pro.io", "agents"),
+    ("init-pro.io", "llms"),
     ("init-pro.io", "builds"),
     ("apps", "deployments"),
     ("", "services"),
@@ -499,7 +500,8 @@ mod tests {
 
     #[test]
     fn dependent_kinds_are_the_sweep_universe() {
-        assert_eq!(DEPENDENT_KINDS.len(), 9);
+        assert_eq!(DEPENDENT_KINDS.len(), 10);
+        assert!(DEPENDENT_KINDS.contains(&("init-pro.io", "llms")));
         assert!(DEPENDENT_KINDS.contains(&("", "pods")));
         assert!(DEPENDENT_KINDS.contains(&("apps", "replicasets")));
         assert!(DEPENDENT_KINDS.contains(&("", "endpoints")));
