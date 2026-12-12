@@ -188,11 +188,24 @@ where
                             }
                         },
                     };
+                    let llm_router_listen = match svc.shared.llm_router_listen.as_deref() {
+                        None => None,
+                        Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+                            Ok(listen) => Some(listen),
+                            Err(e) => {
+                                eprintln!(
+                                    "init-pro server: invalid --llm-router-listen ({raw}): {e}"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        },
+                    };
                     runtime::run_server(
                         cfg,
                         runtime::ServerBind {
                             addr,
                             ingress_listen,
+                            llm_router_listen,
                             disable_apiserver: svc.disable_apiserver,
                             disable_controllers: svc.disable_controller_manager,
                             disable_scheduler: svc.disable_scheduler,
@@ -242,6 +255,16 @@ where
             if ag.agent_require_sandbox {
                 std::env::set_var("INIT_PRO_AGENT_REQUIRE_SANDBOX", "1");
             }
+            let llm_router_listen = match ag.shared.llm_router_listen.as_deref() {
+                None => None,
+                Some(raw) => match raw.parse::<std::net::SocketAddr>() {
+                    Ok(listen) => Some(listen),
+                    Err(e) => {
+                        eprintln!("init-pro agent: invalid --llm-router-listen ({raw}): {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
             runtime::run_agent(
                 cfg,
                 ag.shared.server.clone(),
@@ -282,6 +305,7 @@ where
                 // T4.5 (Q65): default-on reverse relay tunnel
                 // (`--disable-proxy-tunnel` opts the node out).
                 !ag.disable_proxy_tunnel,
+                llm_router_listen,
             )
         }
         Some(Command::Stage { dry_run }) => stage_cmd::run_stage(cfg, dry_run, manifest),
@@ -350,6 +374,7 @@ mod tests {
             "--disable-cloud-controller",
             "--disable-kube-proxy",
             "--ingress-listen",
+            "--llm-router-listen",
             "--disable-network-policy",
             "--disable-helm-controller",
             "--datastore-endpoint",
@@ -378,6 +403,7 @@ mod tests {
             "--node-name",
             "--node-ip",
             "--kubelet-port",
+            "--llm-router-listen",
         ] {
             assert!(
                 agent_help.contains(flag),

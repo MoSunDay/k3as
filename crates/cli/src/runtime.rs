@@ -61,6 +61,7 @@ pub fn run_agent(
     // T4.5 (Q65): reverse relay tunnel on/off (`--disable-proxy-tunnel`
     // opts out; the node then serves hops over the direct dial only).
     tunnel_enabled: bool,
+    llm_router_listen: Option<std::net::SocketAddr>,
 ) -> ExitCode {
     // T7.2 (Q61): fail fast on a bad --gpu-inventory value — the GPU
     // plane's ledger/publication contract must never boot half-parsed.
@@ -99,6 +100,7 @@ pub fn run_agent(
         server_token,
         netpol_enabled,
         tunnel_enabled,
+        llm_router_listen,
     )
 }
 
@@ -193,6 +195,7 @@ pub(crate) fn run_supervised(
     // T4.5 (Q65): reverse relay tunnel dialer (agent mode only; the
     // server passes `false` — it dials nodes directly or not at all).
     tunnel_enabled: bool,
+    llm_router_listen: Option<std::net::SocketAddr>,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -309,7 +312,7 @@ pub(crate) fn run_supervised(
                     // T7.2 (Q61): the GPU plane's backend inputs — the
                     // builtin engine (probe already passed, hence `builtin`)
                     // under the resolved rootfs mode + the inventory source.
-                    let mut kc = kubelet_config(&url, &node, &kubelet_addr, &cfg, &server_token)
+                    let mut kc = crate::llm_runtime::kubelet_config(&url, &node, &kubelet_addr, &cfg, &server_token)
                         .with_runtime_version(format!("engine://{}", common::version()));
                     kc.engine_builtin = true;
                     kc.builtin_rootfs = rootfs;
@@ -355,7 +358,7 @@ pub(crate) fn run_supervised(
                     let paths = node_runtime::AgentRuntimePaths::for_data_dir(&cfg.data_dir);
                     match node_runtime::CriCtl::for_paths(&paths) {
                         Some(cri) => {
-                            let kc = kubelet_config(&url, &node, &kubelet_addr, &cfg, &server_token);
+                            let kc = crate::llm_runtime::kubelet_config(&url, &node, &kubelet_addr, &cfg, &server_token);
                             let g = crate::llm_runtime::open_shared_gpu(&kc.data_dir, kc.gpu_inventory.clone());
                             shared_gpu = Some(g.clone());
                             let handles = kubelet::spawn_with_gpu(kc, Arc::new(kubelet::CriCtlBackend::new(cri.clone())), g, shutdown.clone());
@@ -437,6 +440,7 @@ pub(crate) fn run_supervised(
                     kubelet_drain = Some(drain);
                 }
                 crate::llm_runtime::spawn_node_llms(&url, &node, &kubelet_addr, &cfg.data_dir, &server_token, &gpu_inventory, shared_gpu, shared_backend, shutdown.clone(), &mut kubelet_drain);
+                crate::llm_runtime::spawn_agent_llm_router(llm_router_listen, &url, &server_token, shutdown.clone(), &mut kubelet_drain).await?;
                 // T4.3 Scope A (Q34): embedded flanneld as the kube subnet
                 // manager — same apiserver URL as the kubelet (plain HTTP,
                 // no auth in v1). Independent of the kubelet's staged
@@ -564,6 +568,7 @@ pub(crate) fn run_supervised(
             anyhome_drain,
             registry_drain,
             compaction_drain,
+            llm_router_drain,
         ) = match server_plane {
             Some(p) => (
                 p.server_join,
@@ -573,8 +578,9 @@ pub(crate) fn run_supervised(
                 p.anyhome,
                 p.registry,
                 p.compaction,
+                p.llm_router,
             ),
-            None => (None, None, None, None, None, None, None),
+            None => (None, None, None, None, None, None, None, None),
         };
 
         tracing::info!(
@@ -721,6 +727,9 @@ pub(crate) fn run_supervised(
             }
             tracing::info!(target: "init-pro", role, "service plane drained");
         }
+        if let Some(h) = llm_router_drain {
+            let _ = h.await;
+        }
         // B11: the API surface's own outcome rides out of the join -- a
         // bind failure, a died serve loop or a panicked task exits
         // non-zero AFTER the full drain (a supervisor restarts on it); a
@@ -770,27 +779,5 @@ pub(crate) fn run_supervised(
             eprintln!("init-pro {role}: {e}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Build the kubelet config shared by both runtimes (T4.2/T4.12): the
-/// CLI kubelet address overrides the bind/advertise ip:port, else the
-/// 127.0.0.1:10250 defaults (non-CLI callers / tests only).
-fn kubelet_config(
-    url: &str,
-    node: &str,
-    kubelet_addr: &Option<(String, u16)>,
-    cfg: &Config,
-    token: &Option<String>,
-) -> kubelet::KubeletConfig {
-    // T1.3a (Q47 P3): the bearer token rides the config; `None` keeps
-    // the v1 default (anonymous plain HTTP).
-    match kubelet_addr {
-        Some((ip, port)) => kubelet::KubeletConfig::new(url, node, cfg.data_dir.clone())
-            .with_node_ip(ip.clone())
-            .with_kubelet_port(*port)
-            .with_server_token(token.clone()),
-        None => kubelet::KubeletConfig::new(url, node, cfg.data_dir.clone())
-            .with_server_token(token.clone()),
     }
 }

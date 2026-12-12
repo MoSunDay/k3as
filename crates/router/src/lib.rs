@@ -44,6 +44,10 @@ mod gateway;
 mod gateway_config;
 mod ingress;
 mod ingress_watch;
+pub mod llm_gateway;
+pub mod llm_http_watch;
+pub mod llm_route;
+pub mod llm_watch;
 pub mod nodeport;
 pub mod plugins;
 mod route;
@@ -61,6 +65,9 @@ pub use endpoints_watch::{endpoints_prefix, services_prefix, supervise};
 pub use gateway_config::{ingress_config_with_plugins, llm_gateway_config, llm_upstream_config};
 pub use ingress::compile_ingress;
 pub use ingress_watch::{ingresses_prefix, IngressMap};
+pub use llm_gateway::{spawn_llm_gateway, LlmGatewayHandle};
+pub use llm_http_watch::supervise_llm_http;
+pub use llm_watch::{llms_prefix, supervise_llm_storage, LlmRouteTable};
 pub use nodeport::{spawn as spawn_nodeport_plane, NodePortConfig, NodePortPlane};
 pub use plugins::{
     KvSchedulerConfig, RouterPluginsSpec, ALLOWED_PLUGINS, PLUGIN_VLLM_KV_SCHEDULER,

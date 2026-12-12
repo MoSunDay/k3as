@@ -52,6 +52,7 @@ impl Default for KvSchedulerConfig {
             extract_fallbacks: vec![
                 "body:prompt_cache_key".to_string(),
                 "body:session_id".to_string(),
+                "query:cache_salt".to_string(),
             ],
             affinity_ttl_s: 300,
             max_tasks_per_node: 0,
@@ -295,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             s.get("extract_fallbacks").map(String::as_str),
-            Some("body:prompt_cache_key,body:session_id")
+            Some("body:prompt_cache_key,body:session_id,query:cache_salt")
         );
         assert_eq!(s.get("affinity_ttl_s").map(String::as_str), Some("300"));
         assert_eq!(s.get("max_tasks_per_node").map(String::as_str), Some("0"));
