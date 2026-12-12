@@ -10,10 +10,13 @@
 //! resource. Fractional GPUs / MIG / time-slicing stay out of scope
 //! (Q61): counts are whole devices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::gpu::{GPU_RESOURCE_AMD, GPU_RESOURCE_NVIDIA};
+
+use super::topology::{parse_nvidia_smi_csv, read_pci_numa_node, synthesize_devices, GpuDevice};
 
 /// Upper bound for `fake:<resource>:<count>` (sanity; Q61 first slice).
 pub const FAKE_COUNT_MAX: u64 = 64;
@@ -109,6 +112,22 @@ pub fn resolve_totals(source: &GpuInventorySource, detected: &Totals) -> Totals 
     }
 }
 
+/// Measured whole-GPU totals paired with rich per-GPU topology entries (TODO 02-1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuSnapshot {
+    pub totals: BTreeMap<String, u64>,
+    pub devices: Vec<GpuDevice>,
+}
+
+/// Resolve the definitive per-device topology slice for a source (pure).
+pub fn resolve_devices(source: &GpuInventorySource, detected: &[GpuDevice]) -> Vec<GpuDevice> {
+    match source {
+        GpuInventorySource::Auto => detected.to_vec(),
+        GpuInventorySource::None => Vec::new(),
+        GpuInventorySource::Fake { resource, count } => synthesize_devices(resource, *count, true),
+    }
+}
+
 /// Per-heartbeat detection cache: pure struct, refreshed through
 /// [`TotalsCache::refresh`] with an injected clock so tests stay
 /// deterministic.
@@ -181,29 +200,45 @@ pub fn count_rocm_rows(stdout: &str) -> u64 {
 /// `rocm-smi` with the sysfs `/sys/class/drm/card*/device/vendor` scan as
 /// the fallback for both vendors.
 pub async fn detect_host_gpus() -> BTreeMap<String, u64> {
-    let mut out: BTreeMap<String, u64> = BTreeMap::new();
-    if let Some(n) = run_tool(
-        &["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-        count_lines,
+    detect_host_gpu_snapshot().await.totals
+}
+
+/// Best-effort rich detection returning both whole-GPU resource counts and
+/// per-device topology metadata (TODO 02-1). Never errors on missing tools.
+pub async fn detect_host_gpu_snapshot() -> GpuSnapshot {
+    let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut devices: Vec<GpuDevice> = Vec::new();
+    if let Some(stdout) = run_tool_stdout_within(
+        &[
+            "nvidia-smi",
+            "--query-gpu=index,uuid,name,memory.total,compute_cap,pci.bus_id",
+            "--format=csv,noheader,nounits",
+        ],
+        TOOL_TIMEOUT,
     )
     .await
-    .filter(|n| *n > 0)
     {
-        out.insert(GPU_RESOURCE_NVIDIA.to_string(), n);
-    }
-    let amd_tool = run_tool(&["rocm-smi", "--showproductname", "--csv"], count_rocm_rows).await;
-    match amd_tool.filter(|n| *n > 0) {
-        Some(n) => {
-            out.insert(GPU_RESOURCE_AMD.to_string(), n);
-        }
-        None => {
-            // sysfs fallback covers both vendors when the CLIs are absent.
-            for (res, n) in sysfs_vendor_counts() {
-                out.entry(res).or_insert(n);
-            }
+        let nv = parse_nvidia_smi_csv(&stdout, read_pci_numa_node);
+        if !nv.is_empty() {
+            totals.insert(GPU_RESOURCE_NVIDIA.to_string(), nv.len() as u64);
+            devices.extend(nv);
         }
     }
-    out
+    if let Some(n) = run_tool(&["rocm-smi", "--showproductname", "--csv"], count_rocm_rows)
+        .await
+        .filter(|n| *n > 0)
+    {
+        totals.insert(GPU_RESOURCE_AMD.to_string(), n);
+        devices.extend(synthesize_devices(GPU_RESOURCE_AMD, n, false));
+    }
+    // sysfs fallback fills only vendors not already answered by vendor CLIs.
+    for (res, n) in sysfs_vendor_counts() {
+        if n > 0 && !totals.contains_key(&res) {
+            totals.insert(res.clone(), n);
+            devices.extend(synthesize_devices(&res, n, false));
+        }
+    }
+    GpuSnapshot { totals, devices }
 }
 
 /// Budget of one vendor-CLI probe (`nvidia-smi` / `rocm-smi` must answer
@@ -220,6 +255,11 @@ async fn run_tool(argv: &[&str], count: fn(&str) -> u64) -> Option<u64> {
 
 /// [`run_tool`] with an explicit budget (the unit-test seam).
 async fn run_tool_within(argv: &[&str], budget: Duration, count: fn(&str) -> u64) -> Option<u64> {
+    let stdout = run_tool_stdout_within(argv, budget).await?;
+    Some(count(&stdout))
+}
+
+async fn run_tool_stdout_within(argv: &[&str], budget: Duration) -> Option<String> {
     let out = tokio::time::timeout(
         budget,
         tokio::process::Command::new(argv[0])
@@ -233,26 +273,47 @@ async fn run_tool_within(argv: &[&str], budget: Duration, count: fn(&str) -> u64
     if !out.status.success() {
         return None;
     }
-    Some(count(&String::from_utf8_lossy(&out.stdout)))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Scan `/sys/class/drm/card*/device/vendor` (blocking read of a handful
-/// of tiny sysfs files; best-effort, empty on any error).
+/// Scan `/sys/class/drm/*/device/vendor`, deduplicating `card*`/`renderD*`
+/// pairs by canonical PCI device path and excluding legacy display-only
+/// `radeon` cards (ROCm compute requires `amdgpu`).
 pub fn sysfs_vendor_counts() -> BTreeMap<String, u64> {
+    sysfs_vendor_counts_under(Path::new("/sys/class/drm"))
+}
+
+pub fn sysfs_vendor_counts_under(drm_root: &Path) -> BTreeMap<String, u64> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+    let mut seen_pci: BTreeSet<PathBuf> = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(drm_root) else {
         return out;
     };
     for e in entries.flatten() {
-        let vendor = e.path().join("device/vendor");
-        let Ok(body) = std::fs::read_to_string(&vendor) else {
+        let dev_dir = e.path().join("device");
+        let Ok(body) = std::fs::read_to_string(dev_dir.join("vendor")) else {
             continue;
         };
-        if let Some(res) = classify_vendor_id(&body) {
-            *out.entry(res.to_string()).or_insert(0) += 1;
+        let Some(res) = classify_vendor_id(&body) else {
+            continue;
+        };
+        if res == GPU_RESOURCE_AMD && is_legacy_radeon_driver(&dev_dir) {
+            continue;
         }
+        let key = std::fs::canonicalize(&dev_dir).unwrap_or(dev_dir);
+        if !seen_pci.insert(key) {
+            continue;
+        }
+        *out.entry(res.to_string()).or_insert(0) += 1;
     }
     out
+}
+
+fn is_legacy_radeon_driver(dev_dir: &Path) -> bool {
+    std::fs::read_link(dev_dir.join("driver"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|name| name == "radeon")
 }
 
 #[cfg(test)]
@@ -411,5 +472,62 @@ mod tests {
             .await,
             Some(2)
         );
+    }
+
+    #[test]
+    fn gpu_02_1_sysfs_deduplicates_card_render_and_skips_legacy_radeon() {
+        let root = std::env::temp_dir().join(format!("init-pro-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pci_nv = root.join("pci/0000:03:00.0");
+        let pci_rad = root.join("pci/0000:0b:00.0");
+        let pci_amd = root.join("pci/0000:0c:00.0");
+        let drv_radeon = root.join("drivers/radeon");
+        let drv_amdgpu = root.join("drivers/amdgpu");
+        for d in [&pci_nv, &pci_rad, &pci_amd, &drv_radeon, &drv_amdgpu] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            pci_nv.join("vendor"),
+            "0x10de
+",
+        )
+        .unwrap();
+        std::fs::write(
+            pci_rad.join("vendor"),
+            "0x1002
+",
+        )
+        .unwrap();
+        std::fs::write(
+            pci_amd.join("vendor"),
+            "0x1002
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&drv_radeon, pci_rad.join("driver")).unwrap();
+        std::os::unix::fs::symlink(&drv_amdgpu, pci_amd.join("driver")).unwrap();
+
+        let drm = root.join("drm");
+        for (name, target) in [
+            ("card0", &pci_nv),
+            ("renderD128", &pci_nv),
+            ("card1", &pci_rad),
+            ("renderD129", &pci_rad),
+            ("card2", &pci_amd),
+            ("renderD130", &pci_amd),
+        ] {
+            std::fs::create_dir_all(drm.join(name)).unwrap();
+            std::os::unix::fs::symlink(target, drm.join(name).join("device")).unwrap();
+        }
+
+        let counts = sysfs_vendor_counts_under(&drm);
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                ("nvidia.com/gpu".to_string(), 1),
+                ("amd.com/gpu".to_string(), 1),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
