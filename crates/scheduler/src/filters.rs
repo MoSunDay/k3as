@@ -141,7 +141,7 @@ impl Filter for ResourceFitFilter {
         "ResourceFit"
     }
     fn filter(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> Verdict {
-        if let Some(reason) = resources::gpu_fit_reason(pod, info) {
+        if let Some(reason) = crate::gpu_policy::gpu_topology_fit_reason(pod, info) {
             return Verdict::reject(self.name(), &reason);
         }
         if resources::fits(pod, info) {

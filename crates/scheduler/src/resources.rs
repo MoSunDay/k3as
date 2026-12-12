@@ -74,7 +74,17 @@ pub fn node_allocatable(node: &Value, resource: &str) -> f64 {
 
 /// Sum of requests already placed on a node (assigned pods only).
 pub fn node_requested(info: &NodeInfo, resource: &str) -> f64 {
-    info.pods.iter().map(|p| pod_request(p, resource)).sum()
+    let pod_sum: f64 = info.pods.iter().map(|p| pod_request(p, resource)).sum();
+    if common::gpu::is_gpu_resource(resource) {
+        let llm_sum: f64 = info
+            .llms
+            .iter()
+            .map(|l| crate::gpu_policy::workload_gpu_request(l, resource))
+            .sum();
+        pod_sum + llm_sum
+    } else {
+        pod_sum
+    }
 }
 
 /// Does the pod fit the node's remaining capacity for cpu + memory?
@@ -224,6 +234,7 @@ mod tests {
         let info = NodeInfo {
             node,
             pods: vec![placed],
+            llms: vec![],
         };
         let fits_small = json!({"spec": {"containers": [
             {"name": "c", "resources": {"requests": {"cpu": "100m", "memory": "256Mi"}}}
@@ -242,6 +253,7 @@ mod tests {
                 "status": {"allocatable": {"cpu": "4", "nvidia.com/gpu": count}}
             })),
             pods: vec![],
+            llms: vec![],
         }
     }
 
@@ -280,6 +292,7 @@ mod tests {
         let info = NodeInfo {
             node: std::sync::Arc::clone(&node),
             pods: vec![std::sync::Arc::new(gpu_pod("1"))],
+            llms: vec![],
         };
         assert_eq!(gpu_fit_reason(&gpu_pod("1"), &info), None);
         assert!(gpu_fit_reason(&gpu_pod("2"), &info).is_some());
@@ -289,6 +302,7 @@ mod tests {
                 std::sync::Arc::new(gpu_pod("1")),
                 std::sync::Arc::new(gpu_pod("1")),
             ],
+            llms: vec![],
         };
         let reason = gpu_fit_reason(&gpu_pod("1"), &full).unwrap();
         assert!(reason.contains("Insufficient nvidia.com/gpu"), "{reason}");
@@ -305,6 +319,7 @@ mod tests {
                 "status": {"allocatable": {"cpu": "8"}}
             })),
             pods: vec![],
+            llms: vec![],
         };
         assert_eq!(node_allocatable_strict(&plain.node, "nvidia.com/gpu"), 0.0);
         let reason = gpu_fit_reason(&gpu_pod("1"), &plain).unwrap();
@@ -313,6 +328,7 @@ mod tests {
         let logical = NodeInfo {
             node: std::sync::Arc::new(json!({"metadata": {"name": "logical"}})),
             pods: vec![],
+            llms: vec![],
         };
         assert!(gpu_fit_reason(&gpu_pod("1"), &logical).is_some());
         assert!(gpu_fit_reason(&gpu_pod("0"), &plain).is_none());

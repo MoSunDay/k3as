@@ -88,6 +88,7 @@ mod tests {
                 "status": {"allocatable": alloc}
             })),
             pods: placed.into_iter().map(Arc::new).collect(),
+            llms: vec![],
         }
     }
 
@@ -120,6 +121,7 @@ mod tests {
         let logical = NodeInfo {
             node: Arc::new(json!({"metadata": {"name": "l"}})),
             pods: vec![],
+            llms: vec![],
         };
         let snap = snap_empty();
         let pod = json!({"spec": {}});
@@ -129,7 +131,11 @@ mod tests {
     #[test]
     fn preferred_affinity_adds_weight_bonus() {
         let node = Arc::new(json!({"metadata": {"name": "n", "labels": {"disk": "ssd"}}}));
-        let info = NodeInfo { node, pods: vec![] };
+        let info = NodeInfo {
+            node,
+            pods: vec![],
+            llms: vec![],
+        };
         let snap = snap_empty();
         let pod = json!({"spec": {"affinity": {"nodeAffinity": {
             "preferredDuringSchedulingIgnoredDuringExecution": [

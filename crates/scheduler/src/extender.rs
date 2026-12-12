@@ -268,7 +268,11 @@ mod tests {
     #[test]
     fn nodes_payload_switches_on_node_cache_capable() {
         let node = Arc::new(json!({"metadata": {"name": "a"}}));
-        let info = NodeInfo { node, pods: vec![] };
+        let info = NodeInfo {
+            node,
+            pods: vec![],
+            llms: vec![],
+        };
         let full = nodes_payload(&[&info], false);
         assert!(full.pointer("/Items/0/metadata/name").is_some());
         let names = nodes_payload(&[&info], true);
