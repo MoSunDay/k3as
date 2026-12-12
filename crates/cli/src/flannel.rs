@@ -44,6 +44,17 @@ pub fn is_enabled(net: &FlannelNet) -> bool {
     net.backend.as_deref() != Some("none")
 }
 
+/// Explicit flannel opt-in for the built-in (`clone3`) engine: active
+/// only when `--flannel-backend` is explicitly `host-gw` or `vxlan`,
+/// preserving Q52 host-netns as the zero-flag builtin default.
+pub fn builtin_enabled(net: &FlannelNet) -> bool {
+    match net.backend.as_deref() {
+        Some("host-gw") | Some("vxlan") => true,
+        None => net.conf.is_some(),
+        _ => false,
+    }
+}
+
 /// Normalized backend type for net-conf.json. Unknown values degrade to
 /// `vxlan` with a warning (k3s errors; we prefer booting over dying —
 /// the same degraded-start convention as the kubelet path).

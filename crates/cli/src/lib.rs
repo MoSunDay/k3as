@@ -249,7 +249,7 @@ where
                 ag.kubelet_port,
                 crate::flannel::FlannelNet {
                     cluster_cidr: Some(ag.cluster_cidr.clone()),
-                    backend: Some(ag.flannel_backend.clone()),
+                    backend: ag.flannel_backend.clone(),
                     iface: ag.flannel_iface.clone(),
                     conf: ag.flannel_conf.clone(),
                 },

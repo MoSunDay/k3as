@@ -146,7 +146,7 @@ mod tests {
             node_ip: Some("127.0.0.1".to_string()),
             kubelet_port: 10250,
             cluster_cidr: "10.42.0.0/16".to_string(),
-            flannel_backend: "vxlan".to_string(),
+            flannel_backend: None,
             flannel_iface: None,
             flannel_conf: None,
             disable_agent_exec: false,

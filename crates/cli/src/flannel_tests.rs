@@ -193,3 +193,29 @@ fn ensure_kubeconfig_embeds_server_ca_for_https_and_rejects_bad_ca_path() {
 
     let _ = std::fs::remove_dir_all(&dd);
 }
+
+#[test]
+fn builtin_enabled_requires_explicit_backend_or_conf() {
+    assert!(!builtin_enabled(&FlannelNet::default()));
+    assert!(!builtin_enabled(&FlannelNet {
+        backend: Some("none".into()),
+        ..Default::default()
+    }));
+    assert!(!builtin_enabled(&FlannelNet {
+        backend: Some("none".into()),
+        conf: Some(PathBuf::from("/etc/flannel.json")),
+        ..Default::default()
+    }));
+    assert!(builtin_enabled(&FlannelNet {
+        backend: Some("host-gw".into()),
+        ..Default::default()
+    }));
+    assert!(builtin_enabled(&FlannelNet {
+        backend: Some("vxlan".into()),
+        ..Default::default()
+    }));
+    assert!(builtin_enabled(&FlannelNet {
+        conf: Some(PathBuf::from("/etc/flannel.json")),
+        ..Default::default()
+    }));
+}

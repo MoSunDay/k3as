@@ -40,6 +40,10 @@ pub(crate) struct Entry {
     pub pid: Option<u32>,
     /// `/proc/<pause_pid>/ns/net` for members to join (sandboxes only).
     pub netns: Option<String>,
+    /// Per-Pod flannel IPv4 when sandbox owns an isolated netns.
+    pub ip: Option<String>,
+    /// Host-side veth attached to `cni0` (sandboxes with flannel netns).
+    pub veth: Option<String>,
     pub name: String,
     pub namespace: String,
     pub uid: String,
@@ -127,6 +131,10 @@ impl Registry {
         lock(&self.inner).get(id).map(|e| e.socket.clone())
     }
 
+    pub fn take_veth(&self, id: &str) -> Option<String> {
+        lock(&self.inner).get_mut(id).and_then(|e| e.veth.take())
+    }
+
     /// The create-time configs (kept in the entry: `container_views`
     /// reads `sandbox_id` from them).
     pub fn pending(&self, id: &str) -> Option<Pending> {
@@ -188,10 +196,9 @@ impl Registry {
                 name: e.name.clone(),
                 namespace: e.namespace.clone(),
                 uid: e.uid.clone(),
-                // Q52: builtin pods share the host netns — the sandbox
-                // never gets CNI; ip stays None here and the backend
-                // overlays the node IP on READY views.
-                ip: None,
+                // Per-Pod flannel IP when isolated netns is active; None
+                // falls back to node IP overlay in list_sandboxes (Q52).
+                ip: e.ip.clone(),
             })
             .collect()
     }

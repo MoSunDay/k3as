@@ -325,6 +325,13 @@ pub(crate) fn run_supervised(
                     )
                     .map(|b| b.with_image_quota(builtin_image_quota))
                     .map(|b| b.with_rootfs_mode(rootfs))
+                    .map(|b| {
+                        if flannel.as_ref().is_some_and(crate::flannel::builtin_enabled) {
+                            b.with_flannel_subnet_env(crate::flannel::subnet_env_path(&cfg.data_dir))
+                        } else {
+                            b
+                        }
+                    })
                     {
                         Ok(backend) => {
                             // Q49: adopt-or-clean leftover engine sockets.
@@ -439,7 +446,7 @@ pub(crate) fn run_supervised(
                 // crictl: flanneld only needs the API surface + netlink.
                 // `--flannel-backend=none` keeps the agent flannel-free.
                 let net = flannel.clone().unwrap_or_default();
-                if builtin {
+                if builtin && !crate::flannel::builtin_enabled(&net) {
                     // Q52: builtin pods share the host netns — no CNI, no
                     // veth, no subnet.env; flanneld would be a no-op.
                     tracing::info!(
