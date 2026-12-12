@@ -57,3 +57,6 @@ LICENSES/*
 manifests/games/**/*.secret.yaml
 manifests/games/**/*.env
 !manifests/games/**/*.example
+
+tools/game-static/target/
+tools/game-static/Cargo.lock

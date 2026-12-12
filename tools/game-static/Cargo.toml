@@ -1,0 +1,16 @@
+[package]
+name = "k3as-game-static"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "net"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+[workspace]
