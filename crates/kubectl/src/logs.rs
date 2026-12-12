@@ -32,8 +32,10 @@ pub(crate) const SHRINK_WARNING: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogsInvocation {
     pub(crate) server: String,
+    pub(crate) server_explicit: bool,
     pub(crate) namespace: String,
     pub(crate) name: String,
+    pub(crate) is_llm: bool,
     pub(crate) container: Option<String>,
     pub(crate) tail: Option<u64>,
     pub(crate) follow: bool,
@@ -43,6 +45,7 @@ pub(crate) struct LogsInvocation {
 /// hard errors, exactly one positional resource is accepted.
 pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String> {
     let mut server = crate::default_server();
+    let mut server_explicit = crate::default_server_is_explicit();
     let mut namespace = "default".to_string();
     let mut container: Option<String> = None;
     let mut tail: Option<u64> = None;
@@ -69,7 +72,10 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
                     }
                 };
                 match name {
-                    "--server" => server = value,
+                    "--server" => {
+                        server = value;
+                        server_explicit = true;
+                    }
                     "--namespace" | "-n" => namespace = value,
                     "--container" | "-c" => container = Some(value),
                     _ => tail = Some(parse_tail(&value)?),
@@ -89,13 +95,16 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
             positional[1..].join(" ")
         ));
     }
-    let name = positional
-        .first()
-        .ok_or("you must specify exactly one pod: kubectl logs (POD | pod/POD | pods/POD)")?;
+    let raw = positional.first().ok_or(
+        "you must specify exactly one pod or llm: kubectl logs (POD | pod/POD | llm/NAME)",
+    )?;
+    let (is_llm, name) = resolve_log_target(raw)?;
     Ok(LogsInvocation {
         server,
+        server_explicit,
         namespace,
-        name: resolve_pod_name(name)?,
+        name,
+        is_llm,
         container,
         tail,
         follow,
@@ -112,29 +121,63 @@ fn parse_tail(raw: &str) -> Result<u64, String> {
     }
 }
 
-/// Target forms: bare NAME, `pod/NAME`, or `pods/NAME`; anything else errors.
+/// Target forms: bare NAME, `pod/NAME`, `pods/NAME`, `llm/NAME`, or `llms/NAME`.
+/// Target forms for pod-only verbs (`exec`): bare NAME, `pod/NAME`, `pods/NAME`.
 pub(crate) fn resolve_pod_name(arg: &str) -> Result<String, String> {
-    let name = match arg.split_once('/') {
-        Some(("pod", n)) | Some(("pods", n)) | Some(("POD", n)) | Some(("PODS", n)) => {
-            n.to_string()
-        }
-        Some((kind, _)) => {
-            return Err(format!(
-                "unsupported resource kind {kind:?} for this verb (v1 supports pod | pods)"
-            ))
-        }
-        None => arg.to_string(),
-    };
-    if name.is_empty() {
-        return Err("resource name must not be empty".into());
+    let (is_llm, name) = resolve_log_target(arg)?;
+    if is_llm {
+        return Err(
+            "unsupported resource kind \"llm\" for this verb (v1 supports pod | pods)".into(),
+        );
     }
     Ok(name)
 }
 
+pub(crate) fn resolve_log_target(arg: &str) -> Result<(bool, String), String> {
+    let (is_llm, name) = match arg.split_once('/') {
+        Some((k, n)) if matches!(k.to_ascii_lowercase().as_str(), "pod" | "pods") => {
+            (false, n.to_string())
+        }
+        Some((k, n)) if matches!(k.to_ascii_lowercase().as_str(), "llm" | "llms") => {
+            (true, n.to_string())
+        }
+        Some((kind, _)) => {
+            return Err(format!(
+                "unsupported resource kind {kind:?} for this verb (v1 supports pod | pods | llm | llms)"
+            ))
+        }
+        None => (false, arg.to_string()),
+    };
+    if name.is_empty() {
+        return Err("resource name must not be empty".into());
+    }
+    Ok((is_llm, name))
+}
+
 /// Frozen-contract request path; `container` / `tailLines` segments appear
 /// only when set, in that order.
+pub(crate) fn llm_log_path(
+    ns: &str,
+    name: &str,
+    container: Option<&str>,
+    tail: Option<u64>,
+) -> String {
+    format_log_query(
+        format!("/apis/init-pro.io/v1/namespaces/{ns}/llms/{name}/log"),
+        container,
+        tail,
+    )
+}
+
 pub(crate) fn log_path(ns: &str, name: &str, container: Option<&str>, tail: Option<u64>) -> String {
-    let mut path = format!("/api/v1/namespaces/{ns}/pods/{name}/log");
+    format_log_query(
+        format!("/api/v1/namespaces/{ns}/pods/{name}/log"),
+        container,
+        tail,
+    )
+}
+
+fn format_log_query(mut path: String, container: Option<&str>, tail: Option<u64>) -> String {
     let mut query: Vec<String> = Vec::new();
     if let Some(c) = container {
         query.push(format!("container={c}"));
@@ -155,12 +198,21 @@ pub(crate) async fn fetch_log(
     inv: &LogsInvocation,
     tail_seed: Option<u64>,
 ) -> Result<(u16, String, String), String> {
-    let path = log_path(
-        &inv.namespace,
-        &inv.name,
-        inv.container.as_deref(),
-        tail_seed,
-    );
+    let path = if inv.is_llm {
+        llm_log_path(
+            &inv.namespace,
+            &inv.name,
+            inv.container.as_deref(),
+            tail_seed,
+        )
+    } else {
+        log_path(
+            &inv.namespace,
+            &inv.name,
+            inv.container.as_deref(),
+            tail_seed,
+        )
+    };
     http.request_bytes("GET", &path, None, None).await
 }
 
@@ -244,7 +296,7 @@ pub(crate) fn advance(state: &FollowState, full_text: &str) -> (FollowState, Str
 fn exit_usage_error(msg: &str) -> ExitCode {
     eprintln!("error: {msg}");
     eprintln!();
-    eprintln!("Usage: kubectl logs (POD | pod/POD | pods/POD) [-f|--follow] [--tail=N] [-c CONTAINER] [flags]");
+    eprintln!("Usage: kubectl logs (POD | pod/POD | llm/NAME) [-f|--follow] [--tail=N] [-c CONTAINER] [flags]");
     ExitCode::from(1)
 }
 
@@ -258,7 +310,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     if inv.follow && inv.tail.is_some() {
         eprintln!("{TAIL_FOLLOW_WARNING}");
     }
-    let http = match HttpClient::parse(&inv.server) {
+    let http = match crate::connect_transport(&inv.server, inv.server_explicit) {
         Ok(http) => http,
         Err(msg) => return crate::verb_error(msg),
     };

@@ -317,6 +317,13 @@ async fn llm_run_task(
             if !swept.is_empty() {
                 tracing::info!(target: "init-pro", pids = ?swept, "kubelet::llms: signaled orphan orlm processes");
             }
+            if let Some(backend) = &cfg.backend {
+                let cleaned =
+                    crate::llms_engine::sweep_orphan_llm_sandboxes(backend, &live_uids).await;
+                if cleaned > 0 {
+                    tracing::info!(target: "init-pro", cleaned, "kubelet::llms: cleaned orphan clone3 Llm sandboxes");
+                }
+            }
             let mut g = gpu::lock(&gpu);
             if g.ledger
                 .reconcile_kind(OwnerKind::Llm, &live_uids, now_unix())

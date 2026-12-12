@@ -134,3 +134,15 @@ fn batch_diff_grows_steadies_and_resets() {
     assert_eq!(out, "more\n");
     assert_eq!(err, "", "warn once only");
 }
+
+#[test]
+fn parse_and_path_support_llm_logs() {
+    let inv = parse_logs_args(&args(&["logs", "llm/qwen4", "-n", "ai", "--tail=20"])).unwrap();
+    assert!(inv.is_llm);
+    assert_eq!(inv.name, "qwen4");
+    assert_eq!(inv.namespace, "ai");
+    assert_eq!(
+        crate::logs::llm_log_path("ai", "qwen4", None, Some(20)),
+        "/apis/init-pro.io/v1/namespaces/ai/llms/qwen4/log?tailLines=20"
+    );
+}
