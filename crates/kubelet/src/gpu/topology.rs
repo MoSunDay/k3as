@@ -46,6 +46,14 @@ pub struct GpuDevice {
     pub pci_bus_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub numa_node: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_pids: Vec<u32>,
 }
 
 /// Normalize NVIDIA compute capability (`"7.0"` -> `"sm_70"`, `"8.9"` -> `"sm_89"`).
@@ -138,6 +146,11 @@ pub fn parse_nvidia_smi_csv(
         } else {
             numa_lookup(&pci_bus_id)
         };
+        let tel = if cols.len() >= 9 {
+            super::telemetry::parse_combined_telemetry_cols(cols[6], cols[7], cols[8])
+        } else {
+            None
+        };
         devices.push(GpuDevice {
             index,
             vendor: "nvidia".to_string(),
@@ -148,6 +161,10 @@ pub fn parse_nvidia_smi_csv(
             compute_cap,
             pci_bus_id,
             numa_node,
+            vram_used_mib: tel.as_ref().map(|t| t.vram_used_mib),
+            utilization_pct: tel.as_ref().map(|t| t.utilization_pct),
+            temperature_c: tel.as_ref().map(|t| t.temperature_c),
+            active_pids: Vec::new(),
         });
     }
     devices.sort_by_key(|d| d.index);
@@ -186,6 +203,10 @@ pub fn synthesize_devices(resource: &str, count: u64, fake: bool) -> Vec<GpuDevi
             compute_cap: String::new(),
             pci_bus_id: String::new(),
             numa_node: None,
+            vram_used_mib: None,
+            utilization_pct: None,
+            temperature_c: None,
+            active_pids: Vec::new(),
         })
         .collect()
 }
