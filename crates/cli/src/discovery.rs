@@ -12,7 +12,7 @@
 //! module hands T1.2 a byte-correct registry today and is exercised at startup.
 
 use api::{
-    agent, api_group_list, argoproj, build, core_api_versions, initpro, networking, pipeline,
+    agent, api_group_list, argoproj, build, core_api_versions, initpro, llm, networking, pipeline,
     traffic, SchemaRegistry,
 };
 
@@ -54,6 +54,8 @@ pub fn served_schema(auth_armed: bool) -> SchemaRegistry {
     // init-pro.io/v1 Agent (TODO **A3**, Q35): a schedulable opencoder session,
     // served through the same generic CRUD/watch routes as any CRD.
     agent::register(&mut reg);
+    // init-pro.io/v1 Llm (TODO 03-1): first-class ORLM inference workload.
+    llm::register(&mut reg);
     // T8.2 (Q57): TrafficSplit — weighted traffic switching for the
     // NodePort entry Service; reflected by the Router's split reflector.
     traffic::register(&mut reg);
@@ -237,6 +239,36 @@ mod tests {
         assert!(
             api_resource_list(&plain, "rbac.authorization.k8s.io", "v1").is_none(),
             "no rbac group in the default posture"
+        );
+    }
+
+    #[test]
+    fn served_schema_has_llms() {
+        let reg = served_schema(false);
+        let info = reg
+            .get(&GroupVersionKind::gvk("init-pro.io", "v1", "Llm"))
+            .expect("Llm GVK resolved");
+        assert_eq!(info.kind, "Llm");
+        assert_eq!(info.resource, "llms");
+        assert_eq!(info.list_kind, "LlmList");
+        assert!(info.scope.is_namespaced());
+        assert_eq!(info.short_names, vec!["llm".to_string()]);
+        let group = api_resource_list(&reg, "init-pro.io", "v1").expect("init-pro.io/v1 served");
+        let llms = group
+            .resources
+            .iter()
+            .find(|r| r.name == "llms")
+            .expect("llms served");
+        assert_eq!(llms.kind, "Llm");
+        assert_eq!(llms.short_names, Some(vec!["llm".to_string()]));
+        assert!(llms.namespaced);
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../../../golden/discovery-initpro-v1.json"))
+                .expect("golden discovery-initpro-v1.json parses");
+        let actual = serde_json::to_value(&group).expect("serialize APIResourceList");
+        assert_eq!(
+            actual, golden,
+            "G04 discovery-initpro-v1.json fixture parity"
         );
     }
 }

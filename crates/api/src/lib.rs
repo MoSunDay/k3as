@@ -37,6 +37,8 @@ pub mod build;
 pub mod discovery;
 pub mod gvk;
 pub mod initpro;
+pub mod llm;
+pub mod llm_validate;
 pub mod networking;
 pub mod patch;
 pub mod pipeline;
@@ -63,6 +65,10 @@ pub use build::{Build, BuildList, BuildSpec, BuildStatus};
 pub use discovery::{api_group_list, api_resource_list, core_api_versions};
 pub use gvk::{ApiVersion, ApiVersionError, GroupVersionKind, GroupVersionResource};
 pub use initpro::{LuaRouter, LuaRouterSpec};
+pub use llm::{
+    Llm, LlmCondition, LlmGpuSpec, LlmList, LlmMetrics, LlmModelSpec, LlmRuntimeSpec, LlmServeSpec,
+    LlmSpec, LlmStatus, KIND as LLM_KIND, PLURAL as LLM_PLURAL,
+};
 pub use networking::{
     effective_policy_types, ipv4_cidr_range, label_selector_matches, validate_network_policy,
 };
