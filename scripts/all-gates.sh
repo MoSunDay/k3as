@@ -97,6 +97,7 @@ BATTERY=(
   builtin-hostroot-e2e.sh
   sandbox-e2e.sh
   inference-fake-e2e.sh
+  llm-router-e2e.sh
   auth-e2e.sh
   security-e2e.sh
   soak-e2e.sh

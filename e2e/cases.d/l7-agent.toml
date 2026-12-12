@@ -70,3 +70,23 @@ todos = ["T7.6", "T7.2"]
 cases = ["IF1", "IF2", "IF3", "IF4", "IF5", "IF6", "IF7", "IF8"]
 skip = ["no-root", "no-gpu-inventory-flag"]
 title = "fake OpenAI serving through NodePort + GPU-fake ledger (Q61/Q62; batch E: wired into the battery)"
+
+[[suite]]
+id = "llm-router-e2e"
+script = "scripts/llm-router-e2e.sh"
+runner = "battery"
+layer = 7
+todos = ["T7.6", "T7.2"]
+cases = ["LR1", "LR2", "LR3", "LR4", "LR5", "LR6", "LR7", "LR8"]
+skip = ["no-root", "no-gpu-inventory-flag"]
+title = "offline fake ORLM Llm + clone3 GPU ledger + openrusty vllm-kv-scheduler body:cache_salt affinity (TODO 10-1)"
+
+[[suite]]
+id = "llm-real-gpu-e2e"
+script = "scripts/llm-real-gpu-e2e.sh"
+runner = "manual"
+layer = 7
+todos = ["T7.6", "T7.2"]
+cases = ["RG1", "RG2", "RG3", "RG4"]
+skip = ["no-real-gpu-node03"]
+title = "opt-in real 3xV100 node03 ORLM + openrusty LLM Router + orlm_patrol.py hardware gate (TODO 10-1)"
