@@ -384,6 +384,7 @@ pub async fn run_llm_attempt(
     //    zero-restart hot-swap + graceful Terminating drain (TODO 04-4).
     let started_at = Instant::now();
     let mut ready_once = false;
+    let mut applied_hotswap: Option<LlmHotSwapDesired> = None;
     let mut last_written_status = status.clone();
     let mut last_status_write = Instant::now();
     let declared_aliases: Vec<String> = rec.spec.models.iter().map(|m| m.alias.clone()).collect();
@@ -413,11 +414,14 @@ pub async fn run_llm_attempt(
             hs_changed = hotswap_rx.changed() => {
                 if hs_changed.is_ok() && ready_once {
                     let desired_hs = hotswap_rx.borrow().clone();
-                    let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
-                    if !actions.is_empty() {
-                        execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
-                        last_written_status = status.clone();
-                        last_status_write = Instant::now();
+                    if applied_hotswap.as_ref() != Some(&desired_hs) {
+                        let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
+                        applied_hotswap = Some(desired_hs);
+                        if !actions.is_empty() {
+                            execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
+                            last_written_status = status.clone();
+                            last_status_write = Instant::now();
+                        }
                     }
                 }
             }
@@ -498,11 +502,33 @@ pub async fn run_llm_attempt(
                 }
                 if ready_once && status.phase == PHASE_READY {
                     let desired_hs = hotswap_rx.borrow().clone();
-                    let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
-                    if !actions.is_empty() {
-                        execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
-                        last_written_status = status.clone();
-                        last_status_write = Instant::now();
+                    match &applied_hotswap {
+                        None => {
+                            // First Ready observation: ORLM booted with --default-model;
+                            // honor only explicit unload/load annotations on boot, then
+                            // record baseline so request-driven ORLM auto-swaps are never
+                            // fought on subsequent probe ticks.
+                            let boot_only_unload = !desired_hs.target_unload.is_empty();
+                            applied_hotswap = Some(desired_hs.clone());
+                            if boot_only_unload {
+                                let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
+                                if !actions.is_empty() {
+                                    execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
+                                    last_written_status = status.clone();
+                                    last_status_write = Instant::now();
+                                }
+                            }
+                        }
+                        Some(prev_hs) if prev_hs != &desired_hs => {
+                            let actions = plan_hotswap_actions(&desired_hs, &status.loaded_models, &declared_aliases);
+                            applied_hotswap = Some(desired_hs);
+                            if !actions.is_empty() {
+                                execute_hotswap(cfg, client, rec, port, &actions, &mut status).await;
+                                last_written_status = status.clone();
+                                last_status_write = Instant::now();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
