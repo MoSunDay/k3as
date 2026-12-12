@@ -1,0 +1,47 @@
+apiVersion: init-pro.io/v1
+kind: Llm
+metadata:
+  name: orlm-multimodel-pool
+  namespace: llm-system
+  labels:
+    app.kubernetes.io/part-of: orlm-inference
+    llm.init-pro.io/mode: multimodel-ram-swap
+spec:
+  engine: orlm
+  nodeSelector:
+    gpu.init-pro.io/arch: sm_70
+    init-pro.io/workload-class: llm-inference
+  tolerations:
+    - key: init-pro.io/workload
+      operator: Equal
+      value: llm-inference
+      effect: NoSchedule
+  gpu:
+    count: 2
+    deviceIndices: [0, 1]
+    minVramMiB: 30000
+    computeArch: sm_70
+    vendor: nvidia
+    resource: nvidia.com/gpu
+  models:
+    - alias: Qwen4-35B-A3B-FP8
+      path: /opt/models/Qwen4-35B-A3B-FP8
+      mtpDraft: 5
+      default: true
+    - alias: Qwen3.8-27B-FP8
+      path: /opt/models/Qwen3.8-27B-FP8
+      mtpDraft: 3
+      default: false
+  runtime:
+    adaptiveMtp: true
+    cudaGraph: true
+    maxBatch: 4
+    hostRamGb: 20
+    maxContexts: 10
+    spillDir: /opt/orlm/spill
+    keepInRam: true
+    defaultModel: Qwen4-35B-A3B-FP8
+  serve:
+    port: 9105
+    exposeViaRouter: false
+    cacheSaltAffinity: true
