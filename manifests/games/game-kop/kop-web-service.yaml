@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kop-web
+  namespace: game-kop
+  labels:
+    app: kop-web
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: kop
+spec:
+  type: ClusterIP
+  selector:
+    app: kop-web
+  ports:
+    - name: http
+      port: 18088
+      targetPort: 18088
+      protocol: TCP

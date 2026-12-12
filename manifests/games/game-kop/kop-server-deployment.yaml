@@ -1,0 +1,92 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kop-server
+  namespace: game-kop
+  labels:
+    app: kop-server
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: kop
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kop-server
+  template:
+    metadata:
+      labels:
+        app: kop-server
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/kop/resource=/var/lib/kop/resource:ro,/srv/kop/data=/var/lib/kop/data:rw,/srv/kop/backups=/var/lib/kop/backups:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: kop-server
+          image: "/"
+          command:
+            - /usr/local/bin/kop-server
+            - "0.0.0.0:19733"
+            - /srv/kop/data/account.db
+            - "127.0.0.1:19783"
+            - "127.0.0.1:19713"
+            - "127.0.0.1:19853"
+            - /srv/kop/data/trade.db
+          env:
+            - name: KOP_STANDALONE
+              value: "1"
+            - name: KOP_TRADE_BILLING
+              value: "1"
+            - name: KOP_GAMEDB
+              value: "/srv/kop/data/gamedb.db"
+            - name: KOP_TRADEDB
+              value: "/srv/kop/data/trade.db"
+            - name: KOP_GS_RESOURCE
+              value: "/srv/kop/resource"
+            - name: KOP_WS_BIND
+              value: "0.0.0.0:18086"
+            - name: KOP_WS_ORIGINS
+              value: "http://kop.k3as.local,https://kop.k3as.local,http://192.168.31.57,https://192.168.31.57,http://127.0.0.1,https://127.0.0.1"
+            - name: KOP_WS_IDLE_SECS
+              value: "3600"
+            - name: KOP_TRADE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kop-server-secret
+                  key: KOP_TRADE_TOKEN
+            - name: KOP_GROUP_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: kop-server-secret
+                  key: KOP_GROUP_PASS
+          ports:
+            - name: game-tcp
+              containerPort: 19733
+              protocol: TCP
+            - name: ws-http
+              containerPort: 18086
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "4"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18086
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18086
+            initialDelaySeconds: 10
+            periodSeconds: 15

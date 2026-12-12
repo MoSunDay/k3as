@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kop-web
+  namespace: game-kop
+  labels:
+    app: kop-web
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: kop
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: kop-web
+  template:
+    metadata:
+      labels:
+        app: kop-web
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "host"
+        init-pro.io/host-mounts: "/srv/kop/web=/data/hdw/kop/web:ro,/srv/kop/assets=/var/lib/kop/assets:ro"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node02
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: kop-web
+          image: "game-static-runtime"
+          command:
+            - /usr/local/bin/k3as-game-static
+            - --listen
+            - "0.0.0.0:18088"
+            - --mount
+            - "/assets=/srv/kop/assets|public, max-age=604800, immutable"
+            - --mount
+            - "/dist=/srv/kop/web/dist|public, max-age=3600"
+            - --mount
+            - "/=/srv/kop/web|no-cache"
+            - --spa-fallback
+            - /srv/kop/web/index.html
+            - --health-path
+            - /_kop_web_healthz
+          ports:
+            - name: http
+              containerPort: 18088
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "1"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /_kop_web_healthz
+              port: 18088
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_kop_web_healthz
+              port: 18088
+            initialDelaySeconds: 5
+            periodSeconds: 15

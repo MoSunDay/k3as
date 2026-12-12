@@ -213,9 +213,17 @@ def main():
             })
             created_ingresses.append(path_name)
 
+        # Always install one isolated ephemeral strip-prefix WSS echo Ingress for subprotocol testing
+        k8s_req(args.apiserver, "POST", f"/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses", {
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+            "metadata": {"name": "probe-wss-path", "namespace": ns, "annotations": {"router.init-pro.io/strip-prefix": "true", "router.init-pro.io/ws-idle-timeout": "3600s"}},
+            "spec": {"rules": [{"host": args.router_ip, "http": {"paths": [{"path": "/probe-wss", "pathType": "Prefix", "backend": {"service": {"name": "game-probe", "port": {"number": 80}}}}]}}]},
+        })
+        created_ingresses.append("probe-wss-path")
+
         # Wait up to 3s for openrusty hot-reload
         for _ in range(30):
-            st, _, _ = raw_http(args.router_ip, 80, "kop.k3as.local", "/ping")
+            st, _, _ = raw_http(args.router_ip, 80, args.router_ip, "/probe-wss/ping")
             if st == 200:
                 break
             time.sleep(0.1)
@@ -226,7 +234,7 @@ def main():
                 assert st == 200 and '"path": "/status"' in b1, (g, port, st, b1)
                 st, _, b2 = raw_http(args.router_ip, port, args.router_ip, f"/{g}/status", tls, args.ca_cert)
                 assert st == 200 and '"path": "/status"' in b2 and f'"xfp": "/{g}"' in b2, (g, port, st, b2)
-        print("  [PASS] All 5 planned game domains + IP /<game>/ paths verified on HTTP:80 & HTTPS:443")
+        print(f"  [PASS] All 5 game domains + IP paths verified (live={len(games)-len(probe_games)}/5, synthetic={len(probe_games)})")
 
         # MapleStory COOP/COEP headers over HTTPS:443
         st, hdr, _ = raw_http(args.router_ip, 443, "maple.k3as.local", "/", True, args.ca_cert)
@@ -295,12 +303,40 @@ def main():
                     ws_s.close()
             print("  [PASS] live xianmeng.k3as.local + /xianmeng /health, /metrics, /admin/* 401, studio & WSS (:443)")
 
-        # Encrypted WSS (:443) synthetic subprotocol probe over remaining planned domain + IP strip-prefix path
-        wss_dom = "kop.k3as.local" if "game-dhzg" in live_ns else "dhzg.k3as.local"
-        wss_path = "/kop/ws/game" if "game-mu" in live_ns else "/mu/ws/game"
-        raw_wss_probe(args.router_ip, 443, wss_dom, "/ws", args.ca_cert)
-        raw_wss_probe(args.router_ip, 443, args.router_ip, wss_path, args.ca_cert)
-        print(f"  [PASS] Encrypted WSS (wss://) on :443 ({wss_dom} + {wss_path} strip-prefix + subprotocol)")
+        # KOP live HTTPS:443 + security 403 + Range 206 + WSS (:443) check
+        if "game-kop" in live_ns:
+            st_kh, _, b_kh = raw_http(args.router_ip, 443, "kop.k3as.local", "/healthz", True, args.ca_cert)
+            assert st_kh == 200 and "\"status\":\"ok\"" in b_kh, (st_kh, b_kh)
+            st_ks, _, b_ks = raw_http(args.router_ip, 443, "kop.k3as.local", "/api/status", True, args.ca_cert)
+            assert st_ks == 200 and "\"maps_loaded\":30" in b_ks, (st_ks, b_ks)
+            st_kp, _, b_kp = raw_http(args.router_ip, 443, args.router_ip, "/kop/healthz", True, args.ca_cert)
+            assert st_kp == 200 and "\"status\":\"ok\"" in b_kp, (st_kp, b_kp)
+            st_kr, hdr_kr, body_kr = raw_http(args.router_ip, 443, "kop.k3as.local", "/assets/files/map/garner.map", True, args.ca_cert, "Range: bytes=0-15\r\n")
+            assert st_kr == 206 and "accept-ranges: bytes" in hdr_kr.lower() and len(body_kr) == 16, (st_kr, hdr_kr, len(body_kr))
+            for bad in ["/account.db", "/.env", "/assets/files/game.exe"]:
+                st_kb, _, _ = raw_http(args.router_ip, 443, "kop.k3as.local", bad, True, args.ca_cert)
+                assert st_kb == 403, f"kop {bad} -> {st_kb}"
+            ctx_k = ssl.create_default_context(cafile=args.ca_cert)
+            for ws_host, ws_path, origin in [
+                ("kop.k3as.local", "/ws/game", "https://kop.k3as.local"),
+                (args.router_ip, "/kop/ws/game", f"https://{args.router_ip}"),
+            ]:
+                ws_s = ctx_k.wrap_socket(socket.create_connection((args.router_ip, 443), timeout=10), server_hostname=ws_host)
+                try:
+                    ws_s.sendall((
+                        f"GET {ws_path} HTTP/1.1\r\nHost: {ws_host}\r\nOrigin: {origin}\r\n"
+                        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                    ).encode())
+                    ws_resp = ws_s.recv(1024).decode("utf-8", "replace")
+                    assert ws_resp.startswith("HTTP/1.1 101"), f"live kop WSS {ws_host}{ws_path} failed: {ws_resp}"
+                finally:
+                    ws_s.close()
+            print("  [PASS] live kop.k3as.local + /kop /healthz, /api/status, Range 206, 403 defense & WSS (:443)")
+
+        # Encrypted WSS (:443) synthetic subprotocol echo probe on isolated /probe-wss strip-prefix route
+        raw_wss_probe(args.router_ip, 443, args.router_ip, "/probe-wss/ws", args.ca_cert)
+        print("  [PASS] Encrypted WSS (wss://) on :443 (/probe-wss strip-prefix + subprotocol echo)")
     finally:
         for name in created_ingresses:
             k8s_req(args.apiserver, "DELETE", f"/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses/{name}")
