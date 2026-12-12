@@ -15,6 +15,9 @@
 
 use api::networking::{Ingress, IngressBackend, IngressRule};
 
+use std::collections::BTreeMap;
+
+use crate::ingress_policy::parse_ingress_policy;
 use crate::route::{HostMatcher, PathMatcher, PortRef, RouteRule, RouteTable, UpstreamRef};
 
 /// Compile a set of Ingress objects into a single [`RouteTable`].
@@ -40,7 +43,7 @@ pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
         // Host rules.
         if let Some(rules) = &spec.rules {
             for rule in rules {
-                compile_rule(rule, &origin, &mut table);
+                compile_rule(rule, ing.metadata.annotations.as_ref(), &origin, &mut table);
             }
         }
     }
@@ -48,7 +51,12 @@ pub fn compile_ingress(ingresses: &[Ingress]) -> RouteTable {
 }
 
 /// Compile one [`IngressRule`] into route rules appended to `table`.
-fn compile_rule(rule: &IngressRule, origin: &str, table: &mut RouteTable) {
+fn compile_rule(
+    rule: &IngressRule,
+    annotations: Option<&BTreeMap<String, String>>,
+    origin: &str,
+    table: &mut RouteTable,
+) {
     let host_matcher = HostMatcher::new(&rule.host);
     let paths = match rule.http.as_ref() {
         Some(h) => &h.paths,
@@ -75,6 +83,7 @@ fn compile_rule(rule: &IngressRule, origin: &str, table: &mut RouteTable) {
             path: path_matcher,
             upstream,
             origin: origin.to_owned(),
+            policy: parse_ingress_policy(annotations, raw_path),
         });
     }
 }

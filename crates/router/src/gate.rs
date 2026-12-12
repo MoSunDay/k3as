@@ -17,12 +17,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::{header, StatusCode};
 use axum::response::Response;
 use tower::Service;
 
 use crate::endpoints::{resolve_with_state, EndpointsResolver};
-use crate::route::{RouteTable, UpstreamRef};
+use crate::ingress_policy::{
+    apply_response_headers, denied_response, is_path_denied, rewrite_stripped_uri,
+};
+use crate::route::{RouteRule, RouteTable, UpstreamRef};
 
 /// Parity with the Lua-era `conn::error_response(503, ...)` body (Q28).
 const NO_PEERS_BODY: &str = "no upstream peers available";
@@ -64,6 +68,20 @@ impl GatedRouter {
             route,
             resolver,
         }
+    }
+
+    /// Matched Ingress rule for `req`, when running in `GateRoute::Table` mode.
+    fn matched_rule(&self, req: &Request) -> Option<RouteRule> {
+        let GateRoute::Table(rx) = &self.route else {
+            return None;
+        };
+        let table = rx.borrow();
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        table.lookup(host, req.uri().path()).cloned()
     }
 
     /// The upstreams this request may target (empty = no route match).
@@ -127,13 +145,45 @@ impl Service<Request> for GatedRouter {
         <axum::Router as Service<Request>>::poll_ready(&mut self.inner, cx)
     }
 
-    fn call(&mut self, req: Request) -> Self::Future {
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        let matched = self.matched_rule(&req);
+        if let Some(rule) = matched.as_ref() {
+            if is_path_denied(&rule.policy, req.uri().path()) {
+                let resp = denied_response(rule.policy.deny_status);
+                return Box::pin(async move { Ok(resp) });
+            }
+        }
         if let Some(resp) = self.short_circuit(&req) {
             return Box::pin(async move { Ok(resp) });
         }
+        let policy = matched.as_ref().map(|r| r.policy.clone());
+        if let Some(rule) = matched.as_ref() {
+            if let (Some(prefix), Some(ihost)) =
+                (rule.policy.strip_prefix.as_deref(), rule.internal_host())
+            {
+                if let Some(new_uri) = rewrite_stripped_uri(req.uri(), prefix) {
+                    *req.uri_mut() = new_uri;
+                }
+                if let Some(orig_host) = req.headers().get(header::HOST).cloned() {
+                    req.headers_mut()
+                        .entry(HeaderName::from_static("x-forwarded-host"))
+                        .or_insert(orig_host);
+                }
+                if let Ok(pv) = HeaderValue::from_str(prefix) {
+                    req.headers_mut()
+                        .insert(HeaderName::from_static("x-forwarded-prefix"), pv);
+                }
+                if let Ok(hv) = HeaderValue::from_str(&ihost) {
+                    req.headers_mut().insert(header::HOST, hv);
+                }
+            }
+        }
         let mut inner = self.inner.clone();
         Box::pin(async move {
-            let resp = Service::call(&mut inner, req).await?;
+            let mut resp = Service::call(&mut inner, req).await?;
+            if let Some(pol) = policy.as_ref() {
+                apply_response_headers(&mut resp, pol);
+            }
             Ok(resp)
         })
     }
@@ -176,6 +226,7 @@ mod tests {
             path: PathMatcher::new("Prefix", "/"),
             upstream: UpstreamRef::port(upstream, 80),
             origin: "test".into(),
+            policy: crate::ingress_policy::RoutePolicy::default(),
         });
         t.finalise()
     }

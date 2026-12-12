@@ -172,10 +172,11 @@ fn fingerprint(
     for rule in table.rules() {
         let _ = write!(
             canon,
-            "rule host={} path={} upstream={}",
+            "rule host={} path={} upstream={} policy={:?}",
             host_key(&rule.host),
             path_key(&rule.path),
-            upstream_key(&rule.upstream)
+            upstream_key(&rule.upstream),
+            rule.policy
         );
         write_peers(&mut canon, &peers_of(&rule.upstream));
     }
@@ -319,6 +320,7 @@ mod tests {
             path: PathMatcher::new("Prefix", "/v1"),
             upstream: UpstreamRef::port("api", 80),
             origin: origin.to_string(),
+            policy: crate::ingress_policy::RoutePolicy::default(),
         });
         table.push(crate::route::RouteRule {
             host: HostMatcher::Any,
@@ -328,6 +330,7 @@ mod tests {
                 port: PortRef::Named("http".to_string()),
             },
             origin: origin.to_string(),
+            policy: crate::ingress_policy::RoutePolicy::default(),
         });
         if with_default {
             table = table.with_default(UpstreamRef::port("edge", 8080));
