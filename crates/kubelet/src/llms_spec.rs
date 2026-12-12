@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use api::llm::{LlmSpec, LlmStatus, API_VERSION, KIND};
 use serde_json::{json, Value};
 
+use crate::llms_metrics::{extract_hotswap_desired, LlmHotSwapDesired};
+
 const TEARDOWN_PENDING_ANNOTATION: &str = "init-pro.io/teardown-pending";
 
 /// Parsed node-side view of one `init-pro.io/v1 Llm` object (plain data).
@@ -24,6 +26,7 @@ pub struct LlmRecord {
     pub deleting: bool,
     pub teardown_hold_active: bool,
     pub spec_fingerprint: String,
+    pub hotswap: LlmHotSwapDesired,
 }
 
 /// Extract an [`LlmRecord`] from a raw API JSON object (pure).
@@ -66,6 +69,7 @@ pub fn parse_llm_record(obj: &Value) -> Option<LlmRecord> {
         .map(|s| !s.is_empty())
         .unwrap_or(false);
     let spec_fingerprint = runtime_spec_fingerprint(&spec);
+    let hotswap = extract_hotswap_desired(obj, &spec);
     Some(LlmRecord {
         key: format!("{namespace}/{name}"),
         namespace,
@@ -77,6 +81,7 @@ pub fn parse_llm_record(obj: &Value) -> Option<LlmRecord> {
         deleting,
         teardown_hold_active,
         spec_fingerprint,
+        hotswap,
     })
 }
 
@@ -86,12 +91,20 @@ pub fn is_bound_to_node(rec: &LlmRecord, node_name: &str) -> bool {
 }
 
 /// Deterministic FNV-1a 64-bit hex fingerprint of process-shaping `LlmSpec` fields.
+/// Strips hot-swappable active-model selectors (`models[*].default` and
+/// `runtime.defaultModel`) so declarative Host-RAM<->GPU swaps never restart ORLM.
 pub fn runtime_spec_fingerprint(spec: &LlmSpec) -> String {
+    let mut models: Vec<_> = spec.models.clone();
+    for m in &mut models {
+        m.default = false;
+    }
+    let mut runtime = spec.runtime.clone();
+    runtime.default_model = None;
     let payload = json!({
         "engine": spec.engine,
         "gpu": spec.gpu,
-        "models": spec.models,
-        "runtime": spec.runtime,
+        "models": models,
+        "runtime": runtime,
         "port": spec.serve.port,
     })
     .to_string();

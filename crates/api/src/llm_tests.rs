@@ -97,6 +97,7 @@ fn fully_populated_llm() -> Llm {
                 lazy_gpu: false,
                 keep_in_ram: true,
                 pin_model_weights: true,
+                default_model: Some("qwen4".to_string()),
             },
             serve: LlmServeSpec {
                 port: Some(9001),
@@ -116,8 +117,14 @@ fn fully_populated_llm() -> Llm {
         resident_models: vec!["qwen4".to_string(), "coder-fp8".to_string()],
         metrics: Some(LlmMetrics {
             requests_inflight: Some(2),
+            active_batch: Some(2),
             tokens_per_sec: Some(48.5),
             kv_cache_usage_pct: Some(31.2),
+            cache_salt_hit_ratio_pct: Some(82.4),
+            model_swaps_total: Some(3),
+            active_contexts: Some(4),
+            cross_model_sessions: Some(2),
+            last_model_switch_ms: Some(118.5),
             vram_used_mib: Some(44_044),
             max_context_tokens: Some(312_000),
         }),
@@ -351,4 +358,14 @@ fn admit_validates_llm_and_rejects_illegal_fields() {
             "case {label} must reject"
         );
     }
+}
+
+#[test]
+fn validate_llm_runtime_default_model_must_match_declared_alias() {
+    let mut llm = fully_populated_llm();
+    llm.spec.runtime.default_model = Some("coder-fp8".to_string());
+    assert!(crate::llm_validate::validate_llm_spec(&llm.spec).is_ok());
+    llm.spec.runtime.default_model = Some("ghost-model".to_string());
+    let err = crate::llm_validate::validate_llm_spec(&llm.spec).unwrap_err();
+    assert!(err.contains("defaultModel"), "unexpected err: {err}");
 }

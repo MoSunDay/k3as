@@ -45,7 +45,7 @@ pub fn validate_llm_spec(spec: &LlmSpec) -> Result<(), String> {
     }
     validate_gpu(&spec.gpu)?;
     validate_models(&spec.models)?;
-    validate_runtime(&spec.runtime)?;
+    validate_runtime(&spec.runtime, &spec.models)?;
     validate_serve(&spec.serve)?;
     Ok(())
 }
@@ -161,7 +161,7 @@ fn validate_models(models: &[LlmModelSpec]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_runtime(rt: &LlmRuntimeSpec) -> Result<(), String> {
+fn validate_runtime(rt: &LlmRuntimeSpec, models: &[LlmModelSpec]) -> Result<(), String> {
     if let Some(batch) = rt.max_batch {
         if !(1..=MAX_BATCH_ORLM).contains(&batch) {
             return Err(format!(
@@ -177,6 +177,18 @@ fn validate_runtime(rt: &LlmRuntimeSpec) -> Result<(), String> {
     }
     if let Some(dir) = &rt.spill_dir {
         validate_safe_abs_path(dir, "spec.runtime.spillDir")?;
+    }
+    if let Some(def) = &rt.default_model {
+        if def.trim().is_empty() || has_control(def) {
+            return Err(
+                "spec.runtime.defaultModel: must be non-empty without control chars".to_string(),
+            );
+        }
+        if !models.iter().any(|m| m.alias == *def) {
+            return Err(format!(
+                "spec.runtime.defaultModel: alias {def:?} not declared in spec.models"
+            ));
+        }
     }
     Ok(())
 }
