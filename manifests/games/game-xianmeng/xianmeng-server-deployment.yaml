@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xianmeng-server
+  namespace: game-xianmeng
+  labels:
+    app: xianmeng-server
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: xianmeng-server
+  template:
+    metadata:
+      labels:
+        app: xianmeng-server
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/xianmeng/server.toml=/data/xianmeng/server.toml:ro,/srv/xianmeng/web-client=/data/xianmeng/web-client:ro,/srv/xianmeng/assets=/data/xianmeng/assets:ro,/srv/xianmeng/data=/data/xianmeng/data:rw,/srv/xianmeng/backups=/data/xianmeng/backups:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: xianmeng-server
+          image: "/"
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              /usr/local/bin/xianmeng-server check-config --config /srv/xianmeng/server.toml
+              exec /usr/local/bin/xianmeng-server serve --config /srv/xianmeng/server.toml
+          env:
+            - name: RUST_LOG
+              value: "info"
+            - name: XIANMENG_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: xianmeng-secret
+                  key: XIANMENG_ADMIN_TOKEN
+          ports:
+            - name: http-ws
+              containerPort: 8082
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "4"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8082
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 15

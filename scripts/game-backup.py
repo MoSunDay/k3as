@@ -216,15 +216,42 @@ def backup_kop(out_dir: pathlib.Path) -> list[dict]:
     ]
 
 
+def detect_xianmeng_admin_url() -> str | None:
+    import urllib.request
+    candidate = os.environ.get("XIANMENG_DEFAULT_ADMIN_URL", "http://127.0.0.1:8082")
+    try:
+        with urllib.request.urlopen(f"{candidate.rstrip('/')}/health", timeout=2) as r:
+            if r.status == 200:
+                return candidate
+    except Exception:
+        return None
+    return None
+
+
+def fetch_xianmeng_admin_token() -> str | None:
+    tok = os.environ.get("XIANMENG_ADMIN_TOKEN")
+    if tok:
+        return tok
+    import urllib.request
+    api = os.environ.get("K3AS_APISERVER", "http://192.168.31.57:6443").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{api}/api/v1/namespaces/game-xianmeng/secrets/xianmeng-secret", timeout=5) as r:
+            obj = json.loads(r.read().decode("utf-8"))
+            val = (obj.get("data") or {}).get("XIANMENG_ADMIN_TOKEN", "")
+            return val.strip() or None
+    except Exception:
+        return None
+
+
 def backup_xianmeng(
     out_dir: pathlib.Path, db_override: str | None, admin_url: str | None
 ) -> list[dict]:
-    url = admin_url or os.environ.get("XIANMENG_ADMIN_URL")
+    url = admin_url or os.environ.get("XIANMENG_ADMIN_URL") or detect_xianmeng_admin_url()
     if url:
         import urllib.request
         t0 = time.monotonic()
         hdrs = {}
-        tok = os.environ.get("XIANMENG_ADMIN_TOKEN")
+        tok = fetch_xianmeng_admin_token()
         if tok:
             hdrs["X-Admin-Token"] = tok
         req = urllib.request.Request(f"{url.rstrip('/')}/admin/backup", data=b"", headers=hdrs, method="POST")
@@ -232,9 +259,14 @@ def backup_xianmeng(
             info = json.loads(resp.read().decode("utf-8"))
         if not info.get("ok") or not info.get("backup_path"):
             raise RuntimeError(f"xianmeng /admin/backup failed: {info}")
-        bak = pathlib.Path(info["backup_path"])
-        if not bak.is_absolute():
-            bak = pathlib.Path(os.environ.get("XIANMENG_WORKDIR", "/data/xianmeng")) / bak
+        raw_bak = str(info["backup_path"])
+        workdir = pathlib.Path(os.environ.get("XIANMENG_WORKDIR", "/data/xianmeng"))
+        if raw_bak.startswith("/srv/xianmeng/"):
+            bak = workdir / raw_bak.removeprefix("/srv/xianmeng/")
+        else:
+            bak = pathlib.Path(raw_bak)
+            if not bak.is_absolute():
+                bak = workdir / bak
         db_log = bak.with_suffix(".db-log")
         if db_log.exists() and db_log.stat().st_size > 0:
             raise RuntimeError(f"xianmeng hot backup left non-empty MVCC log: {db_log} ({db_log.stat().st_size} bytes)")

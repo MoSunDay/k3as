@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: xianforge-studio
+  namespace: game-xianmeng
+  labels:
+    app: xianforge-studio
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+spec:
+  type: ClusterIP
+  selector:
+    app: xianforge-studio
+  ports:
+    - name: http
+      port: 18085
+      targetPort: 18085
+      protocol: TCP

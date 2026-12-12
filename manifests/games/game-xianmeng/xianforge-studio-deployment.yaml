@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xianforge-studio
+  namespace: game-xianmeng
+  labels:
+    app: xianforge-studio
+    app.kubernetes.io/part-of: k3as-games
+    k3as.init-pro.io/game: xianmeng
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: xianforge-studio
+  template:
+    metadata:
+      labels:
+        app: xianforge-studio
+        app.kubernetes.io/part-of: k3as-games
+      annotations:
+        init-pro.io/rootfs: "/"
+        init-pro.io/host-mounts: "/srv/xianforge/assets=/data/xianmeng/assets:ro,/srv/xianforge/web=/data/xianmeng/web:ro,/srv/xianforge/dist=/data/xianmeng/dist:rw"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node04
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: xianforge-studio
+          image: "/"
+          command:
+            - /usr/local/bin/xianforge
+            - serve
+            - --host
+            - 0.0.0.0
+            - --port
+            - "18085"
+          env:
+            - name: XIANFORGE_ROOT
+              value: "/srv/xianforge"
+          ports:
+            - name: http
+              containerPort: 18085
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /api/overview
+              port: 18085
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/overview
+              port: 18085
+            initialDelaySeconds: 10
+            periodSeconds: 20
