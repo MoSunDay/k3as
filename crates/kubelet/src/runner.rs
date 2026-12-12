@@ -9,6 +9,7 @@
 //! nothing panics. Tracing target is `"init-pro"`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,7 @@ pub fn spawn(
         }
     };
     let desired: Arc<Mutex<BTreeMap<String, PodView>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let desired_synced = Arc::new(AtomicBool::new(false));
     // T7.2 (Q61): the shared GPU plane (durable ledger + inventory cache)
     // behind a std Mutex — critical sections never span an await.
     let gpu: crate::gpu::GpuHandle = Arc::new(std::sync::Mutex::new(crate::gpu::GpuRuntime::open(
@@ -91,6 +93,7 @@ pub fn spawn(
             client.clone(),
             cfg.node_name.clone(),
             desired.clone(),
+            desired_synced.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(sync_task(
@@ -98,6 +101,7 @@ pub fn spawn(
             cri.clone(),
             cfg.clone(),
             desired,
+            desired_synced,
             gpu.clone(),
             shutdown.clone(),
         )),
@@ -176,6 +180,7 @@ async fn watch_task(
     client: Arc<HttpJson>,
     node_name: String,
     desired: Desired,
+    synced: Arc<AtomicBool>,
     shutdown: infra::Shutdown,
 ) {
     let mut failures = 0u32;
@@ -184,7 +189,7 @@ async fn watch_task(
             return;
         }
         let started = Instant::now();
-        let ended = match watch_cycle(&client, &node_name, &desired, &shutdown).await {
+        let ended = match watch_cycle(&client, &node_name, &desired, &synced, &shutdown).await {
             Ok(()) => None,
             Err(_) if shutdown.is_triggered() => return,
             Err(e) => Some(e),
@@ -205,6 +210,7 @@ async fn watch_cycle(
     client: &HttpJson,
     node_name: &str,
     desired: &Desired,
+    synced: &AtomicBool,
     shutdown: &infra::Shutdown,
 ) -> Result<(), String> {
     // Relist: replace the desired map wholesale, then follow live events.
@@ -231,6 +237,7 @@ async fn watch_cycle(
         }
     }
     *desired.lock().await = map;
+    synced.store(true, Ordering::Release);
     let rv = list
         .pointer("/metadata/resourceVersion")
         .and_then(Value::as_str)
@@ -301,6 +308,7 @@ async fn sync_task(
     cri: Arc<dyn CriBackend>,
     cfg: KubeletConfig,
     desired: Desired,
+    desired_synced: Arc<AtomicBool>,
     gpu: crate::gpu::GpuHandle,
     shutdown: infra::Shutdown,
 ) {
@@ -342,6 +350,9 @@ async fn sync_task(
                 return;
             }
             _ = tick.tick() => {}
+        }
+        if !desired_synced.load(Ordering::Acquire) {
+            continue;
         }
         // C2: a cycle may be parked on a slow apiserver/CRI/registry call,
         // and the caller's shutdown join must not wait for it -- race the
