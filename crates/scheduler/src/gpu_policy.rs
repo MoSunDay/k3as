@@ -276,8 +276,7 @@ pub fn gpu_topology_fit_reason(workload: &Value, info: &NodeInfo) -> Option<Stri
     }
 
     let need = req.count.max(1) as f64;
-    let alloc = resources::node_allocatable_strict(&info.node, &req.resource);
-    let used = resources::node_requested(info, &req.resource);
+    let (alloc, used) = resources::node_gpu_capacity_and_used(info, &req.resource);
     if need > alloc - used + f64::EPSILON {
         let free = (alloc - used).max(0.0);
         return Some(format!(
