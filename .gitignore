@@ -52,3 +52,8 @@ __pycache__/
 LICENSES/*
 !LICENSES/Apache-2.0.txt
 !LICENSES/BSD-3-Clause.txt
+
+# Never commit real game Secrets or env files (TODO 06-2; only *.example is tracked)
+manifests/games/**/*.secret.yaml
+manifests/games/**/*.env
+!manifests/games/**/*.example
