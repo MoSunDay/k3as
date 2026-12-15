@@ -197,3 +197,88 @@ fn gpu2_unknown_resource_rejected() {
     );
     assert!(r.unwrap_err().contains("unknown GPU resource"));
 }
+
+fn inf4_mem_ledger() -> GpuLedger {
+    GpuLedger {
+        path: PathBuf::from("/tmp/unused"),
+        state: LedgerState::default(),
+    }
+}
+
+/// INF4: a device-less host-direct Pod is remembered while live, acked
+/// with the same `released` audit record GPU holders get, and its ack is
+/// kept CURRENT (re-stamped every [`RELEASED_REFRESH_SECS`]) so the
+/// Deployment Recreate hold's `at > teardown-since + margin` rule is met
+/// by a live node statement instead of a one-shot timestamp.
+#[test]
+fn inf4_device_less_host_direct_teardown_acked_and_kept_current() {
+    let mut l = inf4_mem_ledger();
+    // Live: remembered once (idempotent), never acked while alive.
+    assert!(l.note_host_direct("uid-web"));
+    assert!(!l.note_host_direct("uid-web"));
+    assert_eq!(l.host_direct_pending_uids(), vec!["uid-web".to_string()]);
+    assert!(l.state.released.is_empty());
+
+    // Teardown: the first ack writes the contract record; repeats are no-ops.
+    assert!(l.ack_released("uid-web", 100, "teardown-complete"));
+    assert!(!l.ack_released("uid-web", 101, "teardown-complete"));
+    assert_eq!(l.state.released.len(), 1);
+    let r = &l.state.released[0];
+    assert_eq!(r.pod_uid, "uid-web");
+    assert_eq!(r.reason, "teardown-complete");
+    assert_eq!(r.at, common::time::now_rfc3339(100));
+
+    // First assertion remembers the ack time; inside the refresh cadence
+    // nothing changes; past it the wire timestamp is re-stamped. The
+    // remembered FIRST ack time is never reset.
+    assert!(l.assert_released("uid-web", 100));
+    assert_eq!(l.state.host_direct_pending["uid-web"], 100);
+    assert!(!l.assert_released("uid-web", 100 + RELEASED_REFRESH_SECS - 1));
+    assert_eq!(l.state.released[0].at_unix, 100);
+    assert!(l.assert_released("uid-web", 100 + RELEASED_REFRESH_SECS));
+    assert_eq!(l.state.released[0].at_unix, 110);
+    assert_eq!(l.state.released[0].at, common::time::now_rfc3339(110));
+    assert_eq!(l.state.host_direct_pending["uid-web"], 100);
+
+    // Retention: the window closes RELEASED_RETENTION_SECS after the first
+    // ack; the Pod is forgotten (caller persists) and the record is left
+    // to age out through `prune_released`.
+    assert!(l.assert_released("uid-web", 695));
+    assert_eq!(l.state.released[0].at_unix, 695);
+    assert!(l.assert_released("uid-web", 100 + RELEASED_RETENTION_SECS));
+    assert!(l.host_direct_pending_uids().is_empty());
+    assert_eq!(l.state.released[0].at_unix, 695);
+    assert!(!l.prune_released(100 + RELEASED_RETENTION_SECS));
+    assert!(l.prune_released(695 + RELEASED_RETENTION_SECS + 1));
+
+    // An ack remembered for an un-noted Pod (GPU holder that never passed
+    // through `note_host_direct`) still starts its re-assertion window.
+    assert!(l.assert_released("uid-gpu", 300));
+    assert_eq!(l.state.host_direct_pending["uid-gpu"], 300);
+    assert_eq!(l.host_direct_pending_uids(), vec!["uid-gpu".to_string()]);
+}
+
+/// INF4: `host_direct_pending` is an additive v2 field — pre-INF4 ledger
+/// files (no such key) load with it empty, an empty map is never written
+/// (older binaries read the file unchanged), and a populated map round-trips.
+#[test]
+fn inf4_host_direct_pending_is_additive_and_wire_compatible() {
+    let pre_inf4 = serde_json::json!({
+        "version": 2,
+        "allocations": {},
+        "released": [
+            {"pod_uid": "pod-old", "at": "2026-12-12T00:00:00Z", "at_unix": 10,
+             "reason": "teardown-complete"}
+        ]
+    });
+    let state = parse_and_migrate_ledger(&pre_inf4.to_string()).unwrap();
+    assert!(state.host_direct_pending.is_empty());
+    let fresh = serde_json::to_string(&LedgerState::default()).unwrap();
+    assert!(!fresh.contains("host_direct_pending"), "{fresh}");
+
+    let mut l = inf4_mem_ledger();
+    assert!(l.note_host_direct("uid-web"));
+    assert!(l.assert_released("uid-web", 50));
+    let back = parse_and_migrate_ledger(&serde_json::to_string(&l.state).unwrap()).unwrap();
+    assert_eq!(back.host_direct_pending["uid-web"], 50);
+}

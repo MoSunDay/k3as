@@ -7,6 +7,24 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## Follow-up — 2026-12-15 游戏 LAN 可用性事故 (冒险岛 / MU 不能玩): 三处 MU 根因 + 旧入口 :8000 陷阱 + 浏览器门禁加固 + INF4 Recreate-hold kubelet 侧根因修复 (kubelet 610/0; clippy -p kubelet 0w) (非 sprint; 无 TODO 状态变化)
+
+**Goal:** 用户报「冒险岛、MU 都不能玩了」。排查结论分两层: (a) 游戏面——MU 在 LAN `/mu/` 路径下探针/相对 base/`server.xml` 镜像前缀三处根因 + 旧书签 `http://node04:8000/` 落在一个只会静态服务的 host-direct Pod 上 (登录页能起、`/ws` 404); (b) 平台面——修复过程中发现 INF4 Recreate-hold 在 kubelet 侧根本不可能被满足 (本次唯一代码面平台修复, 下详)。
+
+**kubelet (INF4 / T7.6 / Q62, `crates/kubelet/src/gpu{.rs,/ledger.rs,/lease.rs}`):**
+- **根因**: controllers `teardown_hold` 对 `strategy: Recreate` 的 host-direct/GPU Deployment 把新 RS 钉在 0, 直到宿主 node `status.initProRuntime.released[<podUID>].at > teardown-since + 60s` (S47 F3 时钟偏差 margin) 且 gpuLedger 无该 UID。但 kubelet 旧实现只在 GPU 账本 `release()` 时一次性写 `released`: (1) 无 GPU 的 host-direct Pod (如 `game-maple/maple-web`) 永远没有 ack → 永久 `Progressing=False/OldRuntimeTeardownPending`; (2) 即便是 GPU Pod, ack 在 hold 开始后几秒即写入, `at` 从不更新, 永远过不了 `since + 60s`。
+- **修复 (纯状态数学, 调用方时钟)**: `LedgerState.host_direct_pending: BTreeMap<uid, first_ack_unix>` (v2 加性字段, `serde(default)` + 空不序列化, 旧文件/旧二进制双向兼容); `prepare()` 在 `NotMeasured` 早返之前对每个 live 未删除 host-direct Pod `note_host_direct` 并持久化 (重启后仍可 ack); `release_finished()` 的监视集 = `allocated_uids ∪ host_direct_pending`, 对每个 done UID 依次 `release` (GPU 持有者) / `ack_released` (无设备 host-direct 首次写同形 `teardown-complete` 记录) / `assert_released` (记首次 ack 时间, 每 `RELEASED_REFRESH_SECS=10` 重戳 `at/at_unix`, `RELEASED_RETENTION_SECS=600` 后 forget 让记录自然老化), changed 即 save → node 心跳 `publish_snapshot` 把 CURRENT 时间戳带到 node 对象, hold 在旧 runtime 消失后 ~60–70s 自清。控制器契约与 margin 不变。
+- **测试 (+5)**: `gpu/ledger_tests.rs` `inf4_device_less_host_direct_teardown_acked_and_kept_current` (note 幂等 / ack 幂等 / 重戳 / forget + persist / 未 note 的 GPU ack 兜底) 与 `inf4_host_direct_pending_is_additive_and_wire_compatible` (pre-INF4 v2 文件加载、空不写、round-trip); `gpu_tests.rs` `inf4_prepare_notes_live_host_direct_pods_before_the_early_return` (Auto 未测量仍 note + 落盘, plain/deleted 不 note)、`inf4_device_less_host_direct_teardown_acks_once_then_reasserts` (live 不 ack、sandbox 仍在不 ack、done 恰 1 次首 ack + 重戳落盘)、`inf4_gpu_teardown_ack_is_restamped_after_release` (设备只释放一次, `at` 重戳)。
+- **部署口径**: 二进制侧修复, 随 `docs/ops-llm-and-games-runbook.md` §2.1 SOP rollout 到宿主 node 后生效; 在此之前 host-direct Deployment 模板变更仍需 §4.5 的「确认旧 runtime 已消失后清空 `teardown-since`/`teardown-pending`」紧急 workaround (本轮已用它恢复 maple 两次)。
+
+**games / scripts / docs (同日提交 `8bf1ab9`、`ec9f84e`、`bbef64a`、`1f7ac0b`):**
+- MU (`node02:/data/mu/mu` `a80838c`): readiness 探针改 7417 / web 相对 base + `window.__APP_BASE__` / `server.xml` 镜像 `X-Forwarded-Prefix`; 双入口 CDP 实证可玩 (`/mu/ws/game` 101 + 协议帧, `mu_role` 时间推进)。
+- 旧入口 `node04:8000` → `maple-web` Pod 改双容器: 静态服务移至 :8001 (Service targetPort 同步), 新增 `maple-legacy-redirect` (`scripts/maple-legacy-redirect.py`, 纯函数 selectors 循环) 把任意路径 302 到 `https://<router>/maple/...`; Maple 必须 HTTPS (`SharedArrayBuffer` 仅 secure context)。
+- `scripts/verify-maple-mu-router-e2e.py`: CDP 导航竞态容错 (`cdp_call(optional)` / `cdp_eval(optional)`), 新增 legacy :8000 → Router 落地断言; 最终 `MAPLE_MU_ROUTER_BROWSER_E2E_ALL_PASS` (17 OK)。
+- docs: runbook §4.5 KNOWN ISSUE 根因 + workaround + 修复口径、§7.5 旧入口必须重定向、`router-ingress-topology.md` transition 注记、`games-migration-inventory.md`。
+
+**验证记录:** `cargo fmt -p kubelet` PASS、`cargo build -p kubelet --locked` PASS、`cargo test -p kubelet --locked` **610 passed / 0 failed** (lib) + 24 integration passed / 0 failed、`cargo clippy -p kubelet --all-targets --locked -- -D warnings` 0 warnings。
+
 ## `v0.3.3-trial` — 全量 e2e 门禁闭环、安全真线测试与兼容性修复 (2372/0; clippy 0w; golden 97/0; all-gates 34/34 0-fail 0-skip; 2026-12-10)
 
 **Goal:** 补齐 `v0.3.1-trial` / `v0.3.2-trial` 安全加固项的端到端真线回归测试（`scripts/security-e2e.sh` `SEC1`–`SEC8`），在隔离 Linux 命名空间中不扰动宿主机活体租户 agent 的前提下跑通全部 11 道 `scripts/all-gates.sh` 门禁（补齐此前因宿主机 `cni0`/活体 agent 跳过的全部网络、CNI、NetworkPolicy、Service VIP 与真实栈 golden 断言），并同步闭环 e2e 过程新检出的 3 项真实兼容性/运行时缺陷（新增 2 条回归单测，总数 2370 → **2372 passed / 0 failed**）。

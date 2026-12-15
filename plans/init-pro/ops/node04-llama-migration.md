@@ -101,6 +101,19 @@ stale release ack never unblocks (timestamp must be newer than the
 hold's `init-pro.io/teardown-since`). Do not hand-edit
 `teardown-since`/`teardown-pending` annotations; fix the node side.
 
+Node-side ack contract (kubelet, fixed 2026-12-15): EVERY host-direct or
+GPU Pod of the old RS is acked, device-less ones included — the kubelet
+remembers live host-direct Pods in the GPU ledger, writes their
+`released` `teardown-complete` record once the Pod is gone from the
+desired set and the observed snapshot, and re-stamps that record every
+10s for 10 minutes so `at` passes `teardown-since + 60s` and the hold
+clears by itself ~60–70s after teardown. A node still running a
+pre-fix binary acks GPU holders once (never inside the margin) and
+device-less host-direct Pods never — the hold then stays
+`release-unacked` until the node is upgraded (Section 2.1 of
+`docs/ops-llm-and-games-runbook.md`, which also records the
+annotation-clearing emergency workaround).
+
 前置条件（S47 评审 F3）：控制面与 node04 的 NTP 偏差必须 ≤ 60s（确认
 margin = max(2×10s 心跳默认, 60s)）；超差时 teardown-hold 确认被延迟，
 `OldRuntimeTeardownPending` 消息携带 ack-at / teardown-since / margin

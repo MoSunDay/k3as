@@ -151,6 +151,14 @@ pub struct LedgerState {
     pub llm_allocations: BTreeMap<String, BTreeMap<String, AllocationEntry>>,
     #[serde(default)]
     pub released: Vec<ReleasedRecord>,
+    /// Host-direct Pods (Q60) seen alive — device-less ones included — that
+    /// INF4's Recreate hold waits on: pod UID -> unix time of the first
+    /// teardown ack (`0` while the Pod is still live). Remembered past Pod
+    /// deletion so [`super::ledger::GpuLedger::assert_released`] can keep the
+    /// node's `released` statement current until the hold confirms. Additive
+    /// field: v1/v2 files load with it empty (wire shape unchanged).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_direct_pending: BTreeMap<String, u64>,
 }
 
 impl Default for LedgerState {
@@ -160,6 +168,7 @@ impl Default for LedgerState {
             allocations: BTreeMap::new(),
             llm_allocations: BTreeMap::new(),
             released: Vec::new(),
+            host_direct_pending: BTreeMap::new(),
         }
     }
 }

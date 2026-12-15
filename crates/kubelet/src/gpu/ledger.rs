@@ -19,6 +19,11 @@ pub use super::lease::{
 
 /// Retention for `released` audit records: the most recent 10 minutes.
 pub const RELEASED_RETENTION_SECS: u64 = 600;
+/// INF4 re-assertion cadence (one kubelet heartbeat): a remembered teardown
+/// re-stamps its `released.at` this often so the Deployment hold's clock-skew
+/// rule (`at > teardown-since + margin`, S47 F3) is met by a CURRENT node
+/// statement instead of a one-shot timestamp written seconds after the hold began.
+pub const RELEASED_REFRESH_SECS: u64 = 10;
 /// Grace before entries whose owner vanished from the store are pruned
 /// (crash/retry loops of LIVE workloads never hit this — only store absence
 /// plus elapsed time does).
@@ -258,6 +263,89 @@ impl GpuLedger {
             owner_kind: kind,
         });
         true
+    }
+
+    /// Remember a live host-direct Pod (Q60, INF4). The Deployment Recreate hold
+    /// waits for a node ack from EVERY host-direct/GPU pod, but only GPU holders
+    /// ever pass through [`release`](Self::release), so device-less host-direct
+    /// pods (e.g. a game web root) must be remembered here while alive — after
+    /// deletion the desired set no longer says they were host-direct. Idempotent;
+    /// never resets an ack time already recorded. True when newly remembered.
+    pub fn note_host_direct(&mut self, pod_uid: &str) -> bool {
+        self.state
+            .host_direct_pending
+            .insert(pod_uid.to_string(), 0)
+            .is_none()
+    }
+
+    /// Pod UIDs remembered by [`note_host_direct`](Self::note_host_direct).
+    pub fn host_direct_pending_uids(&self) -> Vec<String> {
+        self.state.host_direct_pending.keys().cloned().collect()
+    }
+
+    /// First teardown ack for a Pod that held no device (INF4): the same
+    /// `status.initProRuntime.released` audit record [`release_owner`](Self::release_owner)
+    /// writes for GPU holders, so the controller-side hold confirms it alike.
+    /// Idempotent while a record survives retention; true when written.
+    pub fn ack_released(&mut self, pod_uid: &str, now_unix: u64, reason: &str) -> bool {
+        if self
+            .state
+            .released
+            .iter()
+            .any(|r| r.owner_kind == OwnerKind::Pod && r.pod_uid == pod_uid)
+        {
+            return false;
+        }
+        self.state.released.push(ReleasedRecord {
+            pod_uid: pod_uid.to_string(),
+            at: common::time::now_rfc3339(now_unix),
+            at_unix: now_unix,
+            reason: reason.to_string(),
+            owner_kind: OwnerKind::Pod,
+        });
+        true
+    }
+
+    /// Keep the teardown statement of `pod_uid` CURRENT (INF4 liveness): remember
+    /// the first ack, re-stamp `released.at` every [`RELEASED_REFRESH_SECS`] and
+    /// forget the Pod (letting its record age out) [`RELEASED_RETENTION_SECS`]
+    /// after that first ack. Pure state math over the caller's clock; true when
+    /// anything changed (the caller persists).
+    pub fn assert_released(&mut self, pod_uid: &str, now_unix: u64) -> bool {
+        let mut changed = false;
+        let first_ack = *self
+            .state
+            .host_direct_pending
+            .entry(pod_uid.to_string())
+            .or_insert(0);
+        if first_ack == 0 {
+            changed = true;
+        }
+        let expire =
+            first_ack != 0 && now_unix.saturating_sub(first_ack) >= RELEASED_RETENTION_SECS;
+        if expire {
+            self.state.host_direct_pending.remove(pod_uid);
+            changed = true;
+        } else if first_ack == 0 {
+            self.state
+                .host_direct_pending
+                .insert(pod_uid.to_string(), now_unix);
+        }
+        if !expire {
+            if let Some(r) = self
+                .state
+                .released
+                .iter_mut()
+                .find(|r| r.owner_kind == OwnerKind::Pod && r.pod_uid == pod_uid)
+            {
+                if now_unix.saturating_sub(r.at_unix) >= RELEASED_REFRESH_SECS {
+                    r.at = common::time::now_rfc3339(now_unix);
+                    r.at_unix = now_unix;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Drop stale `Pod` entries absent from `live_uids` past `RECONCILE_GRACE_SECS`.

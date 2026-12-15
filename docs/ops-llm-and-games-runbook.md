@@ -89,7 +89,8 @@ curl -sS http://192.168.31.159:8180/v1/models
      -d '{"metadata":{"annotations":{"init-pro.io/teardown-since":null,"init-pro.io/teardown-pending":null}}}' \
      http://192.168.31.57:6443/apis/apps/v1/namespaces/<ns>/deployments/<name>
    ```
-   Clearing both annotations makes `evaluate_recreate_hold` take the FastPath and the new Pod starts within seconds. Never clear them while the old container still runs (that is the race INF4 exists to prevent). Platform fix (kubelet must ack host-direct teardowns too) is registered as a follow-up.
+   Clearing both annotations makes `evaluate_recreate_hold` take the FastPath and the new Pod starts within seconds. Never clear them while the old container still runs (that is the race INF4 exists to prevent).
+   **Root cause (two kubelet gaps, both fixed in-repo 2026-12-15, `crates/kubelet/src/gpu{.rs,/ledger.rs,/lease.rs}`)**: (1) only GPU holders ever produced a `released` record, so device-less host-direct Pods never acked; (2) even GPU acks were written ONCE a few seconds after the hold began, so the controller's `at > teardown-since + 60s` clock-skew rule could never be met. The kubelet now remembers every live host-direct Pod in the GPU ledger (`host_direct_pending`, additive v2 field), acks its `teardown-complete` record once the Pod is gone from desired AND the observed snapshot, and re-stamps that record every 10s for 10 minutes so the hold completes by itself ~60–70s after the old runtime is gone. **The fix is binary-side**: it takes effect only after the hosting node runs a post-fix `init-pro` (Section 2.1 SOP). Until then the annotation-clearing workaround above is still required for any template change to a host-direct Deployment.
 
 ---
 
