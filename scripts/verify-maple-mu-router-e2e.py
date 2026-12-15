@@ -137,7 +137,22 @@ def wait_cdp_ws(cdp_port: int) -> str:
     raise RuntimeError("Chrome CDP did not become ready")
 
 
-async def cdp_call(ws, seq: list[int], method: str, params: dict | None, on_ev) -> dict:
+# CDP errors raised when the inspected page navigates mid-evaluation. Poll loops that
+# follow Page.navigate (e.g. /maple/ -> location.replace('./web/index.html')) must
+# treat these as "not yet", retry until the deadline, and only then fail.
+_NAV_TRANSIENT = (
+    "Inspected target navigated or closed",
+    "Execution context was destroyed",
+    "Cannot find context with specified id",
+    "Cannot find default execution context",
+)
+
+
+def _is_nav_transient(method: str, err: dict) -> bool:
+    return method == "Runtime.evaluate" and any(t in str(err.get("message", "")) for t in _NAV_TRANSIENT)
+
+
+async def cdp_call(ws, seq: list[int], method: str, params: dict | None, on_ev, optional: bool = False) -> dict:
     seq[0] += 1
     cid = seq[0]
     await ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
@@ -145,14 +160,17 @@ async def cdp_call(ws, seq: list[int], method: str, params: dict | None, on_ev) 
         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=45))
         if msg.get("id") == cid:
             if "error" in msg:
+                if optional and _is_nav_transient(method, msg["error"]):
+                    return {}
                 raise RuntimeError(f"CDP {method}: {msg}")
             return msg.get("result", {})
         on_ev(msg)
 
 
-async def cdp_eval(ws, seq: list[int], expr: str, on_ev):
-    r = await cdp_call(ws, seq, "Runtime.evaluate", {"expression": expr, "returnByValue": True}, on_ev)
-    return r.get("result", {}).get("value")
+async def cdp_eval(ws, seq: list[int], expr: str, on_ev, optional: bool = True):
+    """Runtime.evaluate; `optional=True` returns {} while the target is mid-navigation."""
+    r = await cdp_call(ws, seq, "Runtime.evaluate", {"expression": expr, "returnByValue": True}, on_ev, optional=optional)
+    return r.get("result", {}).get("value") or {}
 
 
 async def verify_maple(router_ip: str, ca_cert: str, spki: str, cdp_port: int) -> None:
