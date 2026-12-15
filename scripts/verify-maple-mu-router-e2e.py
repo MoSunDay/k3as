@@ -14,6 +14,7 @@ Pure-functional, zero-class verifier covering both Batch-1 flagship games over H
 3. LAN path aliases (https://<router-ip>/maple/ & /mu/, strip-prefix Ingress):
    - maple/mu static + WS aliases, mu SWF resource root must follow the stripped
      prefix (server.xml X-Forwarded-Prefix contract), Chrome boot for both SPAs.
+   - legacy node04:8000 bookmark -> Router redirect shim (it must never serve the client itself).
    - MU authenticated LAN gameplay (login -> /mu/play/1 -> /mu/ws/game frames) when
      MU_E2E_USER / MU_E2E_PASS are exported; otherwise skipped with a SKIP line.
 """
@@ -353,7 +354,7 @@ async def pump_events(ws, on_ev, seconds: float) -> None:
         on_ev(json.loads(raw))
 
 
-async def verify_lan_entries(router_ip: str, ca_cert: str, spki: str, cdp_port: int) -> None:
+async def verify_lan_entries(router_ip: str, ca_cert: str, spki: str, cdp_port: int, node04_ip: str) -> None:
     """LAN path aliases (strip-prefix Ingress) + MU authenticated LAN gameplay.
 
     The LAN entry serves the same builds under ``/maple`` and ``/mu``; the MU client
@@ -427,6 +428,25 @@ async def verify_lan_entries(router_ip: str, ca_cert: str, spki: str, cdp_port: 
             assert uniq >= 20, f"maple LAN monochrome frame: {uniq}"
             print(f"  [OK] maple LAN Chrome: path={st.get('path')} isolated=True unique_colors={uniq}", flush=True)
 
+            # Legacy bookmark http://<node04>:8000/ (pre-migration html-server port) must land in the
+            # Router: the shim 302s to /maple/ because its own same-origin /ws + /assets-ws would 404.
+            if node04_ip:
+                bad_before, ws_before = len(bad_http), len(ws_upgrades)
+                await cdp_call(ws, seq, "Page.navigate", {"url": f"http://{node04_ip}:8000/"}, on_ev)
+                deadline, st = time.monotonic() + 30, {}
+                while time.monotonic() < deadline:
+                    st = await cdp_eval(ws, seq, "({host: location.host, path: location.pathname, canvas: document.querySelectorAll('canvas').length, isolated: window.crossOriginIsolated === true})", on_ev)
+                    if st.get("canvas") and st.get("isolated") and st.get("host") == router_ip and "/maple/web/" in st.get("path", ""):
+                        break
+                    await asyncio.sleep(0.4)
+                assert st.get("host") == router_ip and "/maple/web/" in st.get("path", ""), f"legacy {node04_ip}:8000 did not redirect into the Router: {st}"
+                assert st.get("canvas") and st.get("isolated"), f"legacy :8000 redirect target did not boot: {st}"
+                await asyncio.sleep(2.0)
+                ups = ws_upgrades[ws_before:]
+                assert ups and all(u == 101 for u in ups), f"legacy :8000 WS upgrades after redirect: {ups}"
+                assert bad_http[bad_before:] == [], f"legacy :8000 redirect produced HTTP errors: {bad_http[bad_before:]}"
+                print(f"  [OK] legacy {node04_ip}:8000 -> {router_ip}/maple/web/ boots (WS 101 x{len(ups)}, 0 HTTP errors)", flush=True)
+
             # mu LAN: SPA boots under /mu/
             await cdp_call(ws, seq, "Page.navigate", {"url": f"{origin}/mu/"}, on_ev)
             deadline, val = time.monotonic() + 20, {}
@@ -481,12 +501,13 @@ def main() -> int:
     ap.add_argument("--ca-cert", default="/tmp/k3as-router-ca.crt")
     ap.add_argument("--tls-cert", default="/tmp/k3as-router-tls.crt")
     ap.add_argument("--cdp-port", type=int, default=19250)
+    ap.add_argument("--node04-ip", default="192.168.31.159", help="node hosting the legacy maple :8000 redirect shim ('' skips that check)")
     args = ap.parse_args()
 
     spki = compute_cert_spki(args.tls_cert)
     asyncio.run(verify_maple(args.router_ip, args.ca_cert, spki, args.cdp_port))
     asyncio.run(verify_mu(args.router_ip, args.ca_cert, spki, args.cdp_port + 1))
-    asyncio.run(verify_lan_entries(args.router_ip, args.ca_cert, spki, args.cdp_port + 2))
+    asyncio.run(verify_lan_entries(args.router_ip, args.ca_cert, spki, args.cdp_port + 2, args.node04_ip))
     print("MAPLE_MU_ROUTER_BROWSER_E2E_ALL_PASS", flush=True)
     return 0
 

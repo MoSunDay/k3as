@@ -95,7 +95,7 @@
 | `:8180` | `node02`, `node04` | `k3as-server` / `k3as-agent` LLM Router | Same (`openrusty.service` retired in `05-2`) | **LIVE / CLEAN** |
 | `:80`, `:8088` | `node04` | Unused `nginx.service` | Retire in Init `09` | No conflict |
 | `:8484`, `:7575` | `node04` | Docker `ms-game-server` | `game-maple` `clone3` Pod (`hostNetwork` / direct bind on cutover) | Stop Docker before cutover |
-| `:8000`, `:8090`, `:8765` | `node04` | Docker `maplestory-wasm-*` | `game-maple` internal ClusterIP / pod ports -> Router | Stop Docker after Router verified |
+| `:8000`, `:8090`, `:8765` | `node04` | Docker `maplestory-wasm-*` | `game-maple` internal ClusterIP / pod ports -> Router; `:8000` re-bound by the host-direct `maple-web` Pod's `maple-legacy-redirect` container (302 -> Router `/maple/`, static server on `:8001`) | Docker stopped (`07-1`); `:8000` kept as redirect shim until the legacy bookmark is retired |
 | `:3306` | `node04` | Host `mysql.service` (`127.0.0.1`) | `game-maple` MySQL (`clone3` or loopback Service) | Cutover controlled in `07-1` |
 | `:83`, `:8092`, `:8093`, `:8086` | `node02` | Host `nginx.service` (MU, dhzg, KOP) | Unified `openrusty` Router `:80`/`:443` | Retire per-game -> stop `nginx` in `09-3` |
 | `:3308`, `:843`, `:4088`, `:4089`, `:7417`, `:7517`, `:9001`, `:8083`, `:9999` | `node02` | `mu-*.service` (loopback-protected) | `game-mu` `clone3` Pods (loopback/ClusterIP, `:8083` via Router) | Stop `mu-*.service` during cutover `07-3` |

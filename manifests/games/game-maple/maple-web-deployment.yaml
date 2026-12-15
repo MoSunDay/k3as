@@ -27,17 +27,19 @@ spec:
         kubernetes.io/hostname: node04
       terminationGracePeriodSeconds: 30
       containers:
+        # Static client behind the Router. Bound on :8001 (host netns via rootfs "/") so the
+        # legacy node04:8000 address below can be turned into a Router redirect (07-1/07-2).
         - name: maple-web
           image: "/"
           command:
             - /usr/local/bin/maple-web-server
             - --port
-            - "8000"
+            - "8001"
             - --directory
             - /srv/maple-wasm
           ports:
             - name: http
-              containerPort: 8000
+              containerPort: 8001
               protocol: TCP
           resources:
             requests:
@@ -49,8 +51,45 @@ spec:
           readinessProbe:
             httpGet:
               path: /web/config.json
-              port: 8000
+              port: 8001
             initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8001
+            initialDelaySeconds: 5
+            periodSeconds: 15
+        # Legacy entry shim: the pre-migration bookmark http://<node04>:8000/ boots the WASM
+        # client but its same-origin /ws + /assets-ws upgrades 404 (SameOriginRouter derives
+        # them from window.location), so the login screen can never connect. 302 everything to
+        # the Router LAN alias instead. Script ships on the node04 host rootfs (runbook §7).
+        - name: maple-legacy-redirect
+          image: "/"
+          command:
+            - /usr/bin/python3   # absolute: nsrun exec has no PATH (relative names ENOENT)
+            - /usr/local/bin/maple-legacy-redirect
+            - --port
+            - "8000"
+            - --base
+            # HTTPS on purpose: the pthread WASM client needs SharedArrayBuffer, which only
+            # exists in a secure context; the plain-http LAN alias loads but cannot run it.
+            - https://192.168.31.57/maple
+          ports:
+            - name: legacy-http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 1
             periodSeconds: 5
           livenessProbe:
             tcpSocket:

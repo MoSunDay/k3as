@@ -11,7 +11,9 @@ spec:
   selector:
     app: maple-web
   ports:
+    # Service contract for the Router stays maple-web:8000; the static container itself
+    # listens on 8001 because the legacy node04:8000 shim owns :8000 in the host netns.
     - name: http
       port: 8000
-      targetPort: 8000
+      targetPort: 8001
       protocol: TCP
