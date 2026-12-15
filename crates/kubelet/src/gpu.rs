@@ -174,7 +174,11 @@ pub fn prepare(
     let capable = status::gpu_capable(cfg.engine_builtin, cfg.builtin_rootfs, cfg.engine_builtin);
     let live: std::collections::BTreeSet<String> =
         desired.values().map(|v| v.uid.clone()).collect();
-    if rt.ledger.reconcile(&live, now_unix) {
+    let mut ledger_changed = rt.ledger.reconcile(&live, now_unix);
+    // INF4: remember live host-direct pods BEFORE any early return so a
+    // device-less one (e.g. a game web root) still gets its teardown ack.
+    ledger_changed |= note_host_direct_pods(rt, desired);
+    if ledger_changed {
         let _ = rt.ledger.save();
     }
     let totals = match rt.totals() {
@@ -277,29 +281,60 @@ fn block_pod(
     }
 }
 
+/// INF4: remember every live host-direct Pod (Q60) in the ledger so
+/// [`release_finished`] can ack its teardown for the Deployment Recreate hold
+/// (the hold waits on ALL host-direct pods, not only GPU holders).
+fn note_host_direct_pods(
+    rt: &mut GpuRuntime,
+    desired: &BTreeMap<String, crate::objects::PodView>,
+) -> bool {
+    let mut changed = false;
+    for view in desired.values() {
+        if !view.deleted && view_is_host_direct(view) && rt.ledger.note_host_direct(&view.uid) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The teardown-completion pass AFTER `execute` (GPU4): release the
 /// ledger entries of every pod whose containers/sandbox teardown the
 /// kubelet finished (gone from the desired set AND from the observed
-/// snapshot), appending the `teardown-complete` audit records. Uses the
-/// PRE-execute snapshot deliberately (same race-free one-cycle-later
-/// contract as the volume cleanup pass).
+/// snapshot), appending the `teardown-complete` audit records — for GPU
+/// holders AND device-less host-direct pods alike (INF4) — and keep those
+/// `status.initProRuntime.released` timestamps CURRENT while the
+/// Deployment Recreate hold may still be waiting on them. Returns the
+/// number of FIRST acks this cycle. Uses the PRE-execute snapshot
+/// deliberately (same race-free one-cycle-later contract as the volume
+/// cleanup pass).
 pub fn release_finished(
     rt: &mut GpuRuntime,
     desired: &BTreeMap<String, PodView>,
     snap: &crate::sync::Snapshot,
     now_unix: u64,
 ) -> usize {
-    let done = sync::completed_gpu_teardowns(&rt.ledger.allocated_uids(), desired, snap);
-    let mut released = 0;
+    // GPU holders plus every remembered host-direct pod (INF4): the Deployment
+    // hold needs a node ack for both, device or not.
+    let mut watched: std::collections::BTreeSet<String> =
+        rt.ledger.allocated_uids().into_iter().collect();
+    watched.extend(rt.ledger.host_direct_pending_uids());
+    let done =
+        sync::completed_gpu_teardowns(&watched.into_iter().collect::<Vec<_>>(), desired, snap);
+    let (mut first_acks, mut changed) = (0, false);
     for uid in &done {
-        if rt.ledger.release(uid, now_unix, "teardown-complete") {
-            released += 1;
+        let freed_device = rt.ledger.release(uid, now_unix, "teardown-complete");
+        let acked_deviceless = rt.ledger.ack_released(uid, now_unix, "teardown-complete");
+        // Re-assert on later cycles so `released.at` outlives the hold's skew margin.
+        let asserted = rt.ledger.assert_released(uid, now_unix);
+        if freed_device || acked_deviceless {
+            first_acks += 1;
         }
+        changed |= freed_device || acked_deviceless || asserted;
     }
-    if released > 0 {
+    if changed {
         let _ = rt.ledger.save();
     }
-    released
+    first_acks
 }
 
 /// Lock + [`prepare`] in one call — the runner's per-cycle entry (the

@@ -152,3 +152,184 @@ fn gpu_t72_completed_teardowns_need_desired_and_observed_absence() {
     });
     assert!(sync::completed_gpu_teardowns(&["uid-1".to_string()], &desired, &snap).is_empty());
 }
+
+/// A host-direct Pod with NO device (Q60 `/` rootfs, e.g. a game web root):
+/// the INF4 hold waits on it exactly like on a GPU holder.
+fn host_direct_web_pod() -> PodView {
+    pod_with_request(&[("init-pro.io/rootfs", "/")], None)
+}
+
+fn builtin_cfg(dir: &Path) -> KubeletConfig {
+    let mut cfg = KubeletConfig::new("http://127.0.0.1:1", "n", dir.to_path_buf());
+    cfg.engine_builtin = true;
+    cfg.builtin_rootfs = crate::engine::RootfsMode::Host;
+    cfg
+}
+
+/// INF4: `prepare` remembers every live host-direct Pod — device-less ones
+/// included — BEFORE the `NotMeasured` early return, and persists the note
+/// so a restart between deletion and release still acks. Plain Pods and
+/// already-deleted views are never noted.
+#[test]
+fn inf4_prepare_notes_live_host_direct_pods_before_the_early_return() {
+    let dir = std::env::temp_dir().join(format!("gpu-inf4-note-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Auto source before the first heartbeat detection: totals unmeasured.
+    let mut rt = GpuRuntime::open(&dir, GpuInventorySource::Auto);
+    let cfg = builtin_cfg(&dir);
+    let mut table = crate::env_fetch::EnvTable::new();
+
+    let web = host_direct_web_pod();
+    let prepared = prepare(&mut rt, &cfg, &view_in_map(&web), &mut table, 100);
+    assert!(prepared.devices.is_empty());
+    assert!(
+        table.is_empty(),
+        "device-less pods never enter the env table"
+    );
+    assert_eq!(
+        rt.ledger.host_direct_pending_uids(),
+        vec!["uid-1".to_string()]
+    );
+    assert_eq!(
+        reopen_ledger(&dir).host_direct_pending_uids(),
+        vec!["uid-1".to_string()],
+        "note persisted"
+    );
+
+    // Plain pod: not noted. Deleted host-direct view: not noted.
+    let plain = plain_pod();
+    prepare(&mut rt, &cfg, &view_in_map(&plain), &mut table, 101);
+    let mut gone = host_direct_web_pod();
+    gone.uid = "uid-gone".into();
+    gone.deleted = true;
+    prepare(&mut rt, &cfg, &view_in_map(&gone), &mut table, 102);
+    assert_eq!(
+        rt.ledger.host_direct_pending_uids(),
+        vec!["uid-1".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reopen the ledger file alone (what a restarted agent would see).
+fn reopen_ledger(dir: &Path) -> ledger::GpuLedger {
+    ledger::GpuLedger::open(ledger_path(dir))
+}
+
+fn sandbox_with_uid(uid: &str) -> Snapshot {
+    let mut snap = Snapshot::default();
+    snap.sandboxes.push(crate::cri_backend::SandboxView {
+        id: "sb".into(),
+        state: "SANDBOX_READY".into(),
+        labels: BTreeMap::new(),
+        name: "p".into(),
+        namespace: "default".into(),
+        uid: uid.into(),
+        ip: None,
+    });
+    snap
+}
+
+/// INF4: a deleted device-less host-direct Pod gets exactly ONE first
+/// `teardown-complete` ack (the same `status.initProRuntime.released`
+/// record GPU holders get) once its sandbox is gone; later cycles only
+/// re-assert the timestamp, and the re-stamp is persisted.
+#[test]
+fn inf4_device_less_host_direct_teardown_acks_once_then_reasserts() {
+    let dir = std::env::temp_dir().join(format!("gpu-inf4-ack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rt = GpuRuntime::open(
+        &dir,
+        GpuInventorySource::Fake {
+            resource: "nvidia.com/gpu".to_string(),
+            count: 1,
+        },
+    );
+    let cfg = builtin_cfg(&dir);
+    let mut table = crate::env_fetch::EnvTable::new();
+    let web = host_direct_web_pod();
+    prepare(&mut rt, &cfg, &view_in_map(&web), &mut table, 100);
+
+    // Still desired: no ack.
+    let empty_snap = Snapshot::default();
+    assert_eq!(
+        release_finished(&mut rt, &view_in_map(&web), &empty_snap, 101),
+        0
+    );
+    // Deleted but the sandbox is still observed: teardown in flight, no ack.
+    let no_desired = BTreeMap::new();
+    assert_eq!(
+        release_finished(&mut rt, &no_desired, &sandbox_with_uid("uid-1"), 102),
+        0
+    );
+    assert!(rt.ledger.state.released.is_empty());
+
+    // Gone from desired AND observed: exactly one first ack.
+    assert_eq!(release_finished(&mut rt, &no_desired, &empty_snap, 103), 1);
+    assert_eq!(rt.ledger.state.released.len(), 1);
+    let r = &rt.ledger.state.released[0];
+    assert_eq!(
+        (r.pod_uid.as_str(), r.reason.as_str(), r.at_unix),
+        ("uid-1", "teardown-complete", 103)
+    );
+    assert_eq!(rt.ledger.state.host_direct_pending["uid-1"], 103);
+    // Inside the refresh cadence: nothing changes, nothing to persist.
+    assert_eq!(release_finished(&mut rt, &no_desired, &empty_snap, 105), 0);
+    assert_eq!(rt.ledger.state.released[0].at_unix, 103);
+    // Past the cadence: the timestamp is re-stamped AND persisted.
+    assert_eq!(
+        release_finished(
+            &mut rt,
+            &no_desired,
+            &empty_snap,
+            103 + ledger::RELEASED_REFRESH_SECS
+        ),
+        0
+    );
+    assert_eq!(rt.ledger.state.released[0].at_unix, 113);
+    assert_eq!(
+        reopen_ledger(&dir).state.released[0].at_unix,
+        113,
+        "re-stamp persisted for the node heartbeat"
+    );
+    assert_eq!(rt.ledger.state.host_direct_pending["uid-1"], 103);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// INF4: a GPU holder's one-shot `released.at` is likewise kept current
+/// after `release` (the hold's margin rule needs `at > teardown-since +
+/// 60s`, which a timestamp written seconds after the hold began never
+/// satisfies); the device itself is freed exactly once.
+#[test]
+fn inf4_gpu_teardown_ack_is_restamped_after_release() {
+    let dir = std::env::temp_dir().join(format!("gpu-inf4-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rt = GpuRuntime::open(
+        &dir,
+        GpuInventorySource::Fake {
+            resource: "nvidia.com/gpu".to_string(),
+            count: 1,
+        },
+    );
+    let cfg = builtin_cfg(&dir);
+    let mut table = crate::env_fetch::EnvTable::new();
+    let gpu = gpu_pod(&[("init-pro.io/rootfs", "/")], "1");
+    let prepared = prepare(&mut rt, &cfg, &view_in_map(&gpu), &mut table, 200);
+    assert!(prepared.devices_for("default/p", "c").is_some());
+
+    let (no_desired, snap) = (BTreeMap::new(), Snapshot::default());
+    assert_eq!(release_finished(&mut rt, &no_desired, &snap, 300), 1);
+    assert!(rt.ledger.allocated_uids().is_empty(), "device freed once");
+    assert_eq!(rt.ledger.state.released.len(), 1);
+    assert_eq!(rt.ledger.state.released[0].at_unix, 300);
+    assert_eq!(release_finished(&mut rt, &no_desired, &snap, 305), 0);
+    assert_eq!(rt.ledger.state.released[0].at_unix, 300);
+    assert_eq!(
+        release_finished(&mut rt, &no_desired, &snap, 310),
+        0,
+        "no second first-ack"
+    );
+    assert_eq!(rt.ledger.state.released[0].at_unix, 310);
+    assert_eq!(rt.ledger.state.released.len(), 1);
+    assert_eq!(rt.ledger.state.host_direct_pending["uid-1"], 300);
+    let _ = std::fs::remove_dir_all(&dir);
+}
