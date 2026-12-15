@@ -145,15 +145,19 @@ spec:
             limits:
               cpu: "4"
               memory: "3Gi"
+          # 4089 is the client gateway: every TCP connect makes
+          # ClientUpwardHandler.channelConnected dial 127.0.0.1:4088 and
+          # never recycle it, exhausting the netns ephemeral ports. Probe the
+          # leak-free game HTTP servlet instead (verified: 0 socket growth).
           readinessProbe:
             tcpSocket:
-              port: 4089
+              port: 7417
             initialDelaySeconds: 12
             periodSeconds: 5
             failureThreshold: 18
           livenessProbe:
             tcpSocket:
-              port: 4089
+              port: 7417
             initialDelaySeconds: 45
             periodSeconds: 15
             failureThreshold: 6

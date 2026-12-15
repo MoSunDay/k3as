@@ -122,3 +122,24 @@ ssh node02 'bash -s node02' < /root/k3as/scripts/verify-host-cleanup.sh
 bash /root/k3as/scripts/verify-host-cleanup.sh pods
 ```
 - **Periodic automation**: invoke `python3 /root/k3as/scripts/games-patrol.py --format json` from an `opencoder` `/schedule` cron job (non-zero exit code on any check failure, with exact `scope`/`check`/`target` attribution).
+
+---
+
+## 7. Game Client Entry Invariants (learned from the 2026-12-15 "MU / Maple unplayable" incident)
+
+1. **Never probe `mu-game:4089` (or any game gateway port)**: every TCP connect triggers `ClientUpwardHandler.channelConnected` -> `GatewaySocketClient.connect(127.0.0.1:4088)` and the dial is never reclaimed. One kubelet tcpSocket probe produced 56k ESTAB sockets and `EADDRNOTAVAIL` in the pod netns. Probe the HTTP servlet (`7417`) instead — `manifests/games/game-mu/mu-core-statefulset.yaml` carries the comment.
+2. **LAN path aliases are not free**: under `strip-prefix` the LAN host only serves `/<game>/...`; absolute asset/resource URLs fall through to the `code-grapher` catch-all SPA and return HTML. Two rules follow:
+   - SPA builds must resolve their base from `location.pathname` at boot (MU: `window.__APP_BASE__` + Vite `base: "./"`; Maple WASM: `basePrefix` in `index.html`).
+   - Backends minting absolute URLs must mirror the Router's `X-Forwarded-Prefix` (MU `server.xml` -> `<res ip="/mu/qj/res_pristine"/>`, `<cfgpath ip="/mu/qj/configs"/>`). Without it the MU client requested `/qj/configs/90011.swf` at the domain root, got HTML, and never reached the game server.
+3. **Client socket endpoints stay loopback**: MU keeps `<login ip="127.0.0.1" port="4089"/>` because Ruffle `socketProxy` maps `127.0.0.1:{4089,14189,843}` to the same-origin `/ws/game` bridge on both entries. Do not "fix" them to the node IP.
+4. **Browser gameplay gate** (the only gate that catches the whole class above):
+   ```bash
+   ssh node02 'cat /root/k3as-d/server/server/router-tls/ca.crt' > /tmp/k3as-router-ca.crt
+   ssh node02 'cat /root/k3as-d/server/server/router-tls/tls.crt' > /tmp/k3as-router-tls.crt
+   # Section 3 covers both LAN aliases; exporting a test account also runs the
+   # authenticated MU gameplay leg (login -> /mu/play/1 -> /mu/ws/game frames).
+   MU_E2E_USER=<web-account> MU_E2E_PASS=<password> \
+     python3 /root/k3as/scripts/verify-maple-mu-router-e2e.py \
+       --router-ip 192.168.31.57 --ca-cert /tmp/k3as-router-ca.crt --tls-cert /tmp/k3as-router-tls.crt
+   ```
+   Positive gameplay evidence beyond the WS frames: `mu-game` logs `CenterManager - one player s1.<name> enter game`, and `mugame_0001.mu_role.login_time/logout_time` advance for the test account.

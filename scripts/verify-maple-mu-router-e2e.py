@@ -11,12 +11,18 @@ Pure-functional, zero-class verifier covering both Batch-1 flagship games over H
      /dlq/index.php legacy redirects, /admin isolated login, /api/servers & /qj/gl_web/server.xml,
      Ruffle Flash WASM gzip (application/wasm), /ws/game disconnect+reconnect x2, cross-origin rejection,
      and *.php 404 + hardened deny-paths 403 security defense.
+3. LAN path aliases (https://<router-ip>/maple/ & /mu/, strip-prefix Ingress):
+   - maple/mu static + WS aliases, mu SWF resource root must follow the stripped
+     prefix (server.xml X-Forwarded-Prefix contract), Chrome boot for both SPAs.
+   - MU authenticated LAN gameplay (login -> /mu/play/1 -> /mu/ws/game frames) when
+     MU_E2E_USER / MU_E2E_PASS are exported; otherwise skipped with a SKIP line.
 """
 
 import argparse
 import asyncio
 import base64
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -313,6 +319,144 @@ async def verify_mu(router_ip: str, ca_cert: str, spki: str, cdp_port: int) -> N
         shutil.rmtree(prof, ignore_errors=True)
 
 
+async def pump_events(ws, on_ev, seconds: float) -> None:
+    """Drain CDP events for `seconds` so buffered network events reach on_ev."""
+    deadline = time.monotonic() + seconds
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=left)
+        except asyncio.TimeoutError:
+            return
+        except Exception:
+            return
+        on_ev(json.loads(raw))
+
+
+async def verify_lan_entries(router_ip: str, ca_cert: str, spki: str, cdp_port: int) -> None:
+    """LAN path aliases (strip-prefix Ingress) + MU authenticated LAN gameplay.
+
+    The LAN entry serves the same builds under ``/maple`` and ``/mu``; the MU client
+    resource roots must follow the stripped prefix (server.xml X-Forwarded-Prefix).
+    Full in-game login runs only when MU_E2E_USER / MU_E2E_PASS are exported.
+    """
+    print("=== 3. LAN path aliases (https://<router-ip>/maple/ & /mu/) ===", flush=True)
+    origin = f"https://{router_ip}"
+
+    # 3a. maple LAN: static entry + WS aliases
+    st_idx, _, b_idx = raw_https_req(router_ip, router_ip, "/maple/web/index.html", ca_cert)
+    assert st_idx == 200 and b"<html" in b_idx.lower(), (st_idx, b_idx[:80])
+    for path in ("/maple/ws", "/maple/assets-ws"):
+        s, head, _ = ws_open(router_ip, router_ip, path, origin, ca_cert, True)
+        s.close()
+        assert head.startswith("HTTP/1.1 101"), f"maple LAN {path} -> {head}"
+    print("  [OK] maple LAN /maple/web/index.html 200 + /maple/ws & /maple/assets-ws 101", flush=True)
+
+    # 3b. mu LAN: SWF resource root under /mu + WS alias + root-/qj tripwire
+    st_cfg, hdr_cfg, _ = raw_https_req(router_ip, router_ip, "/mu/qj/configs/90011.swf", ca_cert)
+    assert st_cfg == 200 and "shockwave" in hdr_cfg.lower(), (st_cfg, hdr_cfg)
+    st_root, hdr_root, _ = raw_https_req(router_ip, router_ip, "/qj/configs/90011.swf", ca_cert)
+    assert "shockwave" not in hdr_root.lower(), (
+        "LAN host unexpectedly serves /qj at the domain root; the server.xml "
+        f"X-Forwarded-Prefix contract changed (st={st_root}, ct={hdr_root})"
+    )
+    s, head, _ = ws_open(router_ip, router_ip, "/mu/ws/game", origin, ca_cert, True)
+    s.close()
+    assert head.startswith("HTTP/1.1 101"), f"mu LAN /mu/ws/game -> {head}"
+    print("  [OK] mu LAN /mu/qj/configs/90011.swf (200 SWF) + /mu/ws/game 101 + root /qj tripwire", flush=True)
+
+    # 3c. Chrome LAN boot for both entries; authenticated MU gameplay when creds are exported
+    user, pwd = os.environ.get("MU_E2E_USER", ""), os.environ.get("MU_E2E_PASS", "")
+    prof = tempfile.mkdtemp(prefix="lan_reg_")
+    proc = launch_chrome(cdp_port, prof, f"MAP mu.k3as.local {router_ip}", spki)
+    try:
+        ws_url = wait_cdp_ws(cdp_port)
+        js_errors, bad_http, ws_upgrades, ws_frames = [], [], [], []
+        def on_ev(ev):
+            m, p = ev.get("method", ""), ev.get("params", {})
+            if m == "Runtime.exceptionThrown":
+                js_errors.append(str(p.get("exceptionDetails", {}).get("text", "")))
+            elif m == "Network.responseReceived":
+                r = p.get("response", {})
+                u, st = r.get("url", ""), r.get("status", 0)
+                if st >= 400 and "/api/auth/me" not in u:
+                    bad_http.append(f"{st} {u}")
+            elif m == "Network.webSocketHandshakeResponseReceived":
+                ws_upgrades.append(p.get("response", {}).get("status"))
+            elif m == "Network.webSocketFrameReceived":
+                ws_frames.append(p.get("response", {}).get("payloadData", ""))
+        seq = [0]
+        async with websockets.connect(ws_url, max_size=64 * 1024 * 1024, ping_interval=None) as ws:
+            for mod in ("Page.enable", "Runtime.enable", "Network.enable"):
+                await cdp_call(ws, seq, mod, None, on_ev)
+
+            # maple LAN: WASM client boots + renders under /maple/web/
+            await cdp_call(ws, seq, "Page.navigate", {"url": f"{origin}/maple/"}, on_ev)
+            deadline, st = time.monotonic() + 30, {}
+            while time.monotonic() < deadline:
+                st = await cdp_eval(ws, seq, "({path: location.pathname, canvas: document.querySelectorAll('canvas').length, isolated: window.crossOriginIsolated === true})", on_ev)
+                if st.get("canvas") and st.get("isolated") and "/maple/web/" in st.get("path", ""):
+                    break
+                await asyncio.sleep(0.4)
+            assert st.get("canvas") and st.get("isolated"), f"maple LAN page did not boot: {st}"
+            await asyncio.sleep(2.0)
+            shot = await cdp_call(ws, seq, "Page.captureScreenshot", {"format": "png"}, on_ev)
+            fp = Path(prof) / "maple_lan.png"
+            fp.write_bytes(base64.b64decode(shot["data"]))
+            uniq = int(np.unique(np.asarray(Image.open(fp).convert("RGB")).reshape(-1, 3), axis=0).shape[0])
+            assert uniq >= 20, f"maple LAN monochrome frame: {uniq}"
+            print(f"  [OK] maple LAN Chrome: path={st.get('path')} isolated=True unique_colors={uniq}", flush=True)
+
+            # mu LAN: SPA boots under /mu/
+            await cdp_call(ws, seq, "Page.navigate", {"url": f"{origin}/mu/"}, on_ev)
+            deadline, val = time.monotonic() + 20, {}
+            while time.monotonic() < deadline:
+                val = await cdp_eval(ws, seq, "({text: document.body ? document.body.innerText : '', base: window.__APP_BASE__})", on_ev)
+                if "选服大厅" in val.get("text", ""):
+                    break
+                await asyncio.sleep(0.25)
+            assert "选服大厅" in val.get("text", ""), f"mu LAN SPA did not boot: {val}"
+            assert val.get("base") == "/mu/", f"mu LAN __APP_BASE__={val.get('base')}"
+            print("  [OK] mu LAN Chrome: SPA boot __APP_BASE__=/mu/", flush=True)
+
+            if not (user and pwd):
+                print("  [SKIP] mu LAN authenticated gameplay (export MU_E2E_USER/MU_E2E_PASS)", flush=True)
+            else:
+                login = await cdp_call(ws, seq, "Runtime.evaluate", {
+                    "expression": "fetch('api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},"
+                                  "body:JSON.stringify({username:%r,password:%r})}).then(r=>r.status)" % (user, pwd),
+                    "returnByValue": True, "awaitPromise": True}, on_ev)
+                assert login.get("result", {}).get("value") == 200, f"mu LAN login failed: {login}"
+                xml = await cdp_call(ws, seq, "Runtime.evaluate", {
+                    "expression": "fetch('qj/gl_web/server.xml').then(r=>r.text())",
+                    "returnByValue": True, "awaitPromise": True}, on_ev)
+                body = xml.get("result", {}).get("value", "")
+                assert '<res ip="/mu/qj/res_pristine"/>' in body, f"server.xml missing LAN prefix: {body[:200]}"
+                print("  [OK] mu LAN authenticated server.xml carries /mu/qj/res_pristine", flush=True)
+
+                ws_frames.clear()
+                ws_upgrades.clear()
+                await cdp_call(ws, seq, "Page.navigate", {"url": f"{origin}/mu/play/1"}, on_ev)
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline and len(ws_frames) < 5:
+                    await pump_events(ws, on_ev, 0.5)
+                assert 101 in ws_upgrades, f"mu LAN /mu/ws/game upgrades: {ws_upgrades}"
+                assert len(ws_frames) >= 5, f"mu LAN gameplay produced {len(ws_frames)} WS frames"
+                qj_bad = [b for b in bad_http if "/mu/qj/" in b]
+                assert not qj_bad, f"mu LAN SWF resource failures: {qj_bad}"
+                assert not js_errors, f"mu LAN JS exceptions: {js_errors}"
+                print(f"  [OK] mu LAN gameplay: /mu/ws/game 101 + {len(ws_frames)} protocol frames + 0 SWF 4xx", flush=True)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(prof, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--router-ip", default="192.168.31.57")
@@ -324,6 +468,7 @@ def main() -> int:
     spki = compute_cert_spki(args.tls_cert)
     asyncio.run(verify_maple(args.router_ip, args.ca_cert, spki, args.cdp_port))
     asyncio.run(verify_mu(args.router_ip, args.ca_cert, spki, args.cdp_port + 1))
+    asyncio.run(verify_lan_entries(args.router_ip, args.ca_cert, spki, args.cdp_port + 2))
     print("MAPLE_MU_ROUTER_BROWSER_E2E_ALL_PASS", flush=True)
     return 0
 

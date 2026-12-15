@@ -40,6 +40,11 @@ All routes share the same live `openrusty` Ingress gateway (`0.0.0.0:80` & `0.0.
    ```
 3. **Transition period dual-run**:
    - Hardcoded legacy client ports (`node02:83/:8092/:8093`, `node04:80/:8000/...`) remain untouched until each game's dedicated cutover TODO in Initiatives `07`–`09`, where parallel NodePort / redirect transition is verified before retiring legacy Nginx/Docker units.
+4. **Strip-prefix contract for LAN aliases** (load-bearing for MU gameplay):
+   - The Router stamps `X-Forwarded-Prefix: /<game>` (and rewrites `Host`/URI) whenever a `strip-prefix` annotation fires (`crates/router/src/gate.rs`).
+   - Frontends served under an alias MUST use relative asset bases (MU: Vite `base: "./"` + runtime `window.__APP_BASE__`); otherwise the LAN host answers absolute asset URLs from the `code-grapher` catch-all and the SPA ships a blank page.
+   - Backends that mint absolute resource URLs MUST mirror `X-Forwarded-Prefix`: MU's dynamic `server.xml` prepends it to `<res>`/`<cfgpath>` (`mu_domain::server::render_server_xml`, hostile values collapse to `/`). Socket endpoints stay `127.0.0.1:<port>` because Ruffle `socketProxy` rewrites them to the same-origin `/ws/game` bridge.
+   - Regression gate: `scripts/verify-maple-mu-router-e2e.py` section 3 asserts the SWF resource root (`/mu/qj/configs/90011.swf` 200 `application/x-shockwave-flash`), the root-`/qj` tripwire, the `server.xml` prefix (authenticated), and live `/mu/ws/game` protocol frames.
 
 ## 4. Verification
 
