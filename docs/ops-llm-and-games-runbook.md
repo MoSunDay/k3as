@@ -102,6 +102,11 @@ curl -sS http://192.168.31.159:8180/v1/models
   ```
 - **Emergency rollback to pre-migration host services**:
   - Every cutover stored a tested `rollback.sh` under `node02:/root/k3as-backups/{07-3,07-4,08-1,08-2,08-3,09-1,09-2}/` and `node04:/root/k3as-backups/{07-1,07-2,08-3,09-2}/`. Scale down or delete the `k3as` Deployment first to release ports, then run the target `rollback.sh`.
+- **KNOWN ISSUE (2026-12-15): `games-backup-node02-daily` CronWorkflow fails at the MU mysqldump leg.** The backup Pod runs in its own PID/net namespaces, so `k3as-game-backup` cannot see the host `mysqld` process and its `nsenter -t <pid> -n` fallback never engages; mysqldump then aims at the Pod's own loopback and exits with `Can't connect to server on '127.0.0.1' (115)`. `mu`/`dhzg`/`kop` therefore had no fresh snapshot since 2026-12-12. **Mitigation until the engine gains a host-PID escape (or MySQL is exposed on the pod IP): run the host-side backup after every change and at least daily** —
+  ```bash
+  ssh node02 '/usr/local/bin/k3as-game-backup --node node02'
+  ```
+  A host-side run is equivalent (same artifact layout + `.sha256` manifests) and `games-patrol.py` accepts it as the freshness source of record. `games-backup-node04-daily` is unaffected (maple/xianmeng DBs are host-reachable).
 
 ---
 
