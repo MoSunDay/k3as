@@ -17,7 +17,10 @@ pub use crate::llm_route::{
     LLM_STREAM_TIMEOUT_MS,
 };
 
+use crate::llm_external::{load_and_probe_external_peers, merge_external_peers};
+
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Storage key prefix for `init-pro.io/v1 Llm` resources.
 pub fn llms_prefix() -> KeyPrefix {
@@ -76,6 +79,9 @@ pub fn supervise_llm_storage(
                     }
                 }
             };
+            let ext_peers = tokio::task::spawn_blocking(load_and_probe_external_peers)
+                .await
+                .unwrap_or_default();
             {
                 let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
                 map.clear();
@@ -84,6 +90,7 @@ pub fn supervise_llm_storage(
                         map.insert(view.key.clone(), view);
                     }
                 }
+                merge_external_peers(&mut map, &ext_peers);
                 let _ = tx.send_replace(Arc::new(compile_llm_table(&map)));
             }
             let mut stream = match store.watch(&prefix, Some(rev.saturating_add(1))).await {
@@ -93,9 +100,17 @@ pub fn supervise_llm_storage(
                     continue;
                 }
             };
+            let mut ext_tick = tokio::time::interval(EXTERNAL_PROBE_INTERVAL);
+            ext_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
+                    _ = ext_tick.tick() => {
+                        let ext = tokio::task::spawn_blocking(load_and_probe_external_peers).await.unwrap_or_default();
+                        let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
+                        merge_external_peers(&mut map, &ext);
+                        let _ = tx.send_replace(Arc::new(compile_llm_table(&map)));
+                    }
                     ev = stream.recv() => match ev {
                         Some(WatchEvent::Put(e)) => {
                             let mut map = state.lock().unwrap_or_else(|e| e.into_inner());

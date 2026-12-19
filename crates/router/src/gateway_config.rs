@@ -14,8 +14,8 @@
 use std::net::SocketAddr;
 
 use openrusty_core::config::{
-    validate, BalancerKind, Config, EgressConfig, HealthConfig, IngressConfig, PeerConfig,
-    RouteConfig, ServerConfig, UpstreamConfig,
+    validate, AdminConfig, BalancerKind, Config, EgressConfig, HealthConfig, IngressConfig,
+    PeerConfig, RouteConfig, ServerConfig, UpstreamConfig, DEFAULT_MAX_BODY_BYTES,
 };
 
 #[cfg(test)]
@@ -50,10 +50,17 @@ fn base_config_with_plugins(
             // Single-socket shape: `listen` above stays the sole authority
             // while `listeners` is empty (openrusty `effective_listeners`).
             listeners: Vec::new(),
+            log_file: None,
             // Mirrors openrusty's serde default (`default_shutdown_grace_ms`).
             shutdown_grace_ms: 5_000,
+            max_connections: 10_000,
+            client_body_timeout_ms: 120_000,
+            response_idle_timeout_ms: 300_000,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         },
+        admin: AdminConfig::default(),
         plugins,
+        dynamic: None,
         upstreams: Vec::new(),
         routes: Vec::new(),
         // Inert by construction: the router compiles Ingress routes itself
@@ -97,6 +104,7 @@ fn upstream_entry(name: String, peers: Vec<PeerWeight>) -> UpstreamConfig {
                 weight: p.weight,
             })
             .collect(),
+        tls: None,
         health: passive_health(),
     }
 }

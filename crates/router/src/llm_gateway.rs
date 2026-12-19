@@ -30,10 +30,10 @@ use crate::llm_watch::{
     compile_llm_openrusty_config, llm_table_fingerprint, render_aggregated_models_json,
     resolve_model_internal_host, resolve_model_pool, LlmRouteTable,
 };
-use crate::plugins::{KvSchedulerConfig, RouterPluginsSpec};
+use crate::plugins::{LlmPluginStackConfig, RouterPluginsSpec};
 use crate::serve;
 
-const MAX_ROUTING_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ROUTING_BODY_BYTES: usize = 128 * 1024 * 1024;
 const STICKY_TTL: Duration = Duration::from_secs(300);
 const STICKY_MAX_ENTRIES: usize = 4096;
 
@@ -62,23 +62,125 @@ pub struct RequestRoutingHints {
     pub salt: Option<String>,
 }
 
+fn scan_json_string_field(body: &[u8], target: &str) -> Option<String> {
+    let mut i = 0usize;
+    let n = body.len();
+    while i < n && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n || body[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        while i < n && body[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        match body[i] {
+            b'"' => {
+                let (key, next_i) = read_json_str(body, i)?;
+                i = next_i;
+                while i < n && body[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < n && body[i] == b':' {
+                    i += 1;
+                    while i < n && body[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if depth == 1 && key == target && i < n && body[i] == b'"' {
+                        let (val, _) = read_json_str(body, i)?;
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    } else if depth == 1 && key == "extra_body" && target.starts_with("extra_body.") && i < n && body[i] == b'{' {
+                        let sub_key = &target["extra_body.".len()..];
+                        if let Some(v) = scan_json_string_field(&body[i..], sub_key) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn read_json_str(body: &[u8], start: usize) -> Option<(String, usize)> {
+    if body.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = Vec::new();
+    while i < body.len() {
+        let b = body[i];
+        if b == b'\\' && i + 1 < body.len() {
+            out.push(body[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            return Some((String::from_utf8_lossy(&out).into_owned(), i + 1));
+        }
+        if out.len() < 512 {
+            out.push(b);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_multipart_model(body: &[u8]) -> Option<String> {
+    let needle = br#"name="model""#;
+    let pos = body.windows(needle.len()).position(|w| w == needle)?;
+    let rest = &body[pos + needle.len()..];
+    let sep_pos = rest
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .or_else(|| rest.windows(2).position(|w| w == b"\n\n").map(|p| p + 2))?;
+    let val_bytes = &rest[sep_pos..];
+    let end = val_bytes
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(val_bytes.len());
+    let s = std::str::from_utf8(&val_bytes[..end]).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
 /// Extract `model` and the first non-empty salt key (`cache_salt`, `prompt_cache_key`,
-/// `session_id`) from a JSON request body (pure).
+/// `session_id`, `extra_body.cache_salt`) via O(N) zero-DOM streaming scan (safe for 128MiB 4K bodies).
 pub fn extract_routing_hints(body: &[u8]) -> RequestRoutingHints {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return RequestRoutingHints::default();
-    };
-    let str_field = |k: &str| {
-        val.get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let model = str_field("model");
-    let salt = str_field("cache_salt")
-        .or_else(|| str_field("prompt_cache_key"))
-        .or_else(|| str_field("session_id"));
+    if let Some(m) = scan_json_string_field(body, "model") {
+        let salt = scan_json_string_field(body, "cache_salt")
+            .or_else(|| scan_json_string_field(body, "prompt_cache_key"))
+            .or_else(|| scan_json_string_field(body, "session_id"))
+            .or_else(|| scan_json_string_field(body, "extra_body.cache_salt"));
+        return RequestRoutingHints { model: Some(m), salt };
+    }
+    let salt = scan_json_string_field(body, "cache_salt")
+        .or_else(|| scan_json_string_field(body, "prompt_cache_key"))
+        .or_else(|| scan_json_string_field(body, "session_id"))
+        .or_else(|| scan_json_string_field(body, "extra_body.cache_salt"));
+    let model = scan_multipart_model(body);
     RequestRoutingHints { model, salt }
 }
 
@@ -122,6 +224,8 @@ fn is_inference_post(method: &Method, path: &str) -> bool {
                 | "/v1/completions"
                 | "/v1/responses"
                 | "/v1/embeddings"
+                | "/v1/audio/transcriptions"
+                | "/v1/audio/translations"
                 | "/completion"
         )
 }
@@ -161,7 +265,12 @@ async fn dispatch_request(
 
     if method == Method::GET && path == "/health" {
         let models: Vec<&str> = table.models.iter().map(|m| m.alias.as_str()).collect();
-        if table.all_peers.is_empty() {
+        if path.starts_with("/openrusty/") || path == "/metrics" {
+        req.headers_mut().remove(HOST);
+        return inner.oneshot(req).await.unwrap_or_else(|e| match e {});
+    }
+
+    if table.all_peers.is_empty() {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({"status": "unavailable", "ready_instances": 0, "models": []}),
@@ -194,7 +303,7 @@ async fn dispatch_request(
         let Ok(bytes) = axum::body::to_bytes(body, MAX_ROUTING_BODY_BYTES).await else {
             return json_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                &json!({"error": {"message": "request body exceeds 16MiB limit", "type": "invalid_request_error"}}),
+                &json!({"error": {"message": "request body exceeds 128MiB limit", "type": "invalid_request_error"}}),
             );
         };
         let hints = extract_routing_hints(&bytes);
@@ -218,12 +327,22 @@ async fn dispatch_request(
                 }
                 Some(pool.internal_host.clone())
             }
-            _ => hints
-                .salt
-                .as_deref()
-                .and_then(|s| sticky_get(&sticky, s))
-                .and_then(|alias| resolve_model_internal_host(&table, &alias))
-                .map(str::to_string),
+            _ => {
+                if path.starts_with("/v1/audio/") {
+                    table
+                        .models
+                        .iter()
+                        .find(|m| m.alias.to_ascii_lowercase().contains("asr"))
+                        .map(|m| m.internal_host.clone())
+                } else {
+                    hints
+                        .salt
+                        .as_deref()
+                        .and_then(|s| sticky_get(&sticky, s))
+                        .and_then(|alias| resolve_model_internal_host(&table, &alias))
+                        .map(str::to_string)
+                }
+            }
         };
         parts.headers.remove(TRANSFER_ENCODING);
         if let Ok(cl) = HeaderValue::from_str(&bytes.len().to_string()) {
@@ -302,7 +421,7 @@ pub async fn spawn_llm_gateway(
 ) -> std::io::Result<LlmGatewayHandle> {
     let effective_plugins = match plugins {
         RouterPluginsSpec::Disabled => {
-            RouterPluginsSpec::VllmKvScheduler(KvSchedulerConfig::default())
+            RouterPluginsSpec::LlmFullStack(LlmPluginStackConfig::from_env())
         }
         other => other,
     };
