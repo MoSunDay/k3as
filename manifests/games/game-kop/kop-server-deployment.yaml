@@ -49,7 +49,7 @@ spec:
             - name: KOP_GS_RESOURCE
               value: "/srv/kop/resource"
             - name: KOP_WS_BIND
-              value: "0.0.0.0:18086"
+              value: "192.168.31.57:18086"
             - name: KOP_WS_ORIGINS
               value: "http://kop.k3as.local,https://kop.k3as.local,http://192.168.31.57,https://192.168.31.57,http://127.0.0.1,https://127.0.0.1"
             - name: KOP_WS_IDLE_SECS

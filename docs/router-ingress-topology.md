@@ -57,3 +57,18 @@ python3 scripts/verify-router-topology.py \
   --apiserver http://192.168.31.57:6443 \
   --ca-cert /tmp/k3as-router-ca.crt
 ```
+
+
+## 5. Unified 3-Node LLM Gateway & OpenRusty WASM Plugins
+
+Both `node02:8180` (`k3as-server`) and `node04:8180` (`k3as-agent`), plus `https://llm.k3as.local` and `http(s)://192.168.31.57/llm/`, run the embedded OpenRusty LLM gateway (`max_body_bytes = 128 MiB`) with:
+
+- **Dynamic + External 3-Node Peer Merge (`crates/router/src/llm_external.rs`)**:
+  - **`node03` (`192.168.31.224`)**: Dynamic `init-pro.io/v1 Llm` CRs (`Qwen3.8-27B-FP8` on `:9003`, `Qwen4-35B-A3B-FP8` on `:9001`, native 4K/1080p multimodal ORLM).
+  - **`node04` (`192.168.31.159`)**: External peers from `/etc/k3as/llm-external-peers.json` — `llama-server` (`:8081`, `Qwen3.8-27B-TURBO-Fable` with `mmproj-BF16.gguf` multimodal) and `ollama-embed` (`:11434`, `qwen3:32b`, `qwen3:32b-ctx6k`, `bge-m3:latest`).
+  - **`node02` (`192.168.31.57`)**: External peers — vLLM (`:8000`, `Qwen/Qwen3-ASR-1.7B` via `/v1/audio/transcriptions`) and Ollama (`:11434`, `qwen2.5vl:7b`, `qwen3:8b`).
+- **4 Embedded WASM Plugins (`crates/router/assets/*.wasm`)**:
+  1. `llm-auth` (config `/etc/k3as/llm-auth.conf`, `0600`, SHA-256 digests only, `mode = optional|enforce|off`)
+  2. `vllm-kv-scheduler` (multimodal-safe `cache_salt` affinity, `X-OpenRusty-Salt-Status`, `X-OpenRusty-KV-Peer`)
+  3. `llm-token-meter` (`/openrusty/llm/usage` JSON + `openrusty_llm_tokens_total`)
+  4. `llm-monitor` (`/openrusty/llm/monitor` JSON + `openrusty_llm_{requests,salt_routing,auth,ttft,e2e}*` on `/openrusty/metrics`)

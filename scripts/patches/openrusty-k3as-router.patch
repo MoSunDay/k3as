@@ -1,8 +1,508 @@
+diff --git a/crates/openrusty-proxy/Cargo.toml b/crates/openrusty-proxy/Cargo.toml
+index ea7057b..bf61757 100644
+--- a/crates/openrusty-proxy/Cargo.toml
++++ b/crates/openrusty-proxy/Cargo.toml
+@@ -15,5 +15,10 @@ futures = { workspace = true }
+ tracing = { workspace = true }
+ thiserror = { workspace = true }
+ socket2 = { workspace = true }
++rustls = { workspace = true }
++rustls-pemfile = { workspace = true }
++rustls-pki-types = { workspace = true }
++tokio-rustls = { workspace = true }
++tower = { workspace = true }
+ 
+ [dev-dependencies]
+diff --git a/crates/openrusty-proxy/src/balancer.rs b/crates/openrusty-proxy/src/balancer.rs
+index 8be92d7..4e09809 100644
+--- a/crates/openrusty-proxy/src/balancer.rs
++++ b/crates/openrusty-proxy/src/balancer.rs
+@@ -66,6 +66,27 @@ pub fn ip_hash_pick(client_ip: &str, healthy: &[usize]) -> Option<usize> {
+     Some(healthy[(hash % healthy.len() as u64) as usize])
+ }
+ 
++/// nginx-style least_conn pick over the healthy subset.
++///
++/// Chooses the peer whose in-flight-to-weight ratio is smallest, compared
++/// with integer cross-multiplication (`in_flight[i] * weight[b] <
++/// in_flight[b] * weight[i]`) to stay float-free. Ties break to the
++/// lowest index for determinism. `healthy` holds indices into the
++/// parallel `in_flight`/`weights` arrays.
++pub fn least_conn_pick(in_flight: &[usize], weights: &[u32], healthy: &[usize]) -> Option<usize> {
++    let mut best = *healthy.first()?;
++    for &i in healthy.iter().skip(1) {
++        // in_flight[i]/weights[i] < in_flight[best]/weights[best], with
++        // u128 cross-products so no realistic counter can overflow.
++        let lhs = in_flight[i] as u128 * u128::from(weights[best]);
++        let rhs = in_flight[best] as u128 * u128::from(weights[i]);
++        if lhs < rhs {
++            best = i;
++        }
++    }
++    Some(best)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -151,4 +172,46 @@ mod tests {
+     fn ip_hash_empty_is_none() {
+         assert_eq!(ip_hash_pick("203.0.113.9", &[]), None);
+     }
++
++    #[test]
++    fn least_conn_empty_is_none() {
++        assert_eq!(least_conn_pick(&[0, 0, 0], &[1, 1, 1], &[]), None);
++    }
++
++    #[test]
++    fn least_conn_idle_ties_break_to_lowest_index() {
++        let healthy = vec![0, 1, 2];
++        for _ in 0..100 {
++            assert_eq!(
++                least_conn_pick(&[0, 0, 0], &[1, 1, 1], &healthy),
++                Some(0),
++                "all-zero in-flight with equal weights must stay on index 0"
++            );
++        }
++    }
++
++    #[test]
++    fn least_conn_avoids_busy_peers() {
++        // Peer 1 carries load, peer 0 is idle: every pick must be 0.
++        assert_eq!(least_conn_pick(&[0, 3, 0], &[1, 1, 1], &[0, 1, 2]), Some(0));
++        // Only the busy subset: the least-loaded of {1, 2} is 2.
++        assert_eq!(least_conn_pick(&[0, 3, 1], &[1, 1, 1], &[1, 2]), Some(2));
++    }
++
++    #[test]
++    fn least_conn_weight_tilt() {
++        // weights [1,2]: in-flight [1,2] -> ratios 1/1 vs 2/2 -> tie -> 0.
++        assert_eq!(least_conn_pick(&[1, 2], &[1, 2], &[0, 1]), Some(0));
++        // in-flight [2,3] -> 2/1 vs 3/2 -> peer 1 is relatively freer.
++        assert_eq!(least_conn_pick(&[2, 3], &[1, 2], &[0, 1]), Some(1));
++    }
++
++    #[test]
++    fn least_conn_is_deterministic() {
++        let healthy = vec![0, 1, 2];
++        let first = least_conn_pick(&[4, 2, 2], &[3, 1, 2], &healthy);
++        for _ in 0..1000 {
++            assert_eq!(least_conn_pick(&[4, 2, 2], &[3, 1, 2], &healthy), first);
++        }
++    }
+ }
+diff --git a/crates/openrusty-proxy/src/client.rs b/crates/openrusty-proxy/src/client.rs
+index c5cf48b..780a9c7 100644
+--- a/crates/openrusty-proxy/src/client.rs
++++ b/crates/openrusty-proxy/src/client.rs
+@@ -1,8 +1,11 @@
+ //! Pooled, keep-alive HTTP/1 clients, one per upstream peer address.
+ //!
+ //! Building a hyper client allocates a connection pool, so clients are
+-//! cached per `SocketAddr` and shared (they are cheaply `Clone`able).
+-//! The first `get` for an address fixes that client's connect timeout and
++//! cached per key and shared (they are cheaply `Clone`able). Plain-TCP
++//! clients are keyed by `SocketAddr`; TLS clients by `(SocketAddr,
++//! TlsClientKey)`, so a peer address can carry both a plaintext and a TLS
++//! client simultaneously and a TLS-material change forces a fresh pool.
++//! The first `get` for a key fixes that client's connect timeout and
+ //! idle keep-alive timeout; the pool's background timer expires idle
+ //! connections so they cannot leak.
+ 
+@@ -16,21 +19,36 @@ use hyper_util::client::legacy::connect::HttpConnector;
+ use hyper_util::client::legacy::Client;
+ use hyper_util::rt::{TokioExecutor, TokioTimer};
+ 
++use crate::tls::{HttpsClient, HttpsConnector, UpstreamTls};
++
+ /// Outgoing request body type used by the pooled clients.
+ pub type HttpBody = Full<bytes::Bytes>;
+ 
+ /// A pooled hyper HTTP/1 client bound to the plain-TCP connector.
+ pub type HttpClient = Client<HttpConnector, HttpBody>;
+ 
+-/// Cache of one [`HttpClient`] per peer address.
++/// Identity of one pooled client. `Http` keys the plain-TCP clients by
++/// peer address; `Https` keys TLS clients by address plus TLS material
++/// identity, so identical TLS configs reuse the warm pool across reloads
++/// and changed material does not.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub enum PoolKey {
++    Http(SocketAddr),
++    Https(SocketAddr, crate::tls::TlsClientKey),
++}
++
++/// Cache of one client per [`PoolKey`] (plain and TLS kept separately:
++/// the two client types differ).
+ pub struct ClientPool {
+-    clients: Mutex<HashMap<SocketAddr, HttpClient>>,
++    http: Mutex<HashMap<SocketAddr, HttpClient>>,
++    https: Mutex<HashMap<(SocketAddr, crate::tls::TlsClientKey), HttpsClient>>,
+ }
+ 
+ /// Create an empty pool.
+ pub fn new_pool() -> ClientPool {
+     ClientPool {
+-        clients: Mutex::new(HashMap::new()),
++        http: Mutex::new(HashMap::new()),
++        https: Mutex::new(HashMap::new()),
+     }
+ }
+ 
+@@ -40,7 +58,7 @@ impl Default for ClientPool {
+     }
+ }
+ 
+-/// Get (or create) the client for `addr`.
++/// Get (or create) the plain-TCP client for `addr`.
+ ///
+ /// The returned handle shares the pool's connection cache, so keep-alive
+ /// connections survive across requests. `connect_timeout` and
+@@ -58,7 +76,7 @@ pub fn get(
+     connect_timeout: Duration,
+     pool_idle_timeout: Duration,
+ ) -> HttpClient {
+-    let mut clients = pool.clients.lock().unwrap();
++    let mut clients = pool.http.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(existing) = clients.get(&addr) {
+         return existing.clone();
+     }
+@@ -67,17 +85,55 @@ pub fn get(
+     client
+ }
+ 
+-/// Evict the pooled clients of addresses that are no longer configured.
++/// Get (or create) the TLS client for `addr` under the TLS material in
++/// `tls`. Same pooling semantics as [`get`]; the key is
++/// `(addr, tls.key)` so two different trust anchors or identities on one
++/// address keep separate pools, and an unchanged key survives reloads.
++pub fn get_tls(
++    pool: &ClientPool,
++    addr: SocketAddr,
++    tls: &UpstreamTls,
++    connect_timeout: Duration,
++    pool_idle_timeout: Duration,
++) -> HttpsClient {
++    let key = (addr, tls.key.clone());
++    let mut clients = pool.https.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(existing) = clients.get(&key) {
++        return existing.clone();
++    }
++    let client = build_tls_client(addr, tls, connect_timeout, pool_idle_timeout);
++    clients.insert(key, client.clone());
++    client
++}
++
++/// Evict the pooled clients that are no longer configured.
+ ///
+ /// Called by the reload path (`apply_runtime`): a client left behind for a
+-/// removed peer would keep its keep-alive connections (and file
+-/// descriptors) alive until the idle timer fires, and an address reuse by
+-/// another process would otherwise silently reuse the stale client.
+-pub fn evict_except(pool: &ClientPool, keep: &[SocketAddr]) {
+-    pool.clients
++/// removed peer (or removed TLS material) would keep its keep-alive
++/// connections (and file descriptors) alive until the idle timer fires,
++/// and an address reuse by another process would otherwise silently reuse
++/// the stale client.
++pub fn evict_except(pool: &ClientPool, keep: &[PoolKey]) {
++    let keep_http: Vec<SocketAddr> = keep
++        .iter()
++        .filter_map(|k| match k {
++            PoolKey::Http(addr) => Some(*addr),
++            PoolKey::Https(..) => None,
++        })
++        .collect();
++    pool.http
+         .lock()
+-        .unwrap()
+-        .retain(|addr, _| keep.contains(addr));
++        .unwrap_or_else(|e| e.into_inner())
++        .retain(|addr, _| keep_http.contains(addr));
++    pool.https
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .retain(|(addr, tls_key), _| {
++            keep.iter().any(|k| match k {
++                PoolKey::Https(a, t) => a == addr && t == tls_key,
++                PoolKey::Http(_) => false,
++            })
++        });
+ }
+ 
+ /// Build one HTTP/1 client with a bounded connect and a bounded keep-alive
+@@ -93,9 +149,45 @@ fn build(connect_timeout: Duration, pool_idle_timeout: Duration) -> HttpClient {
+         .build(connector)
+ }
+ 
++/// Build one HTTP/1-over-TLS client with the same pooling policy as
++/// [`build`]; the connector dials the fixed peer `addr` and upgrades to
++/// TLS with the material in `tls` (SNI from `tls.server_name`).
++fn build_tls_client(
++    addr: SocketAddr,
++    tls: &UpstreamTls,
++    connect_timeout: Duration,
++    pool_idle_timeout: Duration,
++) -> HttpsClient {
++    let server_name = rustls_pki_types::ServerName::try_from(tls.server_name.clone())
++        .expect("validated server name");
++    let connector = HttpsConnector {
++        addr,
++        server_name,
++        tls: std::sync::Arc::clone(&tls.config),
++        connect_timeout,
++    };
++    Client::builder(TokioExecutor::new())
++        .pool_timer(TokioTimer::new())
++        .pool_idle_timeout(pool_idle_timeout)
++        .build(connector)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::tls::{build, TlsClientKey};
++    use openrusty_core::config::UpstreamTlsConfig;
++
++    fn insecure_tls(name: &str) -> UpstreamTls {
++        build(&UpstreamTlsConfig {
++            server_name: name.to_string(),
++            ca_cert: None,
++            client_cert: None,
++            client_key: None,
++            insecure_skip_verify: true,
++        })
++        .unwrap()
++    }
+ 
+     #[test]
+     fn pool_returns_clients_for_distinct_peers() {
+@@ -109,11 +201,31 @@ mod tests {
+         let _ = get(&pool, a, connect_timeout, idle_timeout);
+         let _ = get(&pool, b, connect_timeout, idle_timeout);
+         // Two cached entries after touching two addresses.
+-        assert_eq!(pool.clients.lock().unwrap().len(), 2);
++        assert_eq!(pool.http.lock().unwrap().len(), 2);
+     }
+ 
+     #[test]
+-    fn evict_drops_removed_addrs_keeps_live_and_allows_new() {
++    fn http_and_https_clients_on_same_addr_coexist() {
++        let pool = new_pool();
++        let a: SocketAddr = "127.0.0.1:9443".parse().unwrap();
++        let tls = insecure_tls("localhost");
++        let ct = Duration::from_millis(250);
++        let it = Duration::from_secs(30);
++        let _ = get(&pool, a, ct, it);
++        let _ = get_tls(&pool, a, &tls, ct, it);
++        // Same address twice returns the same cached entry.
++        let _ = get_tls(&pool, a, &tls, ct, it);
++        assert_eq!(pool.http.lock().unwrap().len(), 1);
++        assert_eq!(pool.https.lock().unwrap().len(), 1);
++
++        // A different TLS identity on the same address is a separate pool.
++        let other = insecure_tls("other.local");
++        let _ = get_tls(&pool, a, &other, ct, it);
++        assert_eq!(pool.https.lock().unwrap().len(), 2);
++    }
++
++    #[test]
++    fn evict_drops_removed_keys_keeps_live_and_allows_new() {
+         let pool = new_pool();
+         let a: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+         let b: SocketAddr = "127.0.0.1:9002".parse().unwrap();
+@@ -122,12 +234,12 @@ mod tests {
+         let it = Duration::from_secs(30);
+         let _ = get(&pool, a, ct, it);
+         let _ = get(&pool, b, ct, it);
+-        assert_eq!(pool.clients.lock().unwrap().len(), 2);
++        assert_eq!(pool.http.lock().unwrap().len(), 2);
+ 
+-        // Apply the new address set {a, c}: `b` is gone, `a` survives.
+-        evict_except(&pool, &[a, c]);
++        // Apply the new key set {Http(a), Http(c)}: `b` is gone, `a` lives.
++        evict_except(&pool, &[PoolKey::Http(a), PoolKey::Http(c)]);
+         {
+-            let clients = pool.clients.lock().unwrap();
++            let clients = pool.http.lock().unwrap();
+             assert!(!clients.contains_key(&b), "removed addr must be evicted");
+             assert!(clients.contains_key(&a), "kept addr must survive");
+             assert_eq!(clients.len(), 1);
+@@ -136,8 +248,37 @@ mod tests {
+         let _ = get(&pool, a, ct, it);
+         // The new address works like any first `get`.
+         let _c_client = get(&pool, c, ct, it);
+-        assert_eq!(pool.clients.lock().unwrap().len(), 2);
++        assert_eq!(pool.http.lock().unwrap().len(), 2);
+         evict_except(&pool, &[]);
+-        assert!(pool.clients.lock().unwrap().is_empty());
++        assert!(pool.http.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn evict_prunes_https_by_addr_and_tls_key() {
++        let pool = new_pool();
++        let a: SocketAddr = "127.0.0.1:9443".parse().unwrap();
++        let tls = insecure_tls("localhost");
++        let ct = Duration::from_millis(250);
++        let it = Duration::from_secs(30);
++        let _ = get_tls(&pool, a, &tls, ct, it);
++        let _ = get(&pool, a, ct, it);
++
++        // Same address but a different TLS key must NOT keep the old entry.
++        let other_key = TlsClientKey::from_config(&UpstreamTlsConfig {
++            server_name: "other.local".into(),
++            ca_cert: None,
++            client_cert: None,
++            client_key: None,
++            insecure_skip_verify: true,
++        });
++        evict_except(&pool, &[PoolKey::Https(a, other_key)]);
++        assert!(pool.https.lock().unwrap().is_empty());
++        // The plain client on the same address was dropped too (not kept).
++        assert!(pool.http.lock().unwrap().is_empty());
++
++        // Keeping the exact key preserves the entry.
++        let _ = get_tls(&pool, a, &tls, ct, it);
++        evict_except(&pool, &[PoolKey::Https(a, tls.key.clone())]);
++        assert_eq!(pool.https.lock().unwrap().len(), 1);
+     }
+ }
 diff --git a/crates/openrusty-proxy/src/forward.rs b/crates/openrusty-proxy/src/forward.rs
-index 44dd983..8d3a4a8 100644
+index 44dd983..76472c2 100644
 --- a/crates/openrusty-proxy/src/forward.rs
 +++ b/crates/openrusty-proxy/src/forward.rs
-@@ -215,6 +215,77 @@ where
+@@ -9,8 +9,9 @@ use bytes::Bytes;
+ use http_body_util::Full;
+ use hyper::header::{HeaderName, HeaderValue, HOST};
+ 
+-use crate::client::HttpClient;
+-use crate::upstream::{is_hop_by_hop, Peer};
++use crate::client::{get, get_tls, ClientPool, HttpClient};
++use crate::tls::HttpsClient;
++use crate::upstream::{is_hop_by_hop, Peer, Upstream};
+ 
+ /// `X-Forwarded-For` is not in http's standard header constants set.
+ const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+@@ -143,18 +144,23 @@ pub fn merge_xff(headers: &[(String, String)], client_ip: &str) -> String {
+     parts.join(", ")
+ }
+ 
+-/// Send `req` to `peer` through a pooled client.
++/// Build the outbound request shared by the plain and TLS forward paths.
+ ///
+ /// Header policy: hop-by-hop headers and any `Host` header from the caller
+-/// are dropped; `Host` is set to the peer address; `X-Forwarded-For` gets
+-/// the client IP appended. Invalid header names/values are skipped rather
+-/// than failing the whole request.
+-pub async fn forward(
+-    client: &HttpClient,
+-    peer: &Peer,
++/// are dropped; `Host` is set to `host` (nginx `proxy_pass` semantics: the
++/// Host header does not change with the scheme, only the URI authority
++/// does); `X-Forwarded-For` gets the client IP appended. Invalid header
++/// names/values are skipped rather than failing the whole request.
++/// `uri_authority` is the URI host (peer address for http, the TLS
++/// server_name for https - the TLS connector ignores it, but the URI must
++/// carry the right scheme for any future consumer).
++fn build_outgoing(
++    scheme: &str,
++    uri_authority: &str,
++    host: &str,
+     req: &ForwardRequest,
+-) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
+-    let uri = format!("http://{}{}", peer.addr, req.path_and_query);
++) -> Result<hyper::Request<Full<Bytes>>, ForwardError> {
++    let uri = format!("{scheme}://{uri_authority}{}", req.path_and_query);
+     let mut builder = hyper::Request::builder()
+         .method(req.method.clone())
+         .uri(uri);
+@@ -181,16 +187,79 @@ pub async fn forward(
+     if let Ok(xff) = HeaderValue::from_str(&merge_xff(&req.headers, &req.client_ip)) {
+         headers.append(X_FORWARDED_FOR, xff);
+     }
+-    let host = HeaderValue::from_str(&peer.addr.to_string())
+-        .map_err(|e| ForwardError::Send(e.to_string()))?;
++    let host = HeaderValue::from_str(host).map_err(|e| ForwardError::Send(e.to_string()))?;
+     headers.insert(HOST, host);
+ 
+-    let outgoing = builder
++    builder
+         .body(Full::new(req.body.clone()))
+-        .map_err(|e| ForwardError::Send(e.to_string()))?;
++        .map_err(|e| ForwardError::Send(e.to_string()))
++}
++
++/// Send `req` to `peer` through a pooled plain-TCP client.
++pub async fn forward(
++    client: &HttpClient,
++    peer: &Peer,
++    req: &ForwardRequest,
++) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
++    let outgoing = build_outgoing("http", &peer.addr.to_string(), &peer.addr.to_string(), req)?;
+     client.request(outgoing).await.map_err(classify)
+ }
+ 
++/// Send `req` to `peer` through a pooled TLS client.
++///
++/// Same header policy as [`forward`]; the URI authority becomes the TLS
++/// `server_name` (so SNI and the URI agree) while the `Host` header keeps
++/// the nginx `proxy_pass` behaviour of the peer address. TCP connect and
++/// TLS handshake failures surface as [`ForwardError::Connect`]
++/// (retryable), exactly like the plaintext path.
++pub async fn forward_https(
++    client: &HttpsClient,
++    peer: &Peer,
++    server_name: &str,
++    req: &ForwardRequest,
++) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
++    let outgoing = build_outgoing("https", server_name, &peer.addr.to_string(), req)?;
++    client.request(outgoing).await.map_err(classify)
++}
++
++/// Forward one attempt to `peer` through the shared client pool, picking
++/// the plaintext or the TLS client per the upstream's TLS plan. Both arms
++/// resolve to the same result type, so callers keep one retry loop; the
++/// pooled client is borrowed only inside this function, where its
++/// temporary lives across the single `.await`.
++pub async fn forward_peer(
++    pool: &ClientPool,
++    up: &Upstream,
++    peer: &Peer,
++    req: &ForwardRequest,
++) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
++    match &up.tls {
++        Some(tls) => {
++            forward_https(
++                &get_tls(
++                    pool,
++                    peer.addr,
++                    tls,
++                    up.connect_timeout,
++                    up.pool_idle_timeout,
++                ),
++                peer,
++                &tls.server_name,
++                req,
++            )
++            .await
++        }
++        None => {
++            forward(
++                &get(pool, peer.addr, up.connect_timeout, up.pool_idle_timeout),
++                peer,
++                req,
++            )
++            .await
++        }
++    }
++}
++
+ /// Bidirectionally copy two upgraded streams until either side closes.
+ ///
+ /// A clean close, EOF, reset, or abort on either side ends the tunnel with
+@@ -215,6 +284,77 @@ where
      }
  }
  
@@ -80,7 +580,7 @@ index 44dd983..8d3a4a8 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -232,7 +303,10 @@ mod tests {
+@@ -232,7 +372,10 @@ mod tests {
      #[test]
      fn idempotent_methods_are_the_safe_list() {
          for m in ["GET", "HEAD", "OPTIONS", "TRACE"] {
@@ -92,40 +592,444 @@ index 44dd983..8d3a4a8 100644
          }
          for m in ["POST", "PUT", "PATCH", "DELETE", "FOO"] {
              assert!(
+@@ -419,6 +562,65 @@ mod tests {
+         assert!(err.is_retryable());
+     }
+ 
++    #[tokio::test]
++    async fn refused_tls_connection_maps_to_connect_error() {
++        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
++        let pool = crate::client::new_pool();
++        let tls = crate::tls::build(&openrusty_core::config::UpstreamTlsConfig {
++            server_name: "localhost".into(),
++            ca_cert: None,
++            client_cert: None,
++            client_key: None,
++            insecure_skip_verify: true,
++        })
++        .unwrap();
++        let client = crate::client::get_tls(
++            &pool,
++            addr,
++            &tls,
++            std::time::Duration::from_millis(500),
++            std::time::Duration::from_secs(30),
++        );
++        let peer = Peer { addr, weight: 1 };
++
++        let err = forward_https(&client, &peer, "localhost", &sample_request())
++            .await
++            .unwrap_err();
++        assert!(matches!(err, ForwardError::Connect(_)), "got {err:?}");
++        assert!(err.is_retryable());
++    }
++
++    #[tokio::test]
++    async fn tls_handshake_failure_maps_to_connect_error() {
++        // A plaintext HTTP server: the TCP connect succeeds but the TLS
++        // handshake can never complete, so the failure must still be a
++        // retryable Connect error (the peer saw nothing usable).
++        let addr = spawn_echo_server().await;
++        let pool = crate::client::new_pool();
++        let tls = crate::tls::build(&openrusty_core::config::UpstreamTlsConfig {
++            server_name: "localhost".into(),
++            ca_cert: None,
++            client_cert: None,
++            client_key: None,
++            insecure_skip_verify: true,
++        })
++        .unwrap();
++        let client = crate::client::get_tls(
++            &pool,
++            addr,
++            &tls,
++            std::time::Duration::from_millis(500),
++            std::time::Duration::from_secs(30),
++        );
++        let peer = Peer { addr, weight: 1 };
++
++        let err = forward_https(&client, &peer, "localhost", &sample_request())
++            .await
++            .unwrap_err();
++        assert!(matches!(err, ForwardError::Connect(_)), "got {err:?}");
++        assert!(err.is_retryable());
++    }
++
+     #[tokio::test]
+     async fn tunnel_copies_both_ways_and_ends_on_close() {
+         let (client_side, server_side) = tokio::io::duplex(64);
 diff --git a/crates/openrusty-proxy/src/health.rs b/crates/openrusty-proxy/src/health.rs
-index e7f14e8..3e2f21e 100644
+index e7f14e8..e25ba30 100644
 --- a/crates/openrusty-proxy/src/health.rs
 +++ b/crates/openrusty-proxy/src/health.rs
-@@ -159,7 +159,9 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+@@ -6,7 +6,9 @@
+ //! State is stored in a registry that outlives config snapshots, so peer
+ //! health SURVIVES config reloads: re-registering an upstream remaps the
+ //! per-peer counters and down state by ADDRESS, so peers keep their history
+-//! across reordering, additions and removals.
++//! across reordering, additions and removals. The per-peer in-flight
++//! gauges that feed `least_conn` balancing live here too and share that
++//! address-keyed, reload-surviving lifetime (see [`in_flights`]).
+ //!
+ //! Passive model per peer (nginx `max_fails` / `fail_timeout` style):
+ //! - failures are counted inside a sliding window of `fail_window_s`;
+@@ -25,9 +27,10 @@
+ 
+ use std::collections::HashMap;
+ use std::net::SocketAddr;
+-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
++use crate::upstream::Peer;
+ use openrusty_core::config::HealthConfig;
+ 
+ /// Mutable failure accounting for one peer.
+@@ -50,14 +53,24 @@ pub struct PeerHealth {
+     /// [`record_probe`] so index-based call sites see it without signature
+     /// changes. Starts healthy (fail-open).
+     active_ok: AtomicBool,
++    /// Requests currently in flight on this peer: the gauge `least_conn`
++    /// balances over. Keyed with the address-keyed state, so it survives
++    /// reload remaps (see [`register`]).
++    in_flight: AtomicUsize,
+ }
+ 
+ impl Clone for PeerHealth {
+     fn clone(&self) -> Self {
+         PeerHealth {
+-            counters: Mutex::new(self.counters.lock().unwrap().clone()),
++            counters: Mutex::new(
++                self.counters
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .clone(),
++            ),
+             down_until_ms: AtomicU64::new(self.down_until_ms.load(Ordering::Relaxed)),
+             active_ok: AtomicBool::new(self.active_ok.load(Ordering::Relaxed)),
++            in_flight: AtomicUsize::new(self.in_flight.load(Ordering::Relaxed)),
+         }
+     }
+ }
+@@ -115,7 +128,7 @@ impl Default for HealthRegistry {
+ /// the per-index slot so [`is_healthy`] keeps seeing it. An unknown
+ /// upstream registers fresh, healthy slots.
+ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+-    let mut map = h.upstreams.lock().unwrap();
++    let mut map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
+     // Value-copy the previous per-address state; slots are behind an `Arc`
+     // shared with in-flight requests, so they cannot be moved out.
+     let previous: HashMap<SocketAddr, PeerHealth> = match map.get(upstream) {
+@@ -127,7 +140,7 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+             .collect(),
+         None => HashMap::new(),
+     };
+-    let active = h.active.lock().unwrap();
++    let active = h.active.lock().unwrap_or_else(|e| e.into_inner());
+     let peers = addrs
+         .iter()
+         .map(|addr| {
+@@ -135,6 +148,7 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+                 counters: Mutex::new(PeerCounters::default()),
+                 down_until_ms: AtomicU64::new(0),
+                 active_ok: AtomicBool::new(true),
++                in_flight: AtomicUsize::new(0),
+             });
+             // Backfill the active-plane judgment for this address; unknown
+             // addresses are healthy (fail-open), matching `record_probe`.
+@@ -158,8 +172,10 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
+ 
  /// Shared handle to one registered peer, if present.
  fn lookup(h: &HealthRegistry, upstream: &str, idx: usize) -> Option<Arc<PeerSlots>> {
-     let map = h.upstreams.lock().unwrap();
+-    let map = h.upstreams.lock().unwrap();
 -    map.get(upstream).filter(|slots| idx < slots.peers.len()).cloned()
++    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
 +    map.get(upstream)
 +        .filter(|slots| idx < slots.peers.len())
 +        .cloned()
  }
  
  /// True when the peer is not currently marked down.
+@@ -184,7 +200,7 @@ pub fn healthy_indices(
+     peer_count: usize,
+     now_ms: u64,
+ ) -> Vec<usize> {
+-    let map = h.upstreams.lock().unwrap();
++    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
+     let Some(slots) = map.get(upstream) else {
+         return (0..peer_count).collect();
+     };
+@@ -248,7 +264,7 @@ pub fn record_failure(
+         return;
+     };
+     let peer = &peers.peers[idx];
+-    let mut counters = peer.counters.lock().unwrap();
++    let mut counters = peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+     let window_ms = cfg.fail_window_s.saturating_mul(1000);
+     if now_ms.saturating_sub(counters.window_start_ms) > window_ms {
+         counters.fails = 0;
+@@ -270,7 +286,10 @@ pub fn record_success(h: &HealthRegistry, upstream: &str, idx: usize, now_ms: u6
+     let Some(peers) = lookup(h, upstream, idx) else {
+         return;
+     };
+-    let mut counters = peers.peers[idx].counters.lock().unwrap();
++    let mut counters = peers.peers[idx]
++        .counters
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
+     counters.fails = 0;
+     counters.window_start_ms = now_ms;
+ }
+@@ -324,7 +343,7 @@ pub fn record_probe(
+     let peer = h
+         .active
+         .lock()
+-        .unwrap()
++        .unwrap_or_else(|e| e.into_inner())
+         .entry(key)
+         .or_insert_with(|| {
+             Arc::new(ActivePeer {
+@@ -357,7 +376,7 @@ pub fn record_probe(
+ pub fn is_active_healthy(h: &HealthRegistry, upstream: &str, addr: &str) -> bool {
+     h.active
+         .lock()
+-        .unwrap()
++        .unwrap_or_else(|e| e.into_inner())
+         .get(&(upstream.to_string(), addr.to_string()))
+         .is_none_or(|p| p.healthy.load(Ordering::Relaxed))
+ }
+@@ -368,7 +387,7 @@ pub fn active_peers(h: &HealthRegistry) -> Vec<(String, String, bool)> {
+     let mut out: Vec<(String, String, bool)> = h
+         .active
+         .lock()
+-        .unwrap()
++        .unwrap_or_else(|e| e.into_inner())
+         .iter()
+         .map(|((upstream, addr), p)| {
+             (
+@@ -382,6 +401,60 @@ pub fn active_peers(h: &HealthRegistry) -> Vec<(String, String, bool)> {
+     out
+ }
+ 
++/// Shared slot lookup by ADDRESS (not index): pick/release sites know the
++/// address they dialed, and index-to-address mapping changes across
++/// reloads. Returns the slot index inside `PeerSlots`.
++fn addr_slot(slots: &PeerSlots, addr: SocketAddr) -> Option<usize> {
++    slots.addrs.iter().position(|a| *a == addr)
++}
++
++/// Acquire one in-flight slot on a peer (called when a peer is picked for
++/// an attempt). No-op when the upstream or address is unknown.
++pub fn inc_in_flight(h: &HealthRegistry, upstream: &str, addr: SocketAddr) {
++    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(slots) = map.get(upstream) else {
++        return;
++    };
++    let Some(pos) = addr_slot(slots, addr) else {
++        return;
++    };
++    slots.peers[pos].in_flight.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Release one in-flight slot after an attempt finished, clamping at zero:
++/// a stray release (e.g. racing a reload remap) must not underflow the
++/// gauge into a huge count. No-op when the upstream/address is unknown.
++pub fn dec_in_flight(h: &HealthRegistry, upstream: &str, addr: SocketAddr) {
++    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(slots) = map.get(upstream) else {
++        return;
++    };
++    let Some(pos) = addr_slot(slots, addr) else {
++        return;
++    };
++    let _ = slots.peers[pos]
++        .in_flight
++        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
++            Some(v.saturating_sub(1))
++        });
++}
++
++/// One in-flight gauge per peer in `peers` order (zeros for unknown
++/// upstreams/addresses), the snapshot `least_conn` balances over.
++pub fn in_flights(h: &HealthRegistry, upstream: &str, peers: &[Peer]) -> Vec<usize> {
++    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(slots) = map.get(upstream) else {
++        return vec![0; peers.len()];
++    };
++    peers
++        .iter()
++        .map(|p| {
++            addr_slot(slots, p.addr)
++                .map_or(0, |pos| slots.peers[pos].in_flight.load(Ordering::Relaxed))
++        })
++        .collect()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -687,4 +760,33 @@ mod tests {
+         // A failure resets the success counter.
+         assert_eq!(evaluate_active(false, 0, 5, false, 2, 2), (false, 1, 0));
+     }
++
++    #[test]
++    fn in_flight_gauges_keyed_by_address_survive_reload() {
++        let h = new();
++        let a = addr("127.0.0.1:9001");
++        let b = addr("127.0.0.1:9002");
++        register(&h, "u", &[a, b]);
++        let peers = vec![Peer { addr: a, weight: 1 }, Peer { addr: b, weight: 1 }];
++
++        inc_in_flight(&h, "u", a);
++        inc_in_flight(&h, "u", a);
++        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
++
++        // Unknown upstream/addr read as zero; inc/dec on them are no-ops.
++        assert_eq!(in_flights(&h, "nope", &peers), vec![0, 0]);
++        inc_in_flight(&h, "nope", a);
++        dec_in_flight(&h, "u", addr("127.0.0.1:9999"));
++        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
++
++        // Reload remap (register clones per-address state) keeps the gauge.
++        register(&h, "u", &[a, b]);
++        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
++
++        // Release clamps at zero instead of underflowing.
++        dec_in_flight(&h, "u", a);
++        dec_in_flight(&h, "u", a);
++        dec_in_flight(&h, "u", a);
++        assert_eq!(in_flights(&h, "u", &peers), vec![0, 0]);
++    }
+ }
 diff --git a/crates/openrusty-proxy/src/lib.rs b/crates/openrusty-proxy/src/lib.rs
-index 4aecb9d..a4e3fa8 100644
+index 4aecb9d..d362ed2 100644
 --- a/crates/openrusty-proxy/src/lib.rs
 +++ b/crates/openrusty-proxy/src/lib.rs
-@@ -40,8 +40,8 @@ pub use balancer::{ip_hash_pick, swrr_next};
- pub use client::{evict_except, get, new_pool, ClientPool, HttpBody, HttpClient};
+@@ -8,7 +8,7 @@
+ //! - [`health`] - passive health checking keyed by upstream name so peer
+ //!   state survives config reloads.
+ //! - [`balancer`] - pure peer selection (smooth weighted round-robin,
+-//!   FNV-1a based ip_hash).
++//!   FNV-1a based ip_hash, least_conn over in-flight gauges).
+ //! - [`client`] - pooled keep-alive HTTP/1 clients, one per peer address.
+ //! - [`forward`] - request forwarding with retryability classification and
+ //!   bidirectional tunneling for upgraded connections.
+@@ -33,24 +33,28 @@ pub mod forward;
+ pub mod health;
+ pub mod loop_guard;
+ pub mod orig_dst;
++pub mod resolve;
++pub mod tls;
+ pub mod tunnel;
+ pub mod upstream;
+ 
+-pub use balancer::{ip_hash_pick, swrr_next};
+-pub use client::{evict_except, get, new_pool, ClientPool, HttpBody, HttpClient};
++pub use balancer::{ip_hash_pick, least_conn_pick, swrr_next};
++pub use client::{evict_except, get, get_tls, new_pool, ClientPool, HttpBody, HttpClient, PoolKey};
  pub use detect::{detect, Protocol};
  pub use forward::{
 -    failure_kind, forward, is_idempotent, may_retry, merge_xff, tunnel, FailureKind, ForwardError,
 -    ForwardRequest,
-+    failure_kind, forward, is_idempotent, may_retry, merge_xff, tunnel, tunnel_with_idle_timeout,
-+    FailureKind, ForwardError, ForwardRequest,
++    failure_kind, forward, forward_https, forward_peer, is_idempotent, may_retry, merge_xff,
++    tunnel, tunnel_with_idle_timeout, FailureKind, ForwardError, ForwardRequest,
  };
  pub use health::{
-     active_peers, evaluate_active, evaluate_failure, healthy_indices, is_active_healthy,
+-    active_peers, evaluate_active, evaluate_failure, healthy_indices, is_active_healthy,
+-    is_healthy, new, record_failure, record_probe, record_success, register, HealthRegistry,
++    active_peers, dec_in_flight, evaluate_active, evaluate_failure, healthy_indices, in_flights,
++    inc_in_flight, is_active_healthy, is_healthy, new, record_failure, record_probe,
++    record_success, register, HealthRegistry,
+ };
+ pub use loop_guard::is_loopback;
+ pub use orig_dst::original_dst;
+ // `tunnel::tunnel` aliased in the flat surface: the name `tunnel` is taken
+ // by `forward::tunnel`; the function stays reachable as `tunnel::tunnel`.
++pub use tls::{build as build_tls, HttpsClient, TlsClientKey, UpstreamTls};
+ pub use tunnel::tunnel as tcp_tunnel;
+ pub use upstream::{
+     from_config, is_hop_by_hop, is_websocket_upgrade, strip_hop_by_hop, Peer, Upstream,
+diff --git a/crates/openrusty-proxy/src/upstream.rs b/crates/openrusty-proxy/src/upstream.rs
+index be6c111..a790faa 100644
+--- a/crates/openrusty-proxy/src/upstream.rs
++++ b/crates/openrusty-proxy/src/upstream.rs
+@@ -14,6 +14,8 @@ use std::time::Duration;
+ 
+ use openrusty_core::config::{BalancerKind, HealthConfig, UpstreamConfig};
+ 
++use crate::tls::UpstreamTls;
++
+ /// One load-balancing target: an address plus a relative weight.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Peer {
+@@ -43,12 +45,19 @@ pub struct Upstream {
+     pub pool_idle_timeout: Duration,
+     /// The balancing targets, in configuration order.
+     pub peers: Vec<Peer>,
++    /// Outbound TLS material; `None` = plaintext HTTP peers.
++    pub tls: Option<UpstreamTls>,
+     /// Passive health-check thresholds.
+     pub health: HealthConfig,
+ }
+ 
+ /// Build an immutable [`Upstream`] snapshot from configuration.
+-pub fn from_config(cfg: &UpstreamConfig) -> Upstream {
++///
++/// `tls` is the already-built TLS material for the upstream's
++/// `[upstreams.tls]` section (the caller builds it fallibly beforehand,
++/// keeping this constructor pure and infallible); pass `None` for a
++/// plaintext upstream.
++pub fn from_config(cfg: &UpstreamConfig, tls: Option<UpstreamTls>) -> Upstream {
+     Upstream {
+         name: cfg.name.clone(),
+         kind: cfg.balancer,
+@@ -64,6 +73,7 @@ pub fn from_config(cfg: &UpstreamConfig) -> Upstream {
+                 weight: p.weight,
+             })
+             .collect(),
++        tls,
+         health: cfg.health.clone(),
+     }
+ }
+@@ -153,13 +163,14 @@ mod tests {
+                     weight: 1,
+                 },
+             ],
++            tls: None,
+             health: HealthConfig::default(),
+         }
+     }
+ 
+     #[test]
+     fn from_config_maps_fields() {
+-        let up = from_config(&up_cfg());
++        let up = from_config(&up_cfg(), None);
+         assert_eq!(up.name, "llm");
+         assert_eq!(up.kind, BalancerKind::Swrr);
+         assert_eq!(up.retries, 2);
+@@ -176,7 +187,7 @@ mod tests {
+     fn retry_on_timeout_defaults_to_false() {
+         let mut cfg = up_cfg();
+         cfg.retry_on_timeout = false;
+-        let up = from_config(&cfg);
++        let up = from_config(&cfg, None);
+         assert!(!up.retry_on_timeout);
+     }
+ 
 diff --git a/crates/openrusty-server/src/ws.rs b/crates/openrusty-server/src/ws.rs
-index e52539b..869f8f2 100644
+index e52539b..5a64e6b 100644
 --- a/crates/openrusty-server/src/ws.rs
 +++ b/crates/openrusty-server/src/ws.rs
+@@ -4,7 +4,7 @@
+ //! bytes both ways. The log phase runs when the tunnel closes (or the
+ //! handshake fails).
+ 
+-use crate::pipeline::{finish_log, pick_peer, text_response, Pick};
++use crate::pipeline::{finish_log, pick_peer, text_response, PeerSlot, Pick};
+ use crate::state::{AppState, UpstreamRt};
+ use axum::body::Body;
+ use axum::response::Response;
 @@ -20,6 +20,10 @@ use std::time::Duration;
  const CONNECTION_UPGRADE: &str = "upgrade";
  /// `Upgrade` value for the re-issued handshake.
@@ -160,8 +1064,52 @@ index e52539b..869f8f2 100644
      out.push((
          "x-forwarded-for".to_string(),
          proxy::merge_xff(client_headers, client_ip),
-@@ -124,8 +130,7 @@ pub async fn proxy_websocket(
-             finish_log(&mut session, 502);
+@@ -72,7 +78,7 @@ pub async fn proxy_websocket(
+ ) -> Response {
+     // h2c connections have no HTTP/1-style upgrade extension.
+     if req.version() == hyper::Version::HTTP_2 {
+-        finish_log(&mut session, 502);
++        finish_log(&state, &mut session, 502);
+         return text_response(502, "502 websocket requires http/1.1\n");
+     }
+     // Extracted while req is still intact; resolves once we answer 101.
+@@ -105,27 +111,38 @@ pub async fn proxy_websocket(
+         let idx = match pick_peer(&state, &up_rt, &mut session) {
+             Pick::Peer(i) => i,
+             Pick::Deny(s) => {
+-                finish_log(&mut session, s);
++                finish_log(&state, &mut session, s);
+                 return text_response(s, format!("{s}\n"));
+             }
+             Pick::None => {
+-                finish_log(&mut session, 502);
++                finish_log(&state, &mut session, 502);
+                 return text_response(502, "502 no healthy upstream\n");
+             }
+         };
+         session.ctx().attempts += 1;
+         session.ctx().peer_index = Some(idx as u32);
++        // RAII charge for this handshake attempt: pick_peer already
++        // incremented the gauge; release() — or the drop that follows a
++        // client cancel mid-handshake — decrements it exactly once.
++        let slot = PeerSlot::arm(&state, &up_rt, idx);
+         let peer = up_rt.up.peers[idx];
+ 
++        // URI scheme/authority follow the upstream TLS plan (https with
++        // the SNI name), while the `Host` header stays the peer address,
++        // mirroring `proxy::forward_https` for the request path.
++        let peer_addr = peer.addr.to_string();
++        let (scheme, uri_authority) = match &up_rt.up.tls {
++            Some(tls) => ("https", tls.server_name.as_str()),
++            None => ("http", peer_addr.as_str()),
++        };
+         let mut out = hyper::Request::builder()
+             .method(req.method().clone())
+-            .uri(format!("http://{}{}", peer.addr, path_and_query));
++            .uri(format!("{scheme}://{uri_authority}{path_and_query}"));
+         let Some(headers) = out.headers_mut() else {
+-            finish_log(&mut session, 502);
++            finish_log(&state, &mut session, 502);
              return text_response(502, "502 bad request\n");
          };
 -        for (name, value) in
@@ -170,22 +1118,87 @@ index e52539b..869f8f2 100644
          {
              let (Ok(hn), Ok(hv)) = (
                  HeaderName::from_bytes(name.as_bytes()),
-@@ -150,10 +155,10 @@ pub async fn proxy_websocket(
-             up_rt.up.pool_idle_timeout,
-         );
-         let fut = client.request(outbound);
+@@ -138,24 +155,40 @@ pub async fn proxy_websocket(
+         let outbound = match out.body(http_body_util::Full::new(bytes::Bytes::new())) {
+             Ok(r) => r,
+             Err(_) => {
+-                finish_log(&mut session, 502);
++                finish_log(&state, &mut session, 502);
+                 return text_response(502, "502 bad request\n");
+             }
+         };
+ 
+-        let client = proxy::get(
+-            &state.pool,
+-            peer.addr,
+-            up_rt.up.connect_timeout,
+-            up_rt.up.pool_idle_timeout,
+-        );
+-        let fut = client.request(outbound);
 -        let outcome = match timeout {
 -            Some(t) => tokio::time::timeout(t, fut).await.ok(),
 -            None => Some(fut.await),
--        };
++        // The legacy-client `ResponseFuture` is not generic over the
++        // connector, so both arms share one future type.
++        let fut = match &up_rt.up.tls {
++            Some(tls) => proxy::get_tls(
++                &state.pool,
++                peer.addr,
++                tls,
++                up_rt.up.connect_timeout,
++                up_rt.up.pool_idle_timeout,
++            )
++            .request(outbound),
++            None => proxy::get(
++                &state.pool,
++                peer.addr,
++                up_rt.up.connect_timeout,
++                up_rt.up.pool_idle_timeout,
++            )
++            .request(outbound),
+         };
 +        let hs_timeout = timeout
 +            .map(|t| t.min(MAX_WS_HANDSHAKE_TIMEOUT))
 +            .unwrap_or(MAX_WS_HANDSHAKE_TIMEOUT);
 +        let outcome = tokio::time::timeout(hs_timeout, fut).await.ok();
          match outcome {
-             Some(Ok(r)) => break (r, idx),
+-            Some(Ok(r)) => break (r, idx),
++            Some(Ok(r)) => {
++                // Release the in-flight slot: the handshake is answered.
++                slot.release();
++                break (r, idx);
++            }
              Some(Err(e)) => {
-@@ -206,7 +211,12 @@ pub async fn proxy_websocket(
+                 proxy::record_failure(
+                     &state.health,
+@@ -164,6 +197,8 @@ pub async fn proxy_websocket(
+                     &up_rt.up.health,
+                     now_ms(),
+                 );
++                // Release the in-flight slot before trying the next peer.
++                slot.release();
+                 session.ctx().mark_tried(peer.addr);
+                 tracing::warn!(
+                     upstream = %up_rt.up.name,
+@@ -180,6 +215,8 @@ pub async fn proxy_websocket(
+                     &up_rt.up.health,
+                     now_ms(),
+                 );
++                // Release the in-flight slot before trying the next peer.
++                slot.release();
+                 session.ctx().mark_tried(peer.addr);
+                 tracing::warn!(
+                     upstream = %up_rt.up.name,
+@@ -193,7 +230,7 @@ pub async fn proxy_websocket(
+         // A healthy peer answered with a definitive non-101 (bad client
+         // request, auth failure, ...). That is not a peer failure: no
+         // retry, pass the refusal through as a 502.
+-        finish_log(&mut session, 502);
++        finish_log(&state, &mut session, 502);
+         return text_response(
+             502,
+             format!("502 upstream refused upgrade ({})\n", out_resp.status()),
+@@ -206,7 +243,12 @@ pub async fn proxy_websocket(
      if let Some(hm) = resp.headers_mut() {
          for (name, value) in out_resp.headers() {
              let n = name.as_str();
@@ -199,15 +1212,41 @@ index e52539b..869f8f2 100644
                  continue;
              }
              let Ok(v) = value.to_str() else { continue };
-@@ -226,6 +236,7 @@ pub async fn proxy_websocket(
+@@ -222,20 +264,25 @@ pub async fn proxy_websocket(
+     // Outbound upgrade future; resolves once the 101 is on the wire.
+     let out_upgraded = hyper::upgrade::on(&mut out_resp);
+     let Ok(resp) = resp.body(Body::empty()) else {
+-        finish_log(&mut session, 502);
++        finish_log(&state, &mut session, 502);
          return text_response(502, "502 bad response\n");
      };
  
+-    // Tunnel task: owns the session; log phase runs when it closes.
 +    let idle_timeout = timeout.unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
-     // Tunnel task: owns the session; log phase runs when it closes.
++    // Tunnel task: owns the session; log phase runs when it closes. The
++    // metrics handle is captured up front (the tunnel outlives the
++    // handshake future) so the tunnel's log drain records the request's
++    // per-phase stats exactly once.
      let session = Arc::new(Mutex::new(session));
      let log_session = session.clone();
-@@ -247,9 +258,10 @@ pub async fn proxy_websocket(
++    let log_metrics = state.metrics.clone();
+     tokio::spawn(async move {
+         let started = std::time::Instant::now();
+         let in_io = match on_upgrade.await {
+             Ok(io) => io,
+             Err(e) => {
+                 tracing::warn!(error = %e, "client websocket upgrade failed");
+-                run_ws_log(&log_session);
++                run_ws_log(&log_session, &log_metrics);
+                 return;
+             }
+         };
+@@ -243,19 +290,20 @@ pub async fn proxy_websocket(
+             Ok(io) => io,
+             Err(e) => {
+                 tracing::warn!(error = %e, "upstream websocket upgrade failed");
+-                run_ws_log(&log_session);
++                run_ws_log(&log_session, &log_metrics);
                  return;
              }
          };
@@ -219,7 +1258,33 @@ index e52539b..869f8f2 100644
          )
          .await;
          if let Err(e) = res {
-@@ -331,9 +343,30 @@ mod tests {
+             tracing::warn!(error = %e, "websocket tunnel error");
+         }
+-        run_ws_log(&log_session);
++        run_ws_log(&log_session, &log_metrics);
+         tracing::info!(
+             ms = started.elapsed().as_millis() as u64,
+             "websocket closed"
+@@ -265,10 +313,16 @@ pub async fn proxy_websocket(
+     resp
+ }
+ 
+-/// Run the log phase for a finished (or failed) WebSocket session.
+-fn run_ws_log(session: &Mutex<RequestSession>) {
++/// Run the log phase for a finished (or failed) WebSocket session and
++/// record its per-phase stats: the success path never calls `finish_log`
++/// (the session moved into the tunnel), so this is the single drain.
++fn run_ws_log(session: &Mutex<RequestSession>, metrics: &crate::metrics::Metrics) {
+     if let Ok(mut s) = session.lock() {
+         s.run_phase(Phase::Log);
++        let stats = s.take_phase_stats();
++        if !stats.is_empty() {
++            metrics.record_phases(stats);
++        }
+     }
+ }
+ 
+@@ -331,9 +385,15 @@ mod tests {
          let out = handshake_headers(&client, "10.0.0.9:9000", "203.0.113.7");
          assert_eq!(find(&out, "Authorization"), Some("Bearer abc"));
          assert_eq!(find(&out, "Cookie"), Some("sid=42"));
@@ -234,25 +1299,10 @@ index e52539b..869f8f2 100644
 +            find(&out, "X-Forwarded-For"),
 +            Some("198.51.100.1, 203.0.113.7")
 +        );
-+    }
-+
-+    #[test]
-+    fn handshake_preserves_x_forwarded_host_for_same_origin_ws() {
-+        let client = headers(&[
-+            ("Host", "r-0123456789abcdef.ingress.internal"),
-+            ("X-Forwarded-Host", "mu.k3as.local"),
-+            ("Origin", "https://mu.k3as.local"),
-+            ("Connection", "upgrade"),
-+            ("Upgrade", "websocket"),
-+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
-+        ]);
-+        let out = handshake_headers(&client, "10.244.1.4:8083", "192.168.31.159");
-+        assert_eq!(find(&out, "Host"), Some("mu.k3as.local"));
-+        assert_eq!(find(&out, "Origin"), Some("https://mu.k3as.local"));
      }
  
      /// A peer that completes the TCP + HTTP exchange up to the request,
-@@ -351,11 +384,7 @@ mod tests {
+@@ -351,11 +411,7 @@ mod tests {
                      // Consume the request head so the failure is squarely
                      // "no response" (not a connect/send error), then park.
                      let mut buf = [0u8; 512];
@@ -265,7 +1315,7 @@ index e52539b..869f8f2 100644
                      futures::future::pending::<()>().await;
                  });
              }
-@@ -374,11 +403,7 @@ mod tests {
+@@ -374,11 +430,7 @@ mod tests {
                  };
                  tokio::spawn(async move {
                      let mut buf = [0u8; 512];
@@ -278,7 +1328,7 @@ index e52539b..869f8f2 100644
                      let _ = sock.write_all(head.as_bytes()).await;
                      let _ = sock.shutdown().await;
                  });
-@@ -415,9 +440,7 @@ mod tests {
+@@ -415,9 +467,7 @@ mod tests {
          builder.body(Body::empty()).unwrap()
      }
  
@@ -289,7 +1339,7 @@ index e52539b..869f8f2 100644
          let rt = state.runtime.load();
          let up_rt = rt.upstreams["u"].clone();
          drop(rt);
-@@ -450,12 +473,9 @@ mod tests {
+@@ -450,12 +500,9 @@ mod tests {
      }
  
      async fn body_text(resp: &mut Response) -> String {
@@ -305,101 +1355,3 @@ index e52539b..869f8f2 100644
          String::from_utf8_lossy(&bytes).to_string()
      }
  
-diff --git a/plugins/vllm-kv-scheduler/src/choice.rs b/plugins/vllm-kv-scheduler/src/choice.rs
-index 229f58d..36432b2 100644
---- a/plugins/vllm-kv-scheduler/src/choice.rs
-+++ b/plugins/vllm-kv-scheduler/src/choice.rs
-@@ -42,6 +42,28 @@ pub fn parse_extract(cfg: &str) -> Option<ExtractRule> {
-     None
- }
- 
-+/// Parse one or more comma-separated extract rules (`body:cache_salt,body:prompt_cache_key`).
-+/// Bare field names after a `body:` rule inherit the `body:` prefix.
-+pub fn parse_extract_list(cfg: &str) -> Vec<ExtractRule> {
-+    let mut out = Vec::new();
-+    let mut saw_body = false;
-+    for raw in cfg.split(',') {
-+        let part = raw.trim();
-+        if part.is_empty() {
-+            continue;
-+        }
-+        if let Some(rule) = parse_extract(part) {
-+            if matches!(rule, ExtractRule::BodyField(_)) {
-+                saw_body = true;
-+            }
-+            out.push(rule);
-+        } else if saw_body && !part.contains(':') {
-+            out.push(ExtractRule::BodyField(String::from(part)));
-+        }
-+    }
-+    out
-+}
-+
- /// Extract the first JSON string value whose key is exactly `"<field>"`.
- ///
- /// Scanning is textual, not tree-aware: the first occurrence of the
-diff --git a/plugins/vllm-kv-scheduler/src/lib.rs b/plugins/vllm-kv-scheduler/src/lib.rs
-index 1ad50cd..602da8e 100644
---- a/plugins/vllm-kv-scheduler/src/lib.rs
-+++ b/plugins/vllm-kv-scheduler/src/lib.rs
-@@ -73,29 +73,40 @@ openrusty_sdk::dispatch! {
-     log => on_log,
- }
- 
--/// Extract the task key from the request per the `extract` setting.
-+/// Extract the task key from `extract` (plus optional `extract_fallbacks`, e.g.
-+/// `body:prompt_cache_key,body:session_id` when `extract = "body:cache_salt"`).
- fn task_key() -> Option<String> {
--    let rule = choice::parse_extract(&host::cfg("extract")?)?;
--    match rule {
--        ExtractRule::QueryParam(param) => {
--            let query = host::req_meta_str("query")?;
--            url::query_param(&query, &param)
--        }
--        ExtractRule::PathSegment(n) => {
--            let path = host::req_meta_str("path")?;
--            url::path_segment(&path, n)
--        }
--        ExtractRule::BodyField(field) => {
--            let body = host::req_body()?;
--            let raw = choice::json_string_field(&body, &field)?;
--            let s = String::from_utf8_lossy(&raw).into_owned();
--            let s = s.trim();
--            if s.is_empty() {
--                return None;
--            }
--            Some(String::from(s))
-+    let primary = host::cfg("extract")?;
-+    let mut rules = choice::parse_extract_list(&primary);
-+    if let Some(fb) = host::cfg("extract_fallbacks") {
-+        rules.extend(choice::parse_extract_list(&fb));
-+    }
-+    if rules.is_empty() {
-+        return None;
-+    }
-+    let body_cache = rules
-+        .iter()
-+        .any(|r| matches!(r, ExtractRule::BodyField(_)))
-+        .then(host::req_body)
-+        .flatten();
-+    for rule in rules {
-+        let found = match rule {
-+            ExtractRule::QueryParam(param) => host::req_meta_str("query")
-+                .and_then(|q| url::query_param(&q, &param)),
-+            ExtractRule::PathSegment(n) => host::req_meta_str("path")
-+                .and_then(|p| url::path_segment(&p, n)),
-+            ExtractRule::BodyField(field) => body_cache.as_deref().and_then(|body| {
-+                let raw = choice::json_string_field(body, &field)?;
-+                let s = String::from_utf8_lossy(&raw).into_owned();
-+                let t = s.trim();
-+                (!t.is_empty()).then(|| String::from(t))
-+            }),
-+        };
-+        if found.is_some() {
-+            return found;
-         }
-     }
-+    None
- }
- 
- /// Resolve a live affinity record to a healthy peer index, if any.

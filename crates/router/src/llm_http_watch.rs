@@ -20,7 +20,10 @@ use crate::llm_watch::{
 };
 
 const LLMS_API_PATH: &str = "/apis/init-pro.io/v1/llms";
+use crate::llm_external::{load_and_probe_external_peers, merge_external_peers};
+
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 fn parse_http_host_port(server_url: &str) -> Option<(String, u16)> {
     let rest = server_url
@@ -249,6 +252,9 @@ pub fn supervise_llm_http(
                     }
                 }
             };
+            let ext_peers = tokio::task::spawn_blocking(load_and_probe_external_peers)
+                .await
+                .unwrap_or_default();
             {
                 let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
                 map.clear();
@@ -257,6 +263,7 @@ pub fn supervise_llm_http(
                         map.insert(v.key.clone(), v);
                     }
                 }
+                merge_external_peers(&mut map, &ext_peers);
                 let _ = tx.send_replace(Arc::new(compile_llm_table(&map)));
             }
             let watch_path = if rv.is_empty() {
@@ -288,9 +295,20 @@ pub fn supervise_llm_http(
                 }
             }
             let mut line_buf = String::new();
+            let mut ext_tick = tokio::time::interval(EXTERNAL_PROBE_INTERVAL);
+            ext_tick.tick().await;
             loop {
                 let line = tokio::select! {
                     _ = shutdown.cancelled() => return,
+                    _ = ext_tick.tick() => {
+                        let ext = tokio::task::spawn_blocking(load_and_probe_external_peers)
+                            .await
+                            .unwrap_or_default();
+                        let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
+                        merge_external_peers(&mut map, &ext);
+                        let _ = tx.send_replace(Arc::new(compile_llm_table(&map)));
+                        continue;
+                    }
                     r = read_next_watch_line(&mut reader, chunked, &mut line_buf) => match r {
                         Ok(Some(l)) => l,
                         _ => break,
