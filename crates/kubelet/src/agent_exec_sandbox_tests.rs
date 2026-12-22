@@ -376,6 +376,7 @@ async fn gate_attempt(
     live: Live,
     injects: &[Inject],
 ) -> (Option<(&'static str, Value)>, PathBuf, FakeAgentApi) {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = std::env::temp_dir().join(format!("init-pro-sbx-gate-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::fs::create_dir_all(&data).unwrap();
@@ -485,6 +486,7 @@ async fn confirmed_running_write_proceeds_to_the_engine_branch() {
 /// broker (credentials), no engine, no attempt dir, no traffic at all.
 #[tokio::test]
 async fn pre_cancelled_hardened_attempt_writes_nothing_and_starts_nothing() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = std::env::temp_dir().join(format!(
         "init-pro-sbx-gate-precancel-{}",
         std::process::id()
@@ -529,6 +531,7 @@ async fn pre_cancelled_hardened_attempt_writes_nothing_and_starts_nothing() {
 /// status, Q37).
 #[tokio::test]
 async fn a_cancel_during_the_running_write_starts_no_broker_and_no_engine() {
+    let _io_serial = crate::io_test_serial::gate().lock().await;
     let data = std::env::temp_dir().join(format!(
         "init-pro-sbx-gate-cancel-in-running-{}",
         std::process::id()

@@ -43,7 +43,7 @@ use tokio::task::JoinHandle;
 
 use crate::client::Client;
 use crate::controllers::gc_orphan::GcTask;
-use crate::controllers::{gc, gc_orphan, node_cidr, pipeline, service_lb, Caches};
+use crate::controllers::{gc, gc_fence, gc_orphan, node_cidr, pipeline, service_lb, Caches};
 use crate::informer::{event_object, event_object_key, EventHandler, Informer, PreApplyHook};
 use crate::leaderelection::NowFn;
 use crate::object;
@@ -621,12 +621,13 @@ pub(crate) fn spawn_set(
             waited_ms = wait_start.elapsed().as_millis() as u64,
             "gc: caches synced"
         );
+        gc_caches.gc_fence.invalidate();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
                 _ = gc_stop.cancelled() => return,
                 _ = tick.tick() => {
-                    if let Err(e) = gc::sweep(&gc_client, &gc_caches).await {
+                    if let Err(e) = gc_fence::sweep_if_changed(&gc_client, &gc_caches).await {
                         tracing::warn!(error = %e, "gc backstop sweep failed");
                     }
                     // Orphan-vs-backstop ordering (Q20): a patch pass that

@@ -24,6 +24,9 @@ pub enum Output {
 /// inherited them) before `Exited` is reported anyway. `wait` slices are
 /// 100 ms, so the drain is bounded to roughly 300 ms.
 pub(crate) const EXIT_GRACE_SLICES: u8 = 3;
+/// Wall-clock grace cap for non-blocking `Duration::ZERO` callers when a
+/// grandchild still holds capture pipes after the direct child was reaped.
+pub(crate) const EXIT_GRACE_WALL: Duration = Duration::from_millis(300);
 
 /// Poll slice used by the blocking wait helpers.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
@@ -63,7 +66,9 @@ pub(crate) fn poll_pipes(
         fds.push(watch(stderr.as_raw_fd()));
     }
     if fds.is_empty() {
-        std::thread::sleep(timeout.min(Duration::from_millis(10)));
+        if !timeout.is_zero() {
+            std::thread::sleep(timeout.min(Duration::from_millis(10)));
+        }
         return Ok(None);
     }
     sys::poll(&mut fds, timeout_ms)?;
@@ -117,6 +122,7 @@ pub struct Child {
     pub(crate) stdout_open: bool,
     pub(crate) stderr_open: bool,
     pub(crate) status: Option<i32>,
+    pub(crate) exited_at: Option<std::time::Instant>,
     pub(crate) exit_sent: bool,
     pub(crate) grace: u8,
     pub(crate) cgroup_dir: Option<PathBuf>,
@@ -129,6 +135,19 @@ impl Child {
 
     pub fn cgroup_dir(&self) -> Option<&std::path::Path> {
         self.cgroup_dir.as_deref()
+    }
+
+    /// Open capture-pipe raw descriptors for external `poll(2)` multiplexing.
+    pub fn poll_fds(&self) -> [Option<std::os::fd::RawFd>; 2] {
+        [
+            self.stdout_open.then(|| self.stdout.as_raw_fd()),
+            self.stderr_open.then(|| self.stderr.as_raw_fd()),
+        ]
+    }
+
+    /// True once the direct child has been reaped (even if pipes are still draining).
+    pub fn is_reaped(&self) -> bool {
+        self.status.is_some()
     }
 
     /// Next stdout/stderr chunk, or the one-shot process exit. `None` means
@@ -159,10 +178,13 @@ impl Child {
         // open. Bound the drain instead of waiting for an EOF that never
         // comes: after a few idle slices report the exit anyway.
         if let Some(code) = status {
-            if self.grace >= EXIT_GRACE_SLICES {
+            let started = *self.exited_at.get_or_insert_with(std::time::Instant::now);
+            if self.grace >= EXIT_GRACE_SLICES || started.elapsed() >= EXIT_GRACE_WALL {
                 return Ok(Some(self.emit_exit(code)));
             }
-            self.grace = self.grace.saturating_add(1);
+            if !timeout.is_zero() {
+                self.grace = self.grace.saturating_add(1);
+            }
         }
         Ok(None)
     }
@@ -288,6 +310,7 @@ mod tests {
             stdout_open: true,
             stderr_open: true,
             status: Some(7),
+            exited_at: None,
             exit_sent: false,
             grace: 0,
             cgroup_dir: None,
@@ -337,6 +360,7 @@ mod tests {
             stdout_open: true,
             stderr_open: true,
             status: None,
+            exited_at: None,
             exit_sent: false,
             grace: 0,
             cgroup_dir: None,

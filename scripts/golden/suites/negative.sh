@@ -39,30 +39,27 @@ curl -s -o /dev/null --max-time 5 -X DELETE "$BASE/api/v1/namespaces/default/pod
 # not a wire inconsistency, so this is pinned rather than ledgered as (a).
 check_method G51 "DELETE" "/api/v1/namespaces/default/configmaps" "405" "DELETE on a collection path is rejected (405; deletecollection not an advertised verb)"
 
-# --- G52: ?labelSelector= is silently ignored ------------------------------
-# ACTUAL: two ConfigMaps with distinct labels; the filtered list returns BOTH
-# -> the selector is not applied. Code reading: ListParams (crates/apiserver/
-# src/collection.rs) deserializes ONLY watch/limit/continue/resourceVersion,
-# and serde drops unknown query keys -- so labelSelector never reaches the
-# filter. Upstream k8s filters server-side (and errors on a bad selector).
-# FINDING (a): silent ignore of a wire parameter is the worst failure mode
-# (a client cannot tell filtering from a coincidental result set).
+# --- G52: ?labelSelector= is enforced server-side (IMPLEMENTED, B28) -------
+# IMPLEMENTED semantics: ListParams parses labelSelector & fieldSelector
+# (crates/apiserver/src/selector.rs), filtering LIST & WATCH server-side and
+# rejecting malformed selectors with 400 Bad Request (upstream k8s parity).
 NG_CM1='{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"rt-ng-cm-a","namespace":"default","labels":{"app":"rt-ng-a"}},"data":{"k":"v"}}'
 NG_CM2='{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"rt-ng-cm-b","namespace":"default","labels":{"app":"rt-ng-b"}},"data":{"k":"v"}}'
 NG_A="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' --data-binary "$NG_CM1" "$BASE/api/v1/namespaces/default/configmaps" 2>/dev/null || true)"
 NG_B="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' --data-binary "$NG_CM2" "$BASE/api/v1/namespaces/default/configmaps" 2>/dev/null || true)"
 NG_LS="$(curl -s --max-time 5 "$BASE/api/v1/namespaces/default/configmaps?labelSelector=app%3Drt-ng-a" 2>/dev/null || true)"
+NG_BAD="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/api/v1/namespaces/default/configmaps?labelSelector=app+in+(unclosed" 2>/dev/null || true)"
 NG_NAMES="$(printf '%s' "$NG_LS" | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
     print(",".join(sorted(i["metadata"]["name"] for i in d.get("items",[]) if str(i.get("metadata",{}).get("name","")).startswith("rt-ng-cm-"))))
 except Exception:
     print("PARSE-ERROR")' 2>/dev/null || echo PARSE-ERROR)"
-if [[ "$NG_A" == "201" && "$NG_B" == "201" && "$NG_NAMES" == "rt-ng-cm-a,rt-ng-cm-b" ]]; then
-  ok "G52  GET configmaps?labelSelector=app%3Drt-ng-a -> BOTH ConfigMaps (selector silently ignored; FINDING (a): ListParams never parses it)"
+if [[ "$NG_A" == "201" && "$NG_B" == "201" && "$NG_NAMES" == "rt-ng-cm-a" && "$NG_BAD" == "400" ]]; then
+  ok "G52  GET configmaps?labelSelector=app%3Drt-ng-a -> rt-ng-cm-a only + malformed -> 400 (IMPLEMENTED server-side selector, B28)"
   PASS=$((PASS+1))
 else
-  echo "FAIL G52  labelSelector probe (a=$NG_A b=$NG_B names=$NG_NAMES; pinned actual was: selector ignored, both items)"
+  echo "FAIL G52  labelSelector probe (a=$NG_A b=$NG_B names=$NG_NAMES bad=$NG_BAD; expected rt-ng-cm-a only and bad=400)"
   FAIL=$((FAIL+1))
 fi
 curl -s -o /dev/null --max-time 5 -X DELETE "$BASE/api/v1/namespaces/default/configmaps/rt-ng-cm-a" 2>/dev/null || true

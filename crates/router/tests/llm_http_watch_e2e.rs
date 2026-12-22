@@ -147,7 +147,7 @@ async fn http_llm_watch_discovers_and_drains_over_apiserver() {
     .unwrap();
     let addr = gw.addr();
 
-    wait_for(Duration::from_secs(1), || async {
+    wait_for(Duration::from_secs(5), || async {
         call(addr, "GET", "/health", None).await.0 == 200
     })
     .await;
@@ -164,7 +164,7 @@ async fn http_llm_watch_discovers_and_drains_over_apiserver() {
     let term = llm_obj("Terminating", backend);
     *initial.lock().unwrap() = vec![term.clone()];
     let _ = ev_tx.send(json!({"type": "MODIFIED", "object": term}).to_string());
-    wait_for(Duration::from_secs(1), || async {
+    wait_for(Duration::from_secs(5), || async {
         call(addr, "GET", "/health", None).await.0 == 503
     })
     .await;

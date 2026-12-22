@@ -41,6 +41,7 @@ use crate::error::StorageError;
 pub(super) async fn replay(
     db: Arc<Store>,
     tx: &broadcast::Sender<WatchEvent>,
+    history: &super::history::ReplayCache,
     path: &str,
     n: Revision,
     watermark: Revision,
@@ -52,12 +53,17 @@ pub(super) async fn replay(
             watermark,
         });
     }
-    // Subscribe BEFORE scanning: events committed from here on reach this
+    // Subscribe BEFORE replaying: events committed from here on reach this
     // receiver through the broadcast only (writers are blocked on the state
-    // mutex until the scan completes), so nothing is replayed twice.
+    // mutex until replay finishes), so nothing is replayed twice.
     let rx = tx.subscribe();
-    let from = keys::log_key(n); // inclusive lower bound: `start_revision` inclusive
-    let replayed = scan::replay_events(db, from, path.to_string()).await?;
+    let replayed = match history.replay(n, path) {
+        Some(cached) => cached,
+        None => {
+            let from = keys::log_key(n); // inclusive lower bound
+            scan::replay_events(db, from, path.to_string()).await?
+        }
+    };
     Ok(Watch::with_replay(rx, path.to_string(), replayed, n))
 }
 

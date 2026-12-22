@@ -231,3 +231,104 @@ async fn api_resources_maps_discovery_http_errors() {
     let err = api_resources(&client(port)).await.unwrap_err();
     assert!(err.contains("GET /apis failed: HTTP 500"), "{err}");
 }
+
+/// Round-3 BEFORE/AFTER benchmark: `kubectl api-resources` across 16 API groups
+/// over a Keep-Alive server with 5ms simulated per-request network RTT.
+#[tokio::test]
+#[ignore]
+async fn bench_kubectl_discovery_16_groups() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let group_names: Vec<String> = (0..16).map(|i| format!("grp{i:02}.example.io")).collect();
+    let groups_val = json!({
+        "kind": "APIGroupList",
+        "groups": group_names.iter().map(|g| json!({
+            "name": g,
+            "versions": [{"groupVersion": format!("{g}/v1"), "version": "v1"}],
+            "preferredVersion": {"groupVersion": format!("{g}/v1"), "version": "v1"},
+        })).collect::<Vec<_>>()
+    });
+    let core_body = json!({"kind": "APIVersions", "versions": ["v1"]}).to_string();
+    let groups_body = groups_val.to_string();
+    let res_body = json!({
+        "kind": "APIResourceList",
+        "resources": [{"name": "widgets", "namespaced": true, "kind": "Widget"}]
+    })
+    .to_string();
+
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&tcp_accepts);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = sock.set_nodelay(true);
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            let core_body = core_body.clone();
+            let groups_body = groups_body.clone();
+            let res_body = res_body.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let hdr_end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    buf.drain(..hdr_end + 4);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or_default()
+                        .to_string();
+                    let close = head.to_ascii_lowercase().contains("connection: close");
+                    // Simulate 5ms network RTT per API call.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let body = match path.as_str() {
+                        "/api" => &core_body,
+                        "/apis" => &groups_body,
+                        _ => &res_body,
+                    };
+                    let conn_hdr = if close { "close" } else { "keep-alive" };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if close {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let c = client(port);
+    let runs = 5usize;
+    let t0 = Instant::now();
+    for _ in 0..runs {
+        let out = api_resources(&c).await.unwrap();
+        assert!(out.contains("grp15.example.io/v1"));
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let accepts = tcp_accepts.load(Ordering::Relaxed);
+    srv.abort();
+    println!(
+        "BENCH_JSON: {{\"bench\":\"kubectl_discovery_16_groups\",\"runs\":{runs},\"tcp_accepts\":{accepts},\"elapsed_ms\":{elapsed_ms:.3}}}"
+    );
+}

@@ -147,6 +147,15 @@ impl OrphanIntents {
         }
     }
 
+    /// Snapshot `(intents_empty, epoch)` for the steady-state GC fence (09-3).
+    pub(crate) fn fence_state(&self) -> (bool, u64) {
+        let state = self.lock();
+        (
+            state.intents.is_empty() && state.claims.is_empty(),
+            state.epoch,
+        )
+    }
+
     /// PRE-apply registration (informer hook): insert PENDING. Idempotent;
     /// an entry that is already APPLIED keeps its phase and retry state.
     /// Any touch advances the intent's generation so an older pass cannot

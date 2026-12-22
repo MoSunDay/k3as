@@ -166,12 +166,26 @@ pub fn probe_peer_tcp(addr: SocketAddr) -> bool {
 /// `INIT_PRO_LLM_EXTERNAL_PEERS_FILE`, defaulting to `/etc/k3as/llm-external-peers.json`)
 /// and probe TCP reachability for each peer.
 pub fn load_and_probe_external_peers() -> Vec<(ExternalLlmPeer, bool)> {
+    load_and_probe_external_peers_opt(true)
+}
+
+/// Like [`load_and_probe_external_peers`], but only falls back to reading the
+/// host file [`DEFAULT_EXTERNAL_PEERS_FILE`] when `load_default_host_file` is
+/// `true`. Explicit `INIT_PRO_LLM_EXTERNAL_PEERS_JSON` /
+/// `INIT_PRO_LLM_EXTERNAL_PEERS_FILE` env vars are always honored.
+pub fn load_and_probe_external_peers_opt(
+    load_default_host_file: bool,
+) -> Vec<(ExternalLlmPeer, bool)> {
     let raw_opt = std::env::var("INIT_PRO_LLM_EXTERNAL_PEERS_JSON")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             let path = std::env::var("INIT_PRO_LLM_EXTERNAL_PEERS_FILE")
-                .unwrap_or_else(|_| DEFAULT_EXTERNAL_PEERS_FILE.to_string());
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    load_default_host_file.then(|| DEFAULT_EXTERNAL_PEERS_FILE.to_string())
+                })?;
             fs::read_to_string(path).ok()
         });
     let Some(raw) = raw_opt else {

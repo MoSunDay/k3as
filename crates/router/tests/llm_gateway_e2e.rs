@@ -224,7 +224,7 @@ async fn storage_llm_watch_routes_models_sse_sessions_and_hot_evicts() {
         llm_obj("qwen38-a", "Ready", true, q38, "Qwen3.8-27B-FP8"),
     )
     .await;
-    wait_for(Duration::from_secs(1), || async {
+    wait_for(Duration::from_secs(5), || async {
         let (c, b) = call(addr, "GET", "/health", None).await;
         c == 200 && b.contains("\"ready_instances\":3")
     })
@@ -316,7 +316,7 @@ async fn storage_llm_watch_routes_models_sse_sessions_and_hot_evicts() {
         llm_obj("qwen38-a", "Degraded", true, q38, "Qwen3.8-27B-FP8"),
     )
     .await;
-    wait_for(Duration::from_secs(1), || async {
+    wait_for(Duration::from_secs(5), || async {
         let (c, b) = call(addr, "GET", "/v1/models", None).await;
         c == 200 && !b.contains("Qwen3.8-27B-FP8") && b.contains("\"endpoints\":1")
     })

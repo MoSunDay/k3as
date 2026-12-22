@@ -178,6 +178,9 @@ pub(crate) fn container_spec(
         host_root,
         pause: false,
         log_path: Some(log.to_string_lossy().into_owned()),
+        // Container logs are written directly to `log_path` by the engine;
+        // skipping socket stdio frames eliminates wasted IPC double-copy.
+        stream_stdio: false,
         no_new_privs: true,
         // T7.7 (Q63): pod containers keep Docker's default cap set;
         // only the Agent sandbox sends an explicit 0 mask.

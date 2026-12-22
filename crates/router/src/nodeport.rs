@@ -107,7 +107,10 @@ pub fn spawn(
     let thread = std::thread::Builder::new()
         .name("nodeport-plane".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let workers = crate::gate_compiled::router_worker_threads();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .thread_name("nodeport-rt")
                 .enable_all()
                 .build()
                 .expect("nodePort plane runtime");

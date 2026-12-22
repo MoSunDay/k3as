@@ -291,14 +291,10 @@ pub(crate) async fn do_apply(
     // allocation entirely.
     if res.kind == "Service" {
         let old = live_entry.as_ref().map(|e| &e.value);
-        if let Err(service::ServiceError::Invalid(message)) =
+        if let Err(err) =
             service_ip::validate_on_write(&st.store, &key, old, &mut value, &st.service_cidr).await
         {
-            return ApiError::Invalid {
-                kind: res.kind.clone(),
-                message,
-            }
-            .into_response();
+            return service::error_response(err, &res.kind);
         }
     }
 

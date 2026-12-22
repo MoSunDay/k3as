@@ -68,39 +68,35 @@ pub async fn schedule_one(
         return Outcome::unschedulable(seen.join("; "));
     }
 
-    // 2. Extender filter (Q3 seam).
-    let feasible_names: Vec<String> = match extenders {
-        Some(set) if !set.is_empty() => match set.filter(pod, &feasible).await {
-            Ok(names) => names,
-            Err(e) => return Outcome::unschedulable(format!("Extender: {e}")),
-        },
-        _ => feasible
-            .iter()
-            .filter_map(|i| {
-                i.node
-                    .pointer("/metadata/name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .collect(),
+    // 2. Extender filter (Q3 seam): fast-path when no extenders are active,
+    // avoiding Vec<String> allocations and O(N^2) name matching.
+    let ranked: Vec<&crate::plugin::NodeInfo> = match extenders {
+        Some(set) if !set.is_empty() => {
+            let feasible_names = match set.filter(pod, &feasible).await {
+                Ok(names) => names,
+                Err(e) => return Outcome::unschedulable(format!("Extender: {e}")),
+            };
+            if feasible_names.is_empty() {
+                return Outcome::unschedulable("Extender: rejected every node".into());
+            }
+            let allow: std::collections::HashSet<&str> =
+                feasible_names.iter().map(String::as_str).collect();
+            let filtered: Vec<&crate::plugin::NodeInfo> = feasible
+                .into_iter()
+                .filter(|i| {
+                    i.node
+                        .pointer("/metadata/name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| allow.contains(n))
+                })
+                .collect();
+            if filtered.is_empty() {
+                return Outcome::unschedulable("Extender: unknown node names".into());
+            }
+            filtered
+        }
+        _ => feasible,
     };
-    if feasible_names.is_empty() {
-        return Outcome::unschedulable("Extender: rejected every node".into());
-    }
-    let ranked: Vec<&crate::plugin::NodeInfo> = feasible
-        .iter()
-        .copied()
-        .filter(|i| {
-            i.node
-                .pointer("/metadata/name")
-                .and_then(|v| v.as_str())
-                .map(|n| feasible_names.iter().any(|f| f == n))
-                .unwrap_or(false)
-        })
-        .collect();
-    if ranked.is_empty() {
-        return Outcome::unschedulable("Extender: unknown node names".into());
-    }
 
     // 3. Weighted local scores.
     let mut totals: Vec<(&crate::plugin::NodeInfo, i64)> = ranked

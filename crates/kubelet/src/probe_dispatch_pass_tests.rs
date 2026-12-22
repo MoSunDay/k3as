@@ -366,3 +366,135 @@ async fn pass_holds_liveness_behind_the_startup_probe_and_runs_it_fresh_after() 
         "a fresh liveness Failure restarts"
     );
 }
+
+struct FakeExecCri {
+    reply: std::sync::Mutex<Result<(i32, String), String>>,
+    calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl FakeExecCri {
+    fn new(reply: Result<(i32, String), String>) -> Self {
+        Self {
+            reply: std::sync::Mutex::new(reply),
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_reply(&self, reply: Result<(i32, String), String>) {
+        *self.reply.lock().unwrap() = reply;
+    }
+
+    fn calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::cri_backend::CriBackend for FakeExecCri {
+    async fn list_image_tags(&self) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    async fn pull_image(&self, _image: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn list_sandboxes(&self) -> Result<Vec<SandboxView>, String> {
+        Ok(vec![])
+    }
+    async fn list_containers(&self) -> Result<Vec<ContainerView>, String> {
+        Ok(vec![])
+    }
+    async fn run_pod_sandbox(
+        &self,
+        _cfg: &runtime::cri_json::PodSandboxConfig,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+    async fn create_container(
+        &self,
+        _sb: &str,
+        _cc: &runtime::cri_json::ContainerConfig,
+        _pc: &runtime::cri_json::PodSandboxConfig,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+    async fn start_container(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn stop_container(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn remove_container(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn stop_pod_sandbox(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn remove_pod_sandbox(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn exec_container(
+        &self,
+        container_id: &str,
+        cmd: &[String],
+        _timeout: Duration,
+    ) -> Result<(i32, String), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((container_id.to_string(), cmd.to_vec()));
+        self.reply.lock().unwrap().clone()
+    }
+}
+
+fn exec_probe_pod() -> BTreeMap<String, PodView> {
+    let view = pod_view(&json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [{
+            "name": "c0",
+            "image": "img:1",
+            "readinessProbe": {
+                "exec": {"command": ["/bin/sh", "-c", "test -f /ready"]},
+                "timeoutSeconds": 1, "periodSeconds": 1,
+                "failureThreshold": 1, "successThreshold": 1,
+            },
+            "livenessProbe": {
+                "exec": {"command": ["/bin/true"]},
+                "timeoutSeconds": 1, "periodSeconds": 1,
+                "failureThreshold": 1, "successThreshold": 1,
+            },
+        }]},
+    }))
+    .unwrap();
+    let mut wanted = BTreeMap::new();
+    wanted.insert(view.key.clone(), view);
+    wanted
+}
+
+#[tokio::test]
+async fn pass_exec_probe_routes_through_active_cri_backend() {
+    let fake = std::sync::Arc::new(FakeExecCri::new(Ok((0, "ok\n".into()))));
+    let cri: std::sync::Arc<dyn crate::cri_backend::CriBackend> = fake.clone();
+    let wanted = exec_probe_pod();
+    let snap = snapshot("u1", "127.0.0.1");
+    let mut probes = PodProbeState::new();
+    let mut d = ProbeDispatcher::default();
+
+    // Pass 1: rc=0 -> both readiness and liveness succeed via CriBackend::exec_container.
+    probe_pass(&wanted, &snap, &mut probes, &mut d, 1_000, Some(&cri)).await;
+    assert_eq!(d.in_flight(), 0);
+    assert!(probes.is_ready("ns/p", "c0", ProbeDecl::new(false, true)));
+    assert!(!probes.liveness_failed("ns/p", "c0"));
+    assert_eq!(fake.calls().len(), 2);
+    assert!(fake.calls().iter().all(|(id, _)| id == "cid"));
+
+    // Pass 2: rc=1 -> readiness flips NotReady and liveness fails.
+    fake.set_reply(Ok((1, "unhealthy".into())));
+    probe_pass(&wanted, &snap, &mut probes, &mut d, 1_001, Some(&cri)).await;
+    assert!(!probes.is_ready("ns/p", "c0", ProbeDecl::new(false, true)));
+    assert!(probes.liveness_failed("ns/p", "c0"));
+
+    // Pass 3: backend error -> treated as failed observation without panic.
+    fake.set_reply(Err("container gone".into()));
+    probe_pass(&wanted, &snap, &mut probes, &mut d, 1_002, Some(&cri)).await;
+    assert!(probes.liveness_failed("ns/p", "c0"));
+}

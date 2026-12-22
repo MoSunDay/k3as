@@ -61,6 +61,7 @@ pub(crate) struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
     inner: Arc<Mutex<BTreeMap<String, Entry>>>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -72,6 +73,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Registry {
     pub fn insert(&self, entry: Entry) {
         lock(&self.inner).insert(entry.id.clone(), entry);
+        self.notify.notify_waiters();
+    }
+
+    pub fn state_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
     }
 
     /// Snapshot of `(id, image)` for every live entry — the in-use
@@ -95,6 +101,7 @@ impl Registry {
             e.state = "CONTAINER_RUNNING".into();
             e.pid = Some(pid);
         }
+        self.notify.notify_waiters();
     }
 
     pub fn set_exited(&self, id: &str, code: i32) {
@@ -102,16 +109,19 @@ impl Registry {
             e.state = "CONTAINER_EXITED".into();
             e.exit_code = Some(code);
         }
+        self.notify.notify_waiters();
     }
 
     pub fn set_sandbox_notready(&self, id: &str) {
         if let Some(e) = lock(&self.inner).get_mut(id) {
             e.state = "SANDBOX_NOTREADY".into();
         }
+        self.notify.notify_waiters();
     }
 
     pub fn remove(&self, id: &str) {
         lock(&self.inner).remove(id);
+        self.notify.notify_waiters();
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -139,6 +149,13 @@ impl Registry {
     /// reads `sandbox_id` from them).
     pub fn pending(&self, id: &str) -> Option<Pending> {
         lock(&self.inner).get(id).and_then(|e| e.pending.clone())
+    }
+
+    /// True when `sandbox_id` is a live READY sandbox (real or virtual).
+    pub fn is_sandbox_ready(&self, sandbox_id: &str) -> bool {
+        lock(&self.inner)
+            .get(sandbox_id)
+            .is_some_and(|e| matches!(e.proc, Proc::Sandbox(_)) && e.state == "SANDBOX_READY")
     }
 
     /// The sandbox netns members join — only while the sandbox is READY.
@@ -171,11 +188,12 @@ impl Registry {
     /// running container is marked exited with the crash convention.
     pub fn set_exited_if_running(&self, id: &str) {
         if let Some(e) = lock(&self.inner).get_mut(id) {
-            if e.state == "CONTAINER_RUNNING" {
+            if e.state == "CONTAINER_RUNNING" || e.state == "CONTAINER_CREATED" {
                 e.state = "CONTAINER_EXITED".into();
                 e.exit_code.get_or_insert(255);
             }
         }
+        self.notify.notify_waiters();
     }
 
     pub fn clear_ctrl(&self, id: &str) {

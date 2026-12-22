@@ -554,3 +554,107 @@ async fn patch_runs_subset_admission_netpol() {
     assert_eq!(body["spec"]["ingress"][0]["ports"][0]["protocol"], "TCP");
     assert_eq!(body["spec"]["ingress"][0]["ports"][0]["port"], 80);
 }
+
+#[tokio::test]
+async fn list_rejects_negative_limit_empty_in_set_and_supports_rv_field_selector() {
+    let r = app();
+    for (name, app_label) in [("cm-a", "alpha"), ("cm-b", "beta")] {
+        let obj = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name, "labels": {"app": app_label}},
+            "data": {"k": name}
+        });
+        let (st, _) = send(
+            r.clone(),
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some(("application/json", serde_json::to_vec(&obj).unwrap())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    // Bug B36: negative limit must fail closed with 400 Bad Request.
+    let (st, _) = send(
+        r.clone(),
+        "GET",
+        "/api/v1/namespaces/default/configmaps?limit=-5",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Bug B35: empty `in ()` / `notin ()` must fail closed with 400 Bad Request.
+    let (st, _) = send(
+        r.clone(),
+        "GET",
+        "/api/v1/namespaces/default/configmaps?labelSelector=app%20in%20()",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Bug B35: fieldSelector on projected metadata.resourceVersion matches accurately.
+    let (st, list_all) = send(
+        r.clone(),
+        "GET",
+        "/api/v1/namespaces/default/configmaps",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rv_b = list_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["metadata"]["name"] == "cm-b")
+        .unwrap()["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, by_rv) = send(
+        r.clone(),
+        "GET",
+        &format!(
+            "/api/v1/namespaces/default/configmaps?fieldSelector=metadata.resourceVersion%3D{rv_b}"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let items = by_rv["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["metadata"]["name"], "cm-b");
+
+    // Verify indexed selector reflects subsequent create without stale reads.
+    let obj_c = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "cm-c", "labels": {"app": "alpha"}},
+        "data": {"k": "cm-c"}
+    });
+    let (st, _) = send(
+        r.clone(),
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        Some(("application/json", serde_json::to_vec(&obj_c).unwrap())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, alphas) = send(
+        r,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dalpha",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = alphas["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["cm-a", "cm-c"]);
+}

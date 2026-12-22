@@ -534,3 +534,83 @@ async fn watch_timeout_seconds_ends_the_stream_server_side() {
         "chunked body must terminate cleanly"
     );
 }
+
+#[tokio::test]
+async fn list_and_watch_honor_label_and_field_selectors_and_reject_malformed() {
+    let addr = spawn_server().await;
+
+    for (name, app, tier) in [
+        ("cm-a", "web", "fe"),
+        ("cm-b", "db", "be"),
+        ("cm-c", "web", "be"),
+    ] {
+        let cm = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app, "tier": tier}},
+            "data": {"k": name}
+        });
+        let raw = cm.to_string();
+        let (st, _) = http(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some("application/json"),
+            Some(raw.as_bytes()),
+        )
+        .await;
+        assert_eq!(st, 201);
+    }
+
+    // Combined labelSelector + fieldSelector LIST filters to exact 1 item.
+    let (st, body) = http(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Dcm-c",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["metadata"]["name"], "cm-c");
+
+    // Malformed selector fails closed with 400 Bad Request.
+    let (st_bad, _) = http(
+        addr,
+        "GET",
+        "/api/v1/namespaces/default/configmaps?labelSelector=app+in+(unclosed",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_bad, 400);
+
+    // Filtered WATCH streams only matching ConfigMap events.
+    let mut watch = open_watch(addr, "&labelSelector=app%3Dweb").await;
+    for (name, app) in [("cm-skip", "db"), ("cm-hit", "web")] {
+        let cm = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": app}},
+        });
+        let raw = cm.to_string();
+        let (st, _) = http(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            Some("application/json"),
+            Some(raw.as_bytes()),
+        )
+        .await;
+        assert_eq!(st, 201);
+    }
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let evs = read_watch_until(&mut watch, &mut buf, deadline, |e| !e.is_empty()).await;
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["type"], "ADDED");
+    assert_eq!(evs[0]["object"]["metadata"]["name"], "cm-hit");
+}

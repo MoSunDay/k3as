@@ -24,6 +24,8 @@ mod exec_cmd;
 #[cfg(test)] // canned-apiserver cases for the exec verb (file size limit)
 mod exec_wire_tests;
 mod http;
+mod http_pool;
+mod http_watch;
 mod kubeconfig;
 mod llm_view;
 #[cfg(test)]

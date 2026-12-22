@@ -102,8 +102,11 @@ fn backend_upstream(backend: &IngressBackend, ns: Option<&str>) -> Option<Upstre
     let port = svc.port.as_ref()?;
     let port_ref = match (port.number, port.name.as_str()) {
         (Some(n), _) => {
-            // Clamp the i32 port into u16 (K8s max is 65535).
-            PortRef::Number(n.clamp(0, 65535) as u16)
+            // Fail closed on out-of-range TCP/UDP service ports (B49).
+            if !(1..=65535).contains(&n) {
+                return None;
+            }
+            PortRef::Number(n as u16)
         }
         (None, name) if !name.is_empty() => PortRef::Named(name.to_owned()),
         (None, _) => return None,
@@ -318,5 +321,29 @@ mod tests {
         };
         let table = compile_ingress(&[ing]);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_backend_ports_are_rejected_fail_closed() {
+        for bad_port in [-1, 0, 65536, 70000] {
+            let ing = ingress(
+                "bad",
+                IngressSpec {
+                    default_backend: None,
+                    ingress_class_name: None,
+                    rules: Some(vec![rule(
+                        Some("h.io"),
+                        vec![path(svc_backend("api", bad_port), "/v1", "Prefix")],
+                    )]),
+                    tls: None,
+                },
+            );
+            let table = compile_ingress(&[ing]);
+            assert_eq!(
+                table.len(),
+                0,
+                "invalid port {bad_port} must be rejected fail-closed"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@
 
 mod anyhome;
 mod anyhome_dirfs;
+mod anyhome_fd;
 mod anyhome_keeper;
 mod anyhome_vfs;
 mod cmd;

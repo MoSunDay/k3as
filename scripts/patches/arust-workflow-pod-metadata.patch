@@ -1,3 +1,427 @@
+diff --git a/crates/workflow-engine/src/cron.rs b/crates/workflow-engine/src/cron.rs
+index 1bc4d01..ab88d11 100644
+--- a/crates/workflow-engine/src/cron.rs
++++ b/crates/workflow-engine/src/cron.rs
+@@ -73,23 +73,28 @@ pub async fn reconcile(client: &dyn Kube, cwf: &Value) -> Result<(), EngineError
+         .iter()
+         .find_map(|s| parse(s).is_none().then_some(s.as_str()))
+     {
+-        // Park the object where the operator can see it (the tick does
+-        // not fire and lastScheduledTime does not advance).
+         let active = active_children(client, &ns, cwf_name, uid).await?;
+-        let status = build_status(cwf, &active, None, Some(bad));
++        let msg = format!("invalid schedule '{bad}'");
++        let status = build_status(cwf, &active, None, Some(&msg));
+         return write_status_if_changed(client, cwf, &ns, cwf_name, status).await;
+     }
+ 
+-    // Due when any schedule fires in (last, now]. With NO anchor on disk
+-    // (`lastScheduledTime` never set and no `metadata.creationTimestamp`:
+-    // this storage does not stamp one) the schedule has never been
+-    // evaluated -- fire at the first opportunity (a documented v1
+-    // simplification: one eager initial fire; the anchor persists in
+-    // `lastScheduledTime` from then on).
++    let raw_tz = cwf
++        .pointer("/spec/timezone")
++        .and_then(Value::as_str)
++        .unwrap_or("");
++    let Some(tz_offset) = parse_timezone_offset_secs(raw_tz) else {
++        let active = active_children(client, &ns, cwf_name, uid).await?;
++        let msg = format!("invalid timezone '{raw_tz}'");
++        let status = build_status(cwf, &active, None, Some(&msg));
++        return write_status_if_changed(client, cwf, &ns, cwf_name, status).await;
++    };
++
++    // Due when any schedule fires in (last, now] under `spec.timezone`.
+     let due = match last_scheduled_or_created(cwf) {
+         Some(last) => schedules
+             .iter()
+-            .any(|s| next_after(s, last).is_some_and(|t| t <= now)),
++            .any(|s| schedule_is_due(s, last, now, tz_offset)),
+         None => true,
+     };
+     let mut fired = false;
+@@ -206,20 +211,35 @@ async fn fire(
+             labels.insert(k.clone(), v.clone());
+         }
+     }
++    let mut metadata = Map::new();
++    metadata.insert("name".into(), json!(child_name));
++    metadata.insert("namespace".into(), json!(ns));
++    metadata.insert("labels".into(), Value::Object(labels));
++    if let Some(extra_ann) = cwf
++        .pointer("/spec/workflowMetadata/annotations")
++        .and_then(Value::as_object)
++    {
++        if !extra_ann.is_empty() {
++            let mut annotations = Map::new();
++            for (k, v) in extra_ann {
++                annotations.insert(k.clone(), v.clone());
++            }
++            metadata.insert("annotations".into(), Value::Object(annotations));
++        }
++    }
++    metadata.insert(
++        "ownerReferences".into(),
++        json!([owner_reference(
++            cwf_name,
++            uid,
++            "CronWorkflow",
++            "argoproj.io/v1alpha1",
++        )]),
++    );
+     let child = json!({
+         "apiVersion": "argoproj.io/v1alpha1",
+         "kind": "Workflow",
+-        "metadata": {
+-            "name": child_name,
+-            "namespace": ns,
+-            "labels": labels,
+-            "ownerReferences": [owner_reference(
+-                cwf_name,
+-                uid,
+-                "CronWorkflow",
+-                "argoproj.io/v1alpha1",
+-            )],
+-        },
++        "metadata": Value::Object(metadata),
+         "spec": cwf.pointer("/spec/workflowSpec").cloned().unwrap_or(json!({})),
+     });
+     match client
+@@ -289,11 +309,11 @@ fn build_status(
+         .into_iter()
+         .filter(|c| c.get("type").and_then(Value::as_str) != Some("SubmissionError"))
+         .collect();
+-    if let Some(expr) = invalid {
++    if let Some(msg) = invalid {
+         conditions.push(json!({
+             "type": "SubmissionError",
+             "status": "True",
+-            "message": format!("invalid schedule '{expr}'"),
++            "message": msg,
+         }));
+     }
+     status.insert("conditions".into(), Value::Array(conditions));
+@@ -347,3 +367,80 @@ fn now_secs() -> u64 {
+         .map(|d| d.as_secs())
+         .unwrap_or(0)
+ }
++
++/// Parse `spec.timezone` into a fixed UTC offset in seconds (pure, no external
++/// tzdata crate). Empty / `"UTC"` / `"GMT"` -> `Some(0)`. Supports common IANA
++/// names (`Asia/Shanghai`, `Asia/Tokyo`, `Asia/Singapore`, etc.), `Etc/GMT±N`
++/// (POSIX inverted sign), and explicit `±HH:MM` / `±HHMM` / `±HH` / `UTC±HH:MM`.
++pub fn parse_timezone_offset_secs(raw: &str) -> Option<i64> {
++    let t = raw.trim();
++    if t.is_empty() {
++        return Some(0);
++    }
++    match t {
++        "UTC" | "GMT" | "Z" | "Etc/UTC" | "Etc/GMT" | "Europe/London" => return Some(0),
++        "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Harbin" | "Asia/Urumqi" | "Asia/Hong_Kong"
++        | "Asia/Taipei" | "Asia/Singapore" | "Asia/Macau" | "Asia/Manila"
++        | "Asia/Kuala_Lumpur" | "Australia/Perth" | "PRC" | "CST" => return Some(8 * 3600),
++        "Asia/Tokyo" | "Asia/Seoul" => return Some(9 * 3600),
++        "Asia/Bangkok" | "Asia/Ho_Chi_Minh" | "Asia/Jakarta" => return Some(7 * 3600),
++        "Asia/Kolkata" | "Asia/Calcutta" => return Some(5 * 3600 + 1800),
++        "Asia/Dubai" => return Some(4 * 3600),
++        "Europe/Moscow" => return Some(3 * 3600),
++        "Europe/Berlin" | "Europe/Paris" => return Some(3600),
++        "America/New_York" => return Some(-5 * 3600),
++        "America/Chicago" => return Some(-6 * 3600),
++        "America/Denver" => return Some(-7 * 3600),
++        "America/Los_Angeles" => return Some(-8 * 3600),
++        _ => {}
++    }
++    // POSIX inverted Etc/GMT±N (e.g. Etc/GMT-8 == UTC+8).
++    if let Some(rest) = t.strip_prefix("Etc/GMT") {
++        let (sign, digits) = if let Some(d) = rest.strip_prefix('+') {
++            (-1i64, d)
++        } else if let Some(d) = rest.strip_prefix('-') {
++            (1i64, d)
++        } else {
++            return None;
++        };
++        let h: i64 = digits.parse().ok()?;
++        if (0..=14).contains(&h) {
++            return Some(sign * h * 3600);
++        }
++        return None;
++    }
++    let trimmed = t
++        .strip_prefix("UTC")
++        .or_else(|| t.strip_prefix("GMT"))
++        .unwrap_or(t);
++    let (sign, digits) = if let Some(d) = trimmed.strip_prefix('+') {
++        (1i64, d)
++    } else if let Some(d) = trimmed.strip_prefix('-') {
++        (-1i64, d)
++    } else {
++        return None;
++    };
++    let (h, m): (i64, i64) = if let Some((hh, mm)) = digits.split_once(':') {
++        (hh.parse().ok()?, mm.parse().ok()?)
++    } else if digits.len() == 4 {
++        (digits[..2].parse().ok()?, digits[2..].parse().ok()?)
++    } else if digits.len() == 1 || digits.len() == 2 {
++        (digits.parse().ok()?, 0)
++    } else {
++        return None;
++    };
++    if !(0..=14).contains(&h) || !(0..=59).contains(&m) {
++        return None;
++    }
++    Some(sign * (h * 3600 + m * 60))
++}
++
++/// Pure due check honoring `tz_offset_secs`: `@every` intervals are
++/// timezone-invariant, while calendar field crons evaluate in local wall time.
++pub fn schedule_is_due(expr: &str, last: i64, now: i64, tz_offset_secs: i64) -> bool {
++    if expr.trim_start().starts_with("@every") {
++        return next_after(expr, last).is_some_and(|t| t <= now);
++    }
++    next_after(expr, last.saturating_add(tz_offset_secs))
++        .is_some_and(|t| t <= now.saturating_add(tz_offset_secs))
++}
+diff --git a/crates/workflow-engine/src/dag.rs b/crates/workflow-engine/src/dag.rs
+index 14a38a1..1576cd1 100644
+--- a/crates/workflow-engine/src/dag.rs
++++ b/crates/workflow-engine/src/dag.rs
+@@ -3,29 +3,49 @@
+ //! pinned path dependency (link_repos pin-clone, Q38).
+ //!
+ //! Layers a `dag` template's tasks into the parallel groups [`Plan`]
+-//! consumes: Kahn's algorithm emits every unplaced task whose dependencies
+-//! are all satisfied as one layer, repeating until exhausted; leftover
+-//! tasks mean a dependency cycle (a compile error, surfaced via
++//! consumes: O(V + E) Kahn's algorithm emits every unplaced task whose
++//! dependencies are all satisfied as one layer, repeating until exhausted;
++//! leftover tasks mean a dependency cycle (a compile error, surfaced via
+ //! [`compile`](super::plan::compile) as `status.message`).
+ //! Dependencies come from both `dependencies: [A, B]` and the parsed
+-//! `depends: "A && B"` form, with `.Succeeded`-style result suffixes
+-//! stripped. Pure, no I/O (Q10).
++//! `depends: "A && B"` form, checking exact task names first and stripping
++//! known Argo result suffixes (`.Succeeded`, `.Failed`, `.Errored`,
++//! `.Skipped`, `.Omitted`, `.Daemoned`). Pure, no I/O (Q10).
++
++use std::collections::HashMap;
+ 
+ use serde_json::Value;
+ 
+ use super::phase::pod_name_for;
+-use super::plan::{is_executable, resolve, step_target, unsupported, PlannedStep};
++use super::plan::{is_executable, step_target, unsupported, PlannedStep};
++
++/// Known Argo `depends` result suffixes stripped only when the full token is
++/// not itself a task name (preserves dotted task names such as `step.1`).
++const RESULT_SUFFIXES: &[&str] = &[
++    ".Succeeded",
++    ".Failed",
++    ".Errored",
++    ".Skipped",
++    ".Omitted",
++    ".Daemoned",
++];
+ 
+ pub(super) fn dag_groups(
+     wf_name: &str,
+     entry: &Value,
+     templates: &[Value],
+ ) -> Result<Option<Vec<Vec<PlannedStep>>>, String> {
+-    let Some(tasks) = entry.pointer("/dag/tasks").and_then(Value::as_array) else {
++    let Some(tasks) = entry
++        .get("dag")
++        .and_then(|d| d.get("tasks"))
++        .and_then(Value::as_array)
++    else {
+         return Ok(None);
+     };
+-    let mut names: Vec<&str> = Vec::with_capacity(tasks.len());
+-    for t in tasks {
++    let n = tasks.len();
++    let mut names: Vec<&str> = Vec::with_capacity(n);
++    let mut name_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
++    for (idx, t) in tasks.iter().enumerate() {
+         let Some(nm) = t
+             .get("name")
+             .and_then(Value::as_str)
+@@ -33,42 +53,77 @@ pub(super) fn dag_groups(
+         else {
+             return Err("dag task without a name".into());
+         };
+-        if names.contains(&nm) {
++        if name_idx.insert(nm, idx).is_some() {
+             return Err(format!("duplicate dag task name '{nm}'"));
+         }
+         names.push(nm);
+     }
+-    let deps: Vec<Vec<usize>> = tasks
+-        .iter()
+-        .map(|t| task_deps(&names, t))
+-        .collect::<Result<_, _>>()?;
+ 
+-    // Kahn: repeatedly emit every unplaced task whose deps are all placed.
+-    let mut unplaced = vec![true; tasks.len()];
+-    let mut layers: Vec<Vec<usize>> = Vec::new();
+-    loop {
+-        let layer: Vec<usize> = (0..tasks.len())
+-            .filter(|&i| unplaced[i] && deps[i].iter().all(|&d| !unplaced[d]))
+-            .collect();
+-        if layer.is_empty() {
+-            break;
++    // Build adjacency list (`dependents[dep] -> tasks waiting on dep`) and
++    // per-task `indegree` in O(V + E).
++    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
++    let mut indegree: Vec<usize> = vec![0; n];
++    for (i, t) in tasks.iter().enumerate() {
++        let deps = task_deps(&name_idx, t)?;
++        indegree[i] = deps.len();
++        for d in deps {
++            dependents[d].push(i);
+         }
+-        for &i in &layer {
+-            unplaced[i] = false;
++    }
++
++    // O(V + E) layered Kahn: emit all zero-indegree tasks per layer in stable
++    // declaration order.
++    let mut current: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
++    let mut placed = 0usize;
++    let mut layers: Vec<Vec<usize>> = Vec::new();
++    while !current.is_empty() {
++        placed += current.len();
++        let mut next: Vec<usize> = Vec::new();
++        for &u in &current {
++            for &v in &dependents[u] {
++                indegree[v] -= 1;
++                if indegree[v] == 0 {
++                    next.push(v);
++                }
++            }
+         }
+-        layers.push(layer);
++        next.sort_unstable();
++        layers.push(current);
++        current = next;
+     }
+-    if unplaced.iter().any(|&u| u) {
++    if placed < n {
+         return Err("dag contains a dependency cycle".into());
+     }
+ 
++    let tmpl_by_name: HashMap<&str, &Value> = templates
++        .iter()
++        .filter_map(|t| t.get("name").and_then(Value::as_str).map(|n| (n, t)))
++        .collect();
+     let mut groups = Vec::with_capacity(layers.len());
+     for layer in layers {
+         let mut planned = Vec::with_capacity(layer.len());
+         for i in layer {
+             let task = &tasks[i];
+-            let where_ = format!("dag task '{}'", names[i]);
+-            let (template_name, template) = resolve(&where_, task, templates)?;
++            let (template_name, template) =
++                if let Some(inline) = task.get("inline").filter(|v| v.as_object().is_some()) {
++                    let tn = task
++                        .get("template")
++                        .and_then(Value::as_str)
++                        .filter(|s| !s.is_empty())
++                        .or_else(|| inline.get("name").and_then(Value::as_str))
++                        .unwrap_or("inline");
++                    (tn.to_string(), inline.clone())
++                } else {
++                    let tn = task
++                        .get("template")
++                        .and_then(Value::as_str)
++                        .filter(|s| !s.is_empty())
++                        .ok_or_else(|| format!("dag task '{}' references no template", names[i]))?;
++                    let t = tmpl_by_name.get(tn).copied().ok_or_else(|| {
++                        format!("dag task '{}' references missing template '{tn}'", names[i])
++                    })?;
++                    (tn.to_string(), t.clone())
++                };
+             if !is_executable(&template) {
+                 return Err(unsupported(&template_name, &template));
+             }
+@@ -88,15 +143,23 @@ pub(super) fn dag_groups(
+ }
+ 
+ /// Dependency indices of one task: `dependencies: [..]` plus the parsed
+-/// `depends: "A && B"` form (`.Succeeded`-style result suffixes stripped).
+-fn task_deps(names: &[&str], task: &Value) -> Result<Vec<usize>, String> {
++/// `depends: "A && B"` form (tolerating empty `depends`, outer parentheses,
++/// dotted task names, and known Argo result suffixes).
++fn task_deps(name_idx: &HashMap<&str, usize>, task: &Value) -> Result<Vec<usize>, String> {
+     let mut out: Vec<usize> = Vec::new();
+     let mut add = |raw: &str| -> Result<(), String> {
+-        let base = raw.trim();
+-        let base = base.rsplit_once('.').map(|(n, _)| n).unwrap_or(base);
+-        let Some(idx) = names.iter().position(|n| *n == base) else {
+-            return Err(format!("task depends on unknown task '{raw}'"));
+-        };
++        let token = raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
++        let idx = name_idx
++            .get(token)
++            .copied()
++            .or_else(|| {
++                RESULT_SUFFIXES.iter().find_map(|sfx| {
++                    token
++                        .strip_suffix(sfx)
++                        .and_then(|b| name_idx.get(b).copied())
++                })
++            })
++            .ok_or_else(|| format!("task depends on unknown task '{raw}'"))?;
+         if !out.contains(&idx) {
+             out.push(idx);
+         }
+@@ -113,8 +176,11 @@ fn task_deps(names: &[&str], task: &Value) -> Result<Vec<usize>, String> {
+         }
+     }
+     if let Some(depends) = task.get("depends").and_then(Value::as_str) {
+-        for part in depends.split("&&") {
+-            add(part)?;
++        let trimmed = depends.trim();
++        if !trimmed.is_empty() {
++            for part in trimmed.split("&&") {
++                add(part)?;
++            }
+         }
+     }
+     Ok(out)
+@@ -158,4 +224,32 @@ mod tests {
+             ]
+         );
+     }
++
++    #[test]
++    fn dag_supports_empty_depends_dotted_task_names_and_parentheses() {
++        let wf = json!({
++            "metadata": {"name": "edge"},
++            "spec": {
++                "entrypoint": "main",
++                "templates": [
++                    {"name": "main", "dag": {"tasks": [
++                        {"name": "step.1", "template": "work", "depends": ""},
++                        {"name": "step.2", "template": "work", "dependencies": ["step.1"]},
++                        {"name": "final", "template": "work", "depends": "(step.1.Succeeded && step.2)"},
++                    ]}},
++                    {"name": "work", "container": {"image": "busybox"}},
++                ],
++            },
++        });
++        let plan = build_plan(&wf).expect("dotted + empty + parenthesized depends must compile");
++        let names: Vec<Vec<String>> = plan
++            .groups
++            .iter()
++            .map(|g| g.iter().map(|s| s.node_name.clone()).collect())
++            .collect();
++        assert_eq!(
++            names,
++            vec![vec!["edge.step.1"], vec!["edge.step.2"], vec!["edge.final"],]
++        );
++    }
+ }
 diff --git a/crates/workflow-engine/src/pod.rs b/crates/workflow-engine/src/pod.rs
 index 9939e71..e2cd6e6 100644
 --- a/crates/workflow-engine/src/pod.rs
@@ -25,3 +449,97 @@ index 9939e71..e2cd6e6 100644
      let mut spec = build_pod_spec(wf_spec, &step.template);
      if let Some(addr) = workspace_nfs {
          inject_workspace(&mut spec, wf_spec, &step.template, wf_name, addr);
+diff --git a/crates/workflow-engine/src/workflow.rs b/crates/workflow-engine/src/workflow.rs
+index 642a027..fcfc5ba 100644
+--- a/crates/workflow-engine/src/workflow.rs
++++ b/crates/workflow-engine/src/workflow.rs
+@@ -36,6 +36,8 @@
+ //! are kept verbatim from the existing status, so a quiesced workflow
+ //! never rewrites. JSON-only wire (Q10); in-process client (Q19).
+ 
++use std::collections::HashMap;
++
+ use crate::api::{Key, KeyPrefix};
+ use serde_json::{json, Map, Value};
+ 
+@@ -95,23 +97,47 @@ pub async fn reconcile(
+         }
+     };
+ 
+-    // Owned pods, keyed by their node-name annotation.
+-    let prefix = KeyPrefix::new("", "pods", Some(ns.clone()));
+-    let pods: Vec<Value> = client
+-        .list(&prefix)
+-        .await?
+-        .into_iter()
+-        .filter(|p| !is_terminating(p) && owned_by(p, "Workflow", wf_name, uid))
++    // List only the child collections the compiled plan actually targets (B32).
++    let needs_pods = plan
++        .groups
++        .iter()
++        .flatten()
++        .any(|s| s.target == StepTarget::Pod);
++    let needs_agents = plan
++        .groups
++        .iter()
++        .flatten()
++        .any(|s| s.target == StepTarget::Agent);
++
++    let pods: Vec<Value> = if needs_pods {
++        let prefix = KeyPrefix::new("", "pods", Some(ns.clone()));
++        client
++            .list(&prefix)
++            .await?
++            .into_iter()
++            .filter(|p| !is_terminating(p) && owned_by(p, "Workflow", wf_name, uid))
++            .collect()
++    } else {
++        Vec::new()
++    };
++    let agents: Vec<Value> = if needs_agents {
++        let agent_prefix = KeyPrefix::new("init-pro.io", "agents", Some(ns.clone()));
++        client
++            .list(&agent_prefix)
++            .await?
++            .into_iter()
++            .filter(|a| !is_terminating(a) && owned_by(a, "Workflow", wf_name, uid))
++            .collect()
++    } else {
++        Vec::new()
++    };
++    let pods_by_node: HashMap<&str, &Value> = pods
++        .iter()
++        .filter_map(|p| pod_node_name(p).map(|n| (n, p)))
+         .collect();
+-    // Owned Agent children (A5, Q35): `agent` templates materialize these
+-    // instead of pods; the same controller ownerReference + node-name
+-    // annotation contract applies.
+-    let agent_prefix = KeyPrefix::new("init-pro.io", "agents", Some(ns.clone()));
+-    let agents: Vec<Value> = client
+-        .list(&agent_prefix)
+-        .await?
+-        .into_iter()
+-        .filter(|a| !is_terminating(a) && owned_by(a, "Workflow", wf_name, uid))
++    let agents_by_node: HashMap<&str, &Value> = agents
++        .iter()
++        .filter_map(|a| pod_node_name(a).map(|n| (n, a)))
+         .collect();
+     let existing_nodes = wf
+         .pointer("/status/nodes")
+@@ -119,13 +145,11 @@ pub async fn reconcile(
+         .cloned()
+         .unwrap_or_default();
+ 
+-    // The child object for a step's node name -- pods and Agents live in
+-    // separate collections (different API groups), so the step's target
+-    // picks the collection to search.
++    // O(1) lookup of the child object for a step's node name.
+     let child_for = |node_name: &str, target: StepTarget| -> Option<&Value> {
+         match target {
+-            StepTarget::Agent => agents.iter().find(|a| pod_node_name(a) == Some(node_name)),
+-            StepTarget::Pod => pods.iter().find(|p| pod_node_name(p) == Some(node_name)),
++            StepTarget::Agent => agents_by_node.get(node_name).copied(),
++            StepTarget::Pod => pods_by_node.get(node_name).copied(),
+         }
+     };
+     let step_phase = |s: &PlannedStep| -> String {

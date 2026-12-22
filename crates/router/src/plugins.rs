@@ -60,18 +60,15 @@ pub fn validate_plugin_dir_allowlist(dir: &Path) -> Result<Vec<String>, String> 
         ));
     }
     let mut found = Vec::new();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("read plugin dir {}: {e}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("read plugin dir {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("read plugin dir entry: {e}"))?;
         let path = entry.path();
-        let fmeta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let fmeta =
+            fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         if fmeta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing symlink plugin entry {}",
-                path.display()
-            ));
+            return Err(format!("refusing symlink plugin entry {}", path.display()));
         }
         if !fmeta.is_file() {
             continue;

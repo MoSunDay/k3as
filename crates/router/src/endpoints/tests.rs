@@ -166,3 +166,30 @@ fn service_view_folds_announced_ingress_ip() {
     });
     assert_eq!(parse_service(&empty).unwrap().ingress_ip, None);
 }
+
+#[test]
+fn explicit_namespace_never_falls_back_across_namespaces() {
+    let mut st = ResolverState::default();
+    let svc_val = json!({
+        "metadata": {"name": "api", "namespace": "staging"},
+        "spec": {"ports": [{"port": 80, "targetPort": 8080}]}
+    });
+    let ep_val = json!({
+        "metadata": {"name": "api", "namespace": "staging"},
+        "subsets": [{"addresses": [{"ip": "10.0.1.9"}], "ports": [{"port": 8080}]}]
+    });
+    st.services
+        .insert("staging/api".into(), parse_service(&svc_val).unwrap());
+    st.endpoints
+        .insert("staging/api".into(), parse_endpoints(&ep_val).unwrap());
+    // Exact staging/api resolves normally.
+    assert_eq!(
+        resolve_with_state(&st, &UpstreamRef::port("staging/api", 80)),
+        vec![SocketAddr::from(([10, 0, 1, 9], 8080))]
+    );
+    // Missing prod/api MUST NOT leak into staging/api (B49).
+    assert!(
+        resolve_with_state(&st, &UpstreamRef::port("prod/api", 80)).is_empty(),
+        "explicit ns/name miss must fail closed"
+    );
+}

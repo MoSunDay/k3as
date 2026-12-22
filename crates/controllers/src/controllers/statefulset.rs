@@ -27,7 +27,7 @@ use storage::{Key, KeyPrefix};
 
 use crate::client::Client;
 use crate::controllers::ordinal::{
-    next_revision, ordinal_of, pod_name, pvc_name, revision_hash_of, should_delete,
+    next_revision_refs, ordinal_of, pod_name, pvc_name, revision_hash_of, should_delete,
     REVISION_HASH_LABEL,
 };
 use crate::controllers::{is_terminating, owned_by};
@@ -87,13 +87,15 @@ pub async fn reconcile(client: &Arc<dyn Client>, sts: &Value) -> Result<(), Cont
     let short = &hash[..10];
     let revision_name = format!("{sts_name}-{short}");
 
-    // Owned, live pods keyed by ordinal (foreign/non-ordinal names ignored).
+    // Owned, live pods keyed by ordinal (zero-copy scan over shared entries;
+    // foreign pods are never cloned).
     let mut by_ordinal: HashMap<i64, Value> = HashMap::new();
     let prefix = KeyPrefix::new("", "pods", Some(ns.to_string()));
-    for pod in client.list(&prefix).await? {
-        if !is_terminating(&pod) && owned_by(&pod, "StatefulSet", sts_name, uid) {
-            if let Some(o) = ordinal_of(&pod, sts_name) {
-                by_ordinal.insert(o, pod);
+    for entry in client.list_shared_entries(&prefix).await? {
+        let pod = entry.value();
+        if !is_terminating(pod) && owned_by(pod, "StatefulSet", sts_name, uid) {
+            if let Some(o) = ordinal_of(pod, sts_name) {
+                by_ordinal.insert(o, pod.clone());
             }
         }
     }
@@ -308,16 +310,16 @@ async fn ensure_revision(
     short: &str,
 ) -> Result<(), ControllerError> {
     let prefix = KeyPrefix::new("apps", "controllerrevisions", Some(ns.to_string()));
-    let existing: Vec<Value> = client
-        .list(&prefix)
-        .await?
-        .into_iter()
+    let all_revs = client.list_shared_entries(&prefix).await?;
+    let existing: Vec<&Value> = all_revs
+        .iter()
+        .map(crate::client::SharedEntry::value)
         .filter(|rev| owned_by(rev, "StatefulSet", sts_name, uid))
         .collect();
     if existing.iter().any(|rev| name(rev) == Some(revision_name)) {
         return Ok(());
     }
-    let revision = next_revision(&existing);
+    let revision = next_revision_refs(&existing);
     let obj = json!({
         "apiVersion": "apps/v1",
         "kind": "ControllerRevision",

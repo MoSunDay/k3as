@@ -13,6 +13,8 @@ pub mod layers;
 pub mod manifest;
 pub mod probe;
 pub mod pull;
+#[cfg(test)]
+mod pull_concurrency_tests;
 pub mod reference;
 pub mod stage;
 pub mod unpack;

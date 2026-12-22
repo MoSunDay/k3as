@@ -42,16 +42,21 @@ use crate::entry::{Revision, StoredEntry, WatchEvent};
 use crate::error::StorageError;
 use crate::key::{validate, Key, KeyPrefix};
 
+mod cache;
 mod compaction;
+mod history;
 mod keys;
 mod scan;
 #[cfg(test)]
 mod tests;
 mod watch;
+mod write_group;
 
 pub use compaction::{compact_retaining, compaction_plan, DEFAULT_RETAIN};
 
-use keys::LogRecord;
+use cache::ObjCache;
+use history::{ReplayCache, HISTORY_CAP};
+use write_group::{WriteGroup, WriteOp, WriteReply};
 
 /// Broadcast channel capacity per backend -- parity with the embedded and
 /// SQLite stores' `WATCH_CAP` (same Lagged -> close semantics).
@@ -65,6 +70,8 @@ struct State {
     revision: Revision,
     /// Compaction watermark: the highest revision no longer retained.
     watermark: Revision,
+    /// Bounded in-memory event tail for zero-I/O hot watch replay.
+    history: ReplayCache,
 }
 
 /// File-backed storage on a RocksDB directory (rdb `store` engine).
@@ -78,6 +85,11 @@ pub struct RdbStorage {
     /// Write serialization + the replay/live seam. Held across the batch
     /// commit AND the post-commit broadcast (SQLite: the connection mutex).
     state: Mutex<State>,
+    /// Read-through, write-through in-memory object mirror populated on `open`
+    /// and updated strictly after durable batch commit succeeds.
+    cache: ObjCache,
+    /// Zero-background-task leader-follower group-commit queue.
+    write_group: WriteGroup,
     /// Fan-out for watchers. A dropped backend closes all watches.
     tx: broadcast::Sender<WatchEvent>,
 }
@@ -108,14 +120,29 @@ impl RdbStorage {
         // Restore the meta mirror. Unlike SQLite there is no MAX(id) fold:
         // revision and log commit in ONE atomic batch, so `meta/revision` can
         // never lag the log (no tear to defend against).
-        let state = State {
-            revision: keys::meta_revision(&db)?,
-            watermark: keys::meta_compact_revision(&db)?,
+        let revision = keys::meta_revision(&db)?;
+        let watermark = keys::meta_compact_revision(&db)?;
+        let tail_floor = revision
+            .saturating_sub((HISTORY_CAP as u64).saturating_sub(1))
+            .max(watermark + 1);
+        let tail_events = if revision >= tail_floor {
+            scan::replay_events(Arc::clone(&db), keys::log_key(tail_floor), "/".to_string()).await?
+        } else {
+            Vec::new()
         };
+        let state = State {
+            revision,
+            watermark,
+            history: ReplayCache::from_tail(tail_floor, tail_events, HISTORY_CAP),
+        };
+        let loaded = scan::list_entries(Arc::clone(&db), keys::OBJ_PREFIX.to_vec()).await?;
+        let cache = ObjCache::from_loaded(state.revision, loaded);
         let (tx, _rx) = broadcast::channel(WATCH_CAP);
         Ok(Self {
             db,
             state: Mutex::new(state),
+            cache,
+            write_group: WriteGroup::new(),
             tx,
         })
     }
@@ -132,7 +159,7 @@ impl RdbStorage {
     /// server (this crate owns no runtime and spawns no threads), so it
     /// pairs this with [`Self::compact_retaining`] on its own schedule.
     pub async fn revision(&self) -> Result<Revision, StorageError> {
-        Ok(self.state.lock().await.revision)
+        Ok(self.cache.revision())
     }
 
     /// Production compaction entry point (B3, T2.3/Q33): keep at least the
@@ -155,28 +182,6 @@ impl RdbStorage {
     }
 }
 
-/// One write's durable payload: the live object record, its history record
-/// and the bumped revision meta, committed as a single batch.
-fn write_batch(
-    entry: Option<(&str, &StoredEntry)>,
-    rev: Revision,
-    ev: &WatchEvent,
-) -> Result<WriteBatch, StorageError> {
-    let mut batch = WriteBatch::default();
-    if let Some((path, e)) = entry {
-        batch.put(keys::obj_key(path), serde_json::to_vec(e)?);
-    } else if let WatchEvent::Delete { key, .. } = ev {
-        batch.delete(keys::obj_key(key));
-    } else {
-        return Err(StorageError::Backend(
-            "internal: delete batch without a Delete event".to_string(),
-        ));
-    }
-    batch.put(keys::log_key(rev), serde_json::to_vec(&LogRecord::of(ev))?);
-    batch.put(keys::meta_key(keys::META_REVISION), rev.to_be_bytes());
-    Ok(batch)
-}
-
 #[async_trait]
 impl StorageBackend for RdbStorage {
     async fn create(
@@ -185,50 +190,58 @@ impl StorageBackend for RdbStorage {
         value: serde_json::Value,
     ) -> Result<StoredEntry, StorageError> {
         validate(key)?;
-        let path = key.as_path();
-        let mut st = self.state.lock().await;
-        if ops::get_physical(&self.db, &keys::obj_key(&path))
-            .map_err(StorageError::Backend)?
-            .is_some()
+        match self
+            .write_group
+            .submit(
+                self,
+                WriteOp::Create {
+                    path: key.as_path(),
+                    value,
+                },
+            )
+            .await?
         {
-            return Err(StorageError::AlreadyExists { key: path });
+            WriteReply::Entry(entry) => Ok(entry),
+            WriteReply::Deleted(_) => Err(StorageError::Backend(
+                "internal: create returned delete reply".to_string(),
+            )),
         }
-        let rev = st.revision + 1;
-        let entry = StoredEntry {
-            key: path.clone(),
-            value,
-            create_revision: rev,
-            mod_revision: rev,
-            version: 1,
-        };
-        let ev = WatchEvent::Put(Arc::new(entry.clone()));
-        let batch = write_batch(Some((&path, &entry)), rev, &ev)?;
-        self.commit(batch).await?;
-        // Post-COMMIT, still under the mutex: order == revision order.
-        st.revision = rev;
-        let _ = self.tx.send(ev);
-        Ok(entry)
     }
 
     async fn get(&self, key: &Key) -> Result<Option<StoredEntry>, StorageError> {
-        // No lock needed: `obj/` records are whole JSON documents committed
-        // atomically, so a point read never observes a torn write (SQLite
-        // locks because its single connection is not thread-safe).
-        let physical = keys::obj_key(&key.as_path());
-        match ops::get_physical(&self.db, &physical).map_err(StorageError::Backend)? {
-            None => Ok(None),
-            Some(v) => Ok(Some(keys::decode_entry(&v)?)),
-        }
+        Ok(self.cache.get_shared(&key.as_path()).map(|e| (*e).clone()))
+    }
+
+    async fn get_shared(&self, key: &Key) -> Result<Option<Arc<StoredEntry>>, StorageError> {
+        Ok(self.cache.get_shared(&key.as_path()))
     }
 
     async fn list(&self, prefix: &KeyPrefix) -> Result<Vec<StoredEntry>, StorageError> {
-        // Append "/" to delimit path segments so "/registry/pods" does not
-        // match "/registry/podsabc" (embedded parity).
-        let lo = keys::obj_list_prefix(&format!("{}/", prefix.as_path()));
-        // The scan is a synchronous RocksDB iterator: it runs on the
-        // blocking pool so a large LIST never stalls the reactor (no lock
-        // is involved -- `obj/` records commit atomically, see `get`).
-        scan::list_entries(Arc::clone(&self.db), lo).await
+        Ok(self.list_with_revision(prefix).await?.0)
+    }
+
+    async fn list_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<StoredEntry>, Revision), StorageError> {
+        let (shared, rev) = self.list_shared_with_revision(prefix).await?;
+        Ok((shared.into_iter().map(|e| (*e).clone()).collect(), rev))
+    }
+
+    async fn list_shared_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<Arc<StoredEntry>>, Revision), StorageError> {
+        let p = format!("{}/", prefix.as_path());
+        Ok(self.cache.list_shared_with_revision(&p))
+    }
+
+    async fn list_shared_unordered(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<Vec<Arc<StoredEntry>>, StorageError> {
+        let p = format!("{}/", prefix.as_path());
+        Ok(self.cache.list_shared_unordered(&p))
     }
 
     async fn update(
@@ -238,37 +251,23 @@ impl StorageBackend for RdbStorage {
         if_revision: Option<Revision>,
     ) -> Result<StoredEntry, StorageError> {
         validate(key)?;
-        let path = key.as_path();
-        let mut st = self.state.lock().await;
-        let cur = match ops::get_physical(&self.db, &keys::obj_key(&path))
-            .map_err(StorageError::Backend)?
+        match self
+            .write_group
+            .submit(
+                self,
+                WriteOp::Update {
+                    path: key.as_path(),
+                    value,
+                    if_revision,
+                },
+            )
+            .await?
         {
-            Some(v) => keys::decode_entry(&v)?,
-            None => return Err(StorageError::NotFound { key: path }),
-        };
-        if let Some(want) = if_revision {
-            if cur.mod_revision != want {
-                return Err(StorageError::Conflict {
-                    key: path,
-                    expected: if_revision,
-                    have: Some(cur.mod_revision),
-                });
-            }
+            WriteReply::Entry(entry) => Ok(entry),
+            WriteReply::Deleted(_) => Err(StorageError::Backend(
+                "internal: update returned delete reply".to_string(),
+            )),
         }
-        let rev = st.revision + 1;
-        let entry = StoredEntry {
-            key: path.clone(),
-            value,
-            create_revision: cur.create_revision,
-            mod_revision: rev,
-            version: cur.version + 1,
-        };
-        let ev = WatchEvent::Put(Arc::new(entry.clone()));
-        let batch = write_batch(Some((&path, &entry)), rev, &ev)?;
-        self.commit(batch).await?;
-        st.revision = rev;
-        let _ = self.tx.send(ev);
-        Ok(entry)
     }
 
     async fn delete(
@@ -276,40 +275,31 @@ impl StorageBackend for RdbStorage {
         key: &Key,
         if_revision: Option<Revision>,
     ) -> Result<Option<StoredEntry>, StorageError> {
-        let path = key.as_path();
-        let mut st = self.state.lock().await;
-        let cur = match ops::get_physical(&self.db, &keys::obj_key(&path))
-            .map_err(StorageError::Backend)?
+        validate(key)?;
+        match self
+            .write_group
+            .submit(
+                self,
+                WriteOp::Delete {
+                    path: key.as_path(),
+                    if_revision,
+                },
+            )
+            .await?
         {
-            Some(v) => keys::decode_entry(&v)?,
-            None => return Ok(None),
-        };
-        if let Some(want) = if_revision {
-            if cur.mod_revision != want {
-                return Err(StorageError::Conflict {
-                    key: path,
-                    expected: if_revision,
-                    have: Some(cur.mod_revision),
-                });
-            }
+            WriteReply::Deleted(prev) => Ok(prev),
+            WriteReply::Entry(_) => Err(StorageError::Backend(
+                "internal: delete returned entry reply".to_string(),
+            )),
         }
-        let rev = st.revision + 1;
-        // Tombstone carrying the final object, so replayed Delete events keep
-        // the last state with its PRE-delete mod_revision (upstream parity).
-        let ev = WatchEvent::Delete {
-            key: path.clone(),
-            mod_revision: rev,
-            prev: Some(Arc::new(cur.clone())),
-        };
-        let batch = write_batch(None, rev, &ev)?;
-        self.commit(batch).await?;
-        st.revision = rev;
-        let _ = self.tx.send(ev);
-        Ok(Some(cur))
     }
 
     async fn current_revision(&self) -> Result<Revision, StorageError> {
-        Ok(self.state.lock().await.revision)
+        Ok(self.cache.revision())
+    }
+
+    async fn group_revision(&self, group: &str) -> Result<Revision, StorageError> {
+        Ok(self.cache.group_revision(group))
     }
 
     async fn watch(
@@ -324,10 +314,16 @@ impl StorageBackend for RdbStorage {
                 // Snapshot history AND subscribe under one lock: events
                 // committed after this point flow via the broadcast only, so
                 // the replay -> live seam is lossless and duplicate-free.
-                // The guard is deliberately held across the await: only the
-                // `log/` iterator moved to the blocking pool (see `scan`).
                 let st = self.state.lock().await;
-                watch::replay(Arc::clone(&self.db), &self.tx, &path, n, st.watermark).await
+                watch::replay(
+                    Arc::clone(&self.db),
+                    &self.tx,
+                    &st.history,
+                    &path,
+                    n,
+                    st.watermark,
+                )
+                .await
             }
         }
     }
@@ -340,6 +336,7 @@ impl StorageBackend for RdbStorage {
         if target > st.watermark {
             watch::compact(Arc::clone(&self.db), target).await?;
             st.watermark = target;
+            st.history.compact(target);
             return Ok(target);
         }
         Ok(st.watermark)

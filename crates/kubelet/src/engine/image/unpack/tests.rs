@@ -307,3 +307,97 @@ fn rejects_escaping_relative_symlink_strips_suid_and_enforces_unpack_cap() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Round-4 (09-4) benchmark: unpack 3,000 files nested 6 directories deep.
+/// Measures per-entry `canonicalize(dest)` + ancestor `symlink_metadata` +
+/// `create_dir_all` syscall overhead (B42a) vs cached `UnpackContext`.
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn bench_image_unpack_3000_files() {
+    use std::time::Instant;
+
+    let root = temp_dir("bench-unpack-3000");
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        let payload = b"hello-k3as-layer-file\n";
+        for d in 0..30usize {
+            for f in 0..100usize {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(payload.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                let path = format!("usr/local/lib/app/sub/pkg-{d:02}/file-{f:03}.dat");
+                builder.append_data(&mut hdr, path, &payload[..]).unwrap();
+            }
+        }
+        builder.finish().unwrap();
+    }
+    let blob = root.join("layer.tar");
+    std::fs::write(&blob, &tar_bytes).unwrap();
+
+    let dest = root.join("out");
+    let t0 = Instant::now();
+    apply_archive(&blob, &dest, Compression::Raw, WhiteoutMode::Logical).unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(dest
+        .join("usr/local/lib/app/sub/pkg-29/file-099.dat")
+        .is_file());
+    let _ = std::fs::remove_dir_all(&root);
+    println!(
+        "BENCH_JSON: {{\"bench\":\"image_unpack_3000_files\",\"files\":3000,\"elapsed_ms\":{elapsed_ms:.3}}}"
+    );
+}
+
+/// Regression for 09-4 B42a: once `a/b` is cached in `verified_dirs`, replacing
+/// `a/b` with a whiteout + in-root symlink invalidates the cache so later
+/// entries under `a/b/...` re-run full symlink inspection.
+#[test]
+fn cached_dir_replaced_by_symlink_is_invalidated() {
+    let root = temp_dir("cache-inval");
+    let mut tar_bytes = Vec::new();
+    {
+        let mut b = tar::Builder::new(&mut tar_bytes);
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(2);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        b.append_data(&mut h1, "a/b/first.txt", &b"ok"[..]).unwrap();
+
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(0);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        b.append_data(&mut h2, "a/.wh.b", &b""[..]).unwrap();
+
+        let mut h3 = tar::Header::new_gnu();
+        h3.set_size(4);
+        h3.set_mode(0o644);
+        h3.set_cksum();
+        b.append_data(&mut h3, "real/x.txt", &b"real"[..]).unwrap();
+
+        let mut h4 = tar::Header::new_gnu();
+        h4.set_entry_type(tar::EntryType::Symlink);
+        h4.set_size(0);
+        h4.set_mode(0o777);
+        h4.set_cksum();
+        b.append_link(&mut h4, "a/b", "../real").unwrap();
+
+        let mut h5 = tar::Header::new_gnu();
+        h5.set_size(3);
+        h5.set_mode(0o644);
+        h5.set_cksum();
+        b.append_data(&mut h5, "a/b/second.txt", &b"two"[..])
+            .unwrap();
+        b.finish().unwrap();
+    }
+    let blob = root.join("layer.tar");
+    std::fs::write(&blob, &tar_bytes).unwrap();
+    let dest = root.join("dest");
+    apply_archive(&blob, &dest, Compression::Raw, WhiteoutMode::Logical).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest.join("real/second.txt")).unwrap(),
+        "two"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

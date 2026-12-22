@@ -105,8 +105,13 @@ pub async fn reconcile(
         }
     }
 
-    // Status write-if-changed, computed from the post-mutation state.
-    let owned = owned_pods(client.list(&prefix).await?);
+    // Status write-if-changed, computed from the post-mutation state; reuse the
+    // initial snapshot when diff == 0 to avoid a redundant full-namespace LIST.
+    let owned = if diff == 0 {
+        owned
+    } else {
+        owned_pods(client.list(&prefix).await?)
+    };
     let count = owned.len() as u64;
     let labeled = owned
         .iter()

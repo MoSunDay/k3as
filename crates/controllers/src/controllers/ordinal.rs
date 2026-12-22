@@ -54,10 +54,21 @@ pub(crate) fn should_delete(
 }
 
 /// `max(existing revision) + 1`, starting at 1 (ControllerRevision math).
+#[cfg(test)]
 pub(crate) fn next_revision(existing: &[Value]) -> u64 {
     existing
         .iter()
-        .filter_map(|r| r.pointer("/revision").and_then(Value::as_u64))
+        .filter_map(|r| r.get("revision").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Zero-clone borrowed variant of `next_revision`.
+pub(crate) fn next_revision_refs(existing: &[&Value]) -> u64 {
+    existing
+        .iter()
+        .filter_map(|r| r.get("revision").and_then(Value::as_u64))
         .max()
         .unwrap_or(0)
         + 1

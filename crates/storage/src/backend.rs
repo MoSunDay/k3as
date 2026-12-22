@@ -1,6 +1,7 @@
 //! The generic [`StorageBackend`] trait (T2.2/T2.3) + [`Watch`] handle.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -77,6 +78,15 @@ impl Watch {
     }
 }
 
+/// Extract the first path segment after `/registry/` (`<group>` for grouped
+/// resources, `<resource>` for core resources). Used to track per-group
+/// mutation revisions for strongly-consistent secondary caches (e.g. RBAC).
+pub(crate) fn top_segment(path: &str) -> &str {
+    path.strip_prefix("/registry/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+}
+
 pub(crate) fn event_in_prefix(ev: &WatchEvent, prefix: &str) -> bool {
     let key = match ev {
         WatchEvent::Put(e) => e.key.as_str(),
@@ -107,6 +117,47 @@ pub trait StorageBackend: Send + Sync {
     /// List every object under `prefix`, ordered by `mod_revision`.
     async fn list(&self, prefix: &KeyPrefix) -> Result<Vec<StoredEntry>, StorageError>;
 
+    /// Atomically list every object under `prefix` together with the cluster
+    /// revision at the exact snapshot point, closing the LIST -> WATCH
+    /// revision gap under concurrent writes.
+    async fn list_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<StoredEntry>, Revision), StorageError> {
+        let entries = self.list(prefix).await?;
+        let rev = self.current_revision().await?;
+        Ok((entries, rev))
+    }
+
+    /// Zero-clone shared point read returning `Arc<StoredEntry>` directly from
+    /// the in-memory store/cache when supported.
+    async fn get_shared(&self, key: &Key) -> Result<Option<Arc<StoredEntry>>, StorageError> {
+        Ok(self.get(key).await?.map(Arc::new))
+    }
+
+    /// Zero-clone atomic LIST + revision returning `Vec<Arc<StoredEntry>>`
+    /// directly from the in-memory store/cache (avoids deep-cloning every
+    /// `serde_json::Value` for read-only consumers like RBAC, watch, and paged LIST).
+    async fn list_shared_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<Arc<StoredEntry>>, Revision), StorageError> {
+        let (entries, rev) = self.list_with_revision(prefix).await?;
+        Ok((entries.into_iter().map(Arc::new).collect(), rev))
+    }
+
+    /// Zero-clone unordered LIST returning `Vec<Arc<StoredEntry>>` directly
+    /// from the in-memory store/cache without `O(N log N)` `mod_revision`
+    /// sorting. Ideal for read-only scanners (`gc`, `namespace`, `endpoints`,
+    /// `statefulset`) that do not depend on revision ordering.
+    async fn list_shared_unordered(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<Vec<Arc<StoredEntry>>, StorageError> {
+        let (entries, _) = self.list_shared_with_revision(prefix).await?;
+        Ok(entries)
+    }
+
     /// Update an existing object. `if_revision = Some(r)` enforces optimistic
     /// concurrency (the current `mod_revision` must equal `r`).
     async fn update(
@@ -126,6 +177,14 @@ pub trait StorageBackend: Send + Sync {
 
     /// The highest cluster revision assigned so far.
     async fn current_revision(&self) -> Result<Revision, StorageError>;
+
+    /// Highest revision at which any object under `/registry/<group>/...` was
+    /// created, updated, or deleted. Defaults to [`Self::current_revision`],
+    /// preserving strong consistency for custom/mock backends while allowing
+    /// built-in stores to avoid unrelated-write invalidation.
+    async fn group_revision(&self, _group: &str) -> Result<Revision, StorageError> {
+        self.current_revision().await
+    }
 
     /// Subscribe to events under `prefix`.
     ///

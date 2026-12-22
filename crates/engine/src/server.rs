@@ -22,7 +22,7 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -36,10 +36,6 @@ use crate::session::{self, Outcome, SessionCtx};
 
 /// Set by the installed signal handlers; read by the two poll loops.
 pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-/// Idle park of the non-blocking accept loop; also the shutdown latency
-/// floor while no client is connected.
-const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
 /// Serve-time options (T4.12): `--pause` turns the engine into a pod
 /// sandbox (Q49), the rest are Run-level defaults.
@@ -69,7 +65,7 @@ pub struct ServeOptions {
 /// * the reads go through `File` (`read(2)`, descriptor-type agnostic).
 ///   A `UnixStream` view would `recv(2)`, which answers `ENOTSOCK` on a
 ///   pipe -- indistinguishable from EOF in the error arm below.
-struct StdinTie {
+pub(crate) struct StdinTie {
     stdin: File,
 }
 
@@ -84,7 +80,11 @@ impl StdinTie {
     /// `true` once every writer of the pipe is gone (EOF). Stray bytes are
     /// drained and discarded (Q50: stdin frames are refused anyway); a
     /// descriptor error means the tie is unusable, which fails closed.
-    fn closed(&mut self) -> bool {
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.stdin.as_raw_fd()
+    }
+
+    pub(crate) fn closed(&mut self) -> bool {
         let mut scratch = [0u8; 256];
         loop {
             match self.stdin.read(&mut scratch) {
@@ -196,13 +196,31 @@ pub fn serve(socket: &Path, opts: &ServeOptions) -> i32 {
             }
         }
         match listener.accept() {
-            Ok((stream, _)) => match session::handle(stream, &listener, &ctx, &mut pause_child) {
-                Ok(Outcome::Exit) => return finish(socket, &mut pause_child),
-                Ok(Outcome::Continue) => {}
-                Err(e) => eprintln!("engine: session ended: {e}"),
-            },
-            // The only busy-wait in the process, and it is 20 ms.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            Ok((stream, _)) => {
+                match session::handle_with_tie(stream, &listener, &ctx, &mut pause_child, &mut tie)
+                {
+                    Ok(Outcome::Exit) => return finish(socket, &mut pause_child),
+                    Ok(Outcome::Continue) => {}
+                    Err(e) => eprintln!("engine: session ended: {e}"),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let budget = if pause_child
+                    .as_ref()
+                    .is_some_and(|c| c.is_reaped() || !c.poll_fds().iter().any(Option::is_some))
+                {
+                    crate::poll_wait::REAP_FALLBACK_SLICE
+                } else {
+                    crate::poll_wait::IDLE_SAFETY_TIMEOUT
+                };
+                let _ = crate::poll_wait::wait_readable(
+                    &[listener.as_raw_fd()],
+                    tie.as_ref().map(StdinTie::raw_fd),
+                    pause_child.as_ref(),
+                    None,
+                    budget,
+                );
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
                 eprintln!("engine: accept: {e}");

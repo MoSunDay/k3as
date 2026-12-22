@@ -186,17 +186,17 @@ pub fn plan_with_gpu(
                     id: c.id.clone(),
                 });
             }
-            // The sandbox image (pause) is always pulled with IfNotPresent
-            // semantics: upstream pulls the sandbox image on demand and no
-            // user policy applies (Sprint 20 S3 keeps that behavior).
-            ensure_image(&mut actions, &snap.images, sandbox_image, "IfNotPresent");
-            for spec in &view.containers {
-                ensure_image(
-                    &mut actions,
-                    &snap.images,
-                    &spec.image,
-                    &spec.image_pull_policy,
-                );
+            // Q60: host-direct pods run directly on `/` with no image actions.
+            if !crate::gpu::view_is_host_direct(view) {
+                ensure_image(&mut actions, &snap.images, sandbox_image, "IfNotPresent");
+                for spec in &view.containers {
+                    ensure_image(
+                        &mut actions,
+                        &snap.images,
+                        &spec.image,
+                        &spec.image_pull_policy,
+                    );
+                }
             }
             actions.push(Action::CreateSandbox {
                 pod_key: key.clone(),
@@ -284,12 +284,14 @@ pub fn plan_with_gpu(
                     id: c.id.clone(),
                 });
             }
-            ensure_image(
-                &mut actions,
-                &snap.images,
-                &spec.image,
-                &spec.image_pull_policy,
-            );
+            if !crate::gpu::view_is_host_direct(view) {
+                ensure_image(
+                    &mut actions,
+                    &snap.images,
+                    &spec.image,
+                    &spec.image_pull_policy,
+                );
+            }
             actions.push(Action::CreateStartContainer {
                 pod_key: key.clone(),
                 sandbox_id: keep.id.clone(),

@@ -62,6 +62,9 @@ pub struct EpPort {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EpSubset {
     pub addresses: Vec<String>,
+    /// Pre-parsed IPv4/IPv6 addresses populated at Endpoints parse time (B50a)
+    /// so hot-path resolution avoids repeating `String::parse::<IpAddr>()`.
+    pub parsed_ips: Vec<IpAddr>,
     pub ports: Vec<EpPort>,
 }
 
@@ -155,11 +158,17 @@ pub fn parse_service(value: &Value) -> Option<ServiceView> {
 
 fn parse_ep_subset(s: &Value) -> EpSubset {
     let arr = |k: &str| s.get(k).and_then(Value::as_array).into_iter().flatten();
+    let addresses: Vec<String> = arr("addresses")
+        .filter_map(|a| nonempty_str(a, "ip"))
+        .collect();
+    let parsed_ips: Vec<IpAddr> = addresses
+        .iter()
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .collect();
     EpSubset {
         // `notReadyAddresses` intentionally skipped.
-        addresses: arr("addresses")
-            .filter_map(|a| nonempty_str(a, "ip"))
-            .collect(),
+        addresses,
+        parsed_ips,
         ports: arr("ports")
             .filter_map(|p| {
                 Some(EpPort {
@@ -261,22 +270,23 @@ pub(crate) fn fold_event(state: &mut ResolverState, resource: Resource, ev: &Wat
     }
 }
 
-/// Lookup: exact `ns/name`, else bare name (first `BTreeMap` match).
+/// Lookup: exact `ns/name` (fail-closed — never falls back across namespaces,
+/// B49), or bare name (`default/<name>` first, else first `BTreeMap` match).
 fn find_service<'a>(
     state: &'a ResolverState,
     service: &str,
 ) -> Option<(&'a String, &'a ServiceView)> {
-    if state.services.contains_key(service) {
-        return state.services.get_key_value(service);
+    if let Some(hit) = state.services.get_key_value(service) {
+        return Some(hit);
     }
-    if !service.contains('/') {
-        let def = format!("default/{service}");
-        if let Some(hit) = state.services.get_key_value(&def) {
-            return Some(hit);
-        }
+    if service.contains('/') {
+        return None;
     }
-    let bare = service.rsplit('/').next().unwrap_or(service);
-    state.services.iter().find(|(_, v)| v.name == bare)
+    let def = format!("default/{service}");
+    if let Some(hit) = state.services.get_key_value(&def) {
+        return Some(hit);
+    }
+    state.services.iter().find(|(_, v)| v.name == service)
 }
 
 /// Resolve one upstream against a state snapshot (pure; unit-testable).
@@ -307,9 +317,15 @@ pub fn resolve_with_state(state: &ResolverState, upstream: &UpstreamRef) -> Vec<
         }) else {
             continue;
         };
-        for ip in &subset.addresses {
-            if let Ok(ip) = ip.parse::<IpAddr>() {
+        if !subset.parsed_ips.is_empty() {
+            for &ip in &subset.parsed_ips {
                 peers.push(SocketAddr::new(ip, entry.port));
+            }
+        } else {
+            for ip in &subset.addresses {
+                if let Ok(ip) = ip.parse::<IpAddr>() {
+                    peers.push(SocketAddr::new(ip, entry.port));
+                }
             }
         }
     }

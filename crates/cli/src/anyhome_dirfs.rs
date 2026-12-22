@@ -3,21 +3,20 @@
 //! from nfsserve examples/mirrorfs.rs @ c00c361 (BSD-3-Clause, see NOTICE).
 #![forbid(unsafe_code)]
 
-use std::io::SeekFrom;
 use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use nfsserve::fs_util::{exists_no_traverse, metadata_to_fattr3, path_setattr};
 use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::anyhome_fd::{read_exact_at, sync_writes_enabled, write_all_at, OpenFdPool};
 use crate::anyhome_vfs::{
-    ensure_dir_within_root, ensure_within_root, validate_filename, CreateFSObject, FSMap,
-    RefreshResult,
+    ensure_dir_within_canon_root, ensure_within_canon_root, validate_filename, CreateFSObject,
+    FSMap, RefreshResult,
 };
 
 /// Upper bound on bytes returned by a single NFS READ RPC (prevents a single
@@ -26,12 +25,14 @@ const MAX_NFS_READ: usize = 1024 * 1024;
 
 pub(crate) struct DirFs {
     fsmap: tokio::sync::Mutex<FSMap>,
+    fds: Arc<OpenFdPool>,
 }
 
 impl DirFs {
     pub(crate) fn new(root: PathBuf) -> DirFs {
         DirFs {
             fsmap: tokio::sync::Mutex::new(FSMap::new(root)),
+            fds: Arc::new(OpenFdPool::new()),
         }
     }
 }
@@ -50,7 +51,7 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let dirent = fsmap.find_entry(dirid)?;
         let mut path = fsmap.sym_to_path(&dirent.name).await;
-        ensure_dir_within_root(&fsmap.root, &path)?;
+        ensure_dir_within_canon_root(&fsmap.canon_root, &path)?;
         if let Ok(id) = fsmap.find_child(dirid, filename).await {
             if fsmap.id_to_path.contains_key(&id) {
                 return Ok(id);
@@ -85,26 +86,27 @@ impl NFSFileSystem for DirFs {
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
         let fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(id)?;
-        let root = fsmap.root.clone();
+        let canon_root = fsmap.canon_root.clone();
         let path = fsmap.sym_to_path(&ent.name).await;
         drop(fsmap);
-        ensure_within_root(&root, &path)?;
-        let mut f = File::open(&path).await.or(Err(nfsstat3::NFS3ERR_NOENT))?;
-        let len = f.metadata().await.or(Err(nfsstat3::NFS3ERR_NOENT))?.len();
-        let capped = (count as usize).min(MAX_NFS_READ) as u64;
-        let start = offset.min(len);
-        let end = offset.saturating_add(capped).min(len);
-        let eof = end >= len;
-        let to_read = end.saturating_sub(start) as usize;
-        if to_read == 0 {
-            return Ok((Vec::new(), eof));
-        }
-        f.seek(SeekFrom::Start(start))
-            .await
-            .or(Err(nfsstat3::NFS3ERR_IO))?;
-        let mut buf = vec![0; to_read];
-        f.read_exact(&mut buf).await.or(Err(nfsstat3::NFS3ERR_IO))?;
-        Ok((buf, eof))
+        let fds = Arc::clone(&self.fds);
+        tokio::task::spawn_blocking(move || {
+            let f = fds.get_or_open(id, &canon_root, &path, false)?;
+            let len = f.metadata().map_err(|_| nfsstat3::NFS3ERR_NOENT)?.len();
+            let capped = (count as usize).min(MAX_NFS_READ) as u64;
+            let start = offset.min(len);
+            let end = offset.saturating_add(capped).min(len);
+            let eof = end >= len;
+            let to_read = end.saturating_sub(start) as usize;
+            if to_read == 0 {
+                return Ok((Vec::new(), eof));
+            }
+            let mut buf = vec![0u8; to_read];
+            read_exact_at(&f, start, &mut buf)?;
+            Ok((buf, eof))
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
     }
 
     async fn readdir(
@@ -121,7 +123,7 @@ impl NFSFileSystem for DirFs {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
         let dir_path = fsmap.sym_to_path(&entry.name).await;
-        ensure_dir_within_root(&fsmap.root, &dir_path)?;
+        ensure_dir_within_canon_root(&fsmap.canon_root, &dir_path)?;
         let children = entry.children.ok_or(nfsstat3::NFS3ERR_IO)?;
         let mut ret = ReadDirResult {
             entries: Vec::new(),
@@ -156,7 +158,8 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let entry = fsmap.find_entry(id)?;
         let path = fsmap.sym_to_path(&entry.name).await;
-        ensure_within_root(&fsmap.root, &path)?;
+        ensure_within_canon_root(&fsmap.canon_root, &path)?;
+        self.fds.evict(id);
         path_setattr(&path, &setattr).await?;
         let metadata = path.symlink_metadata().or(Err(nfsstat3::NFS3ERR_IO))?;
         if let Ok(entry) = fsmap.find_entry_mut(id) {
@@ -168,25 +171,22 @@ impl NFSFileSystem for DirFs {
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         let fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(id)?;
-        let root = fsmap.root.clone();
+        let canon_root = fsmap.canon_root.clone();
         let path = fsmap.sym_to_path(&ent.name).await;
         drop(fsmap);
-        ensure_within_root(&root, &path)?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .await
-            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        f.seek(SeekFrom::Start(offset))
-            .await
-            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        f.write_all(data).await.map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        let _ = f.flush().await;
-        let _ = f.sync_all().await;
-        let meta = f.metadata().await.or(Err(nfsstat3::NFS3ERR_IO))?;
-        Ok(metadata_to_fattr3(id, &meta))
+        let fds = Arc::clone(&self.fds);
+        let payload = data.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let f = fds.get_or_open(id, &canon_root, &path, true)?;
+            write_all_at(&f, offset, &payload)?;
+            if sync_writes_enabled() {
+                let _ = f.sync_all();
+            }
+            let meta = f.metadata().map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            Ok(metadata_to_fattr3(id, &meta))
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
     }
 
     async fn create(
@@ -218,7 +218,7 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(dirid)?;
         let mut path = fsmap.sym_to_path(&ent.name).await;
-        ensure_dir_within_root(&fsmap.root, &path)?;
+        ensure_dir_within_canon_root(&fsmap.canon_root, &path)?;
         path.push(valid_name);
         if let Ok(meta) = path.symlink_metadata() {
             if meta.is_dir() {
@@ -237,6 +237,7 @@ impl NFSFileSystem for DirFs {
             let mut sympath = ent.name.clone();
             sympath.push(filesym);
             if let Some(fileid) = fsmap.path_to_id.get(&sympath).copied() {
+                self.fds.evict(fileid);
                 fsmap.id_to_path.remove(&fileid);
                 fsmap.path_to_id.remove(&sympath);
                 if let Ok(dirent_mut) = fsmap.find_entry_mut(dirid) {
@@ -264,15 +265,16 @@ impl NFSFileSystem for DirFs {
         let mut fsmap = self.fsmap.lock().await;
         let from_dirent = fsmap.find_entry(from_dirid)?;
         let mut from_path = fsmap.sym_to_path(&from_dirent.name).await;
-        ensure_dir_within_root(&fsmap.root, &from_path)?;
+        ensure_dir_within_canon_root(&fsmap.canon_root, &from_path)?;
         from_path.push(valid_from);
         let to_dirent = fsmap.find_entry(to_dirid)?;
         let mut to_path = fsmap.sym_to_path(&to_dirent.name).await;
-        ensure_dir_within_root(&fsmap.root, &to_path)?;
+        ensure_dir_within_canon_root(&fsmap.canon_root, &to_path)?;
         to_path.push(valid_to);
         if !exists_no_traverse(&from_path) {
             return Err(nfsstat3::NFS3ERR_NOENT);
         }
+        self.fds.clear();
         tokio::fs::rename(&from_path, &to_path)
             .await
             .map_err(|_| nfsstat3::NFS3ERR_IO)?;
@@ -341,12 +343,12 @@ impl NFSFileSystem for DirFs {
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
         let fsmap = self.fsmap.lock().await;
         let ent = fsmap.find_entry(id)?;
-        let root = fsmap.root.clone();
+        let canon_root = fsmap.canon_root.clone();
         let path = fsmap.sym_to_path(&ent.name).await;
         drop(fsmap);
         if !ent.name.is_empty() {
             if let Some(parent) = path.parent() {
-                ensure_dir_within_root(&root, parent)?;
+                ensure_dir_within_canon_root(&canon_root, parent)?;
             }
         }
         if path.is_symlink() {
@@ -599,6 +601,57 @@ mod tests {
         assert!(!outside_dir.join("backdoor.txt").exists());
         assert!(!root.join("exfil.txt").exists());
         let _ = std::fs::remove_dir_all(&outside_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn root_fileid_never_collides_with_first_child() {
+        let root = tmp_root("fileid-unique");
+        let fs = DirFs::new(root.clone());
+        let root_attr = fs.getattr(fs.root_dir()).await.unwrap();
+        let (child_id, child_attr) = fs
+            .create(fs.root_dir(), &name("first.txt"), sattr3::default())
+            .await
+            .unwrap();
+        assert_eq!(root_attr.fileid, fs.root_dir());
+        assert_ne!(
+            root_attr.fileid, child_attr.fileid,
+            "root fileid must never collide with first child fileid"
+        );
+        assert_eq!(child_id, child_attr.fileid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_anyhome_dirfs_write() {
+        let root = std::env::temp_dir().join(format!(
+            "k3as-perf-anyhome-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fs = DirFs::new(root.clone());
+        let (fid, _) = fs
+            .create(fs.root_dir(), &name("bench.bin"), sattr3::default())
+            .await
+            .unwrap();
+        let chunk = vec![0x5Au8; 32 * 1024];
+        let chunks = 128usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..chunks {
+            fs.write(fid, (i * chunk.len()) as u64, &chunk)
+                .await
+                .unwrap();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mb_s = ((chunks * chunk.len()) as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
+        println!(
+            "BENCH_JSON: {{\"bench\":\"anyhome_nfs_write\",\"chunks\":{},\"chunk_bytes\":{},\"elapsed_ms\":{:.3},\"mb_per_sec\":{:.2}}}",
+            chunks, chunk.len(), elapsed_ms, mb_s
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

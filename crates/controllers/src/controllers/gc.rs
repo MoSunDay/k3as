@@ -91,7 +91,7 @@ use crate::controllers::gc_claims::{ClaimOutcome, DeleteVerdict, DependentKey};
 use crate::controllers::gc_orphan::{self, OrphanIntents, OwnerIdentity};
 use crate::controllers::Caches;
 use crate::error::ControllerError;
-use crate::object::{controller_of, name, namespace, resource_version};
+use crate::object::{controller_ref, name};
 
 /// Annotation the apiserver stamps on Orphan-propagation deletes (Q20);
 /// the emitted DELETE event carries it and the GC branches on it here.
@@ -148,50 +148,49 @@ pub(crate) const MANAGED_OWNER_KINDS: [&str; 8] = [
 /// nine storage LISTs that could only skip. Both entry points (the
 /// owner-DELETE hook and the 2s backstop) land here.
 pub async fn sweep(client: &Arc<dyn Client>, caches: &Arc<Caches>) -> Result<(), ControllerError> {
+    sweep_reporting(client, caches).await.map(|_| ())
+}
+
+/// Zero-copy sweep returning `Ok(true)` when any dependent was deleted or hit a
+/// CAS conflict (used by [`crate::controllers::gc_fence`] to keep the fence
+/// invalid after mutations).
+pub(crate) async fn sweep_reporting(
+    client: &Arc<dyn Client>,
+    caches: &Arc<Caches>,
+) -> Result<bool, ControllerError> {
     if !MANAGED_OWNER_KINDS
         .iter()
         .any(|kind| caches.is_authoritative(kind))
     {
         tracing::debug!("gc: no authoritative owner view yet; skipping sweep");
-        return Ok(());
+        return Ok(false);
     }
     let intents: &OrphanIntents = &caches.orphan_intents;
-    // Issue 2: the pass token is taken BEFORE anything is judged; both
-    // prunes below are scoped to it, so an intent registered (or handed to
-    // a worker) after this instant belongs to a newer generation and
-    // survives this pass however it was judged.
     let pass = intents.begin_pass();
-    // Stale intents must not outlive their owner: a live owner with the SAME
-    // uid re-observed in an authoritative cache (replayed DELETE) drops the
-    // intent here. A same-named SUCCESSOR never does (issue 3): its
-    // existence says nothing about the predecessor's children, which stay
-    // protected until the orphan pass strips them. An intent no dependent
-    // references anymore is pruned after a complete pass below.
-    intents.prune_stale(pass, caches);
-    // Identities that still protect at least one dependent on THIS pass.
+    let (intents_empty, _) = intents.fence_state();
+    if !intents_empty {
+        intents.prune_stale(pass, caches);
+    }
     let mut matched: HashSet<OwnerIdentity> = HashSet::new();
-    // Per-dependent isolation (Q20): one dependent's storage error never
-    // stops the pass from judging the others; the first error is reported
-    // at the end, and only an error-free (COMPLETE) pass may prune.
     let mut first_err: Option<ControllerError> = None;
+    let mut mutated = false;
+    let mut owner_key_buf = String::with_capacity(64);
     for (group, resource) in DEPENDENT_KINDS {
-        // Same isolation PER KIND: a LIST failure skips THIS kind (nothing
-        // judged, nothing pruned) and fails the pass, but every other kind
-        // is still judged. A `?` here used to abort the whole sweep.
-        let listed = match client.list(&KeyPrefix::new(group, resource, None)).await {
+        let listed = match client
+            .list_shared_entries(&KeyPrefix::new(group, resource, None))
+            .await
+        {
             Ok(listed) => listed,
             Err(e) => {
-                tracing::debug!(
-                    group, resource, error = %e,
-                    "gc: dependent LIST failed; kind skipped, the pass continues"
-                );
+                tracing::debug!(group, resource, error = %e, "gc: dependent LIST failed");
                 first_err.get_or_insert(e);
                 continue;
             }
         };
-        for obj in listed {
-            let Some(owner) = controller_of(&obj) else {
-                continue; // not controlled: not GC-owned
+        for entry in listed {
+            let obj = entry.value();
+            let Some(owner) = controller_ref(obj) else {
+                continue;
             };
             let (Some(owner_kind), Some(owner_name)) = (
                 owner.get("kind").and_then(Value::as_str),
@@ -201,48 +200,31 @@ pub async fn sweep(client: &Arc<dyn Client>, caches: &Arc<Caches>) -> Result<(),
             };
             let owner_uid = owner.get("uid").and_then(Value::as_str).unwrap_or("");
             if !MANAGED_OWNER_KINDS.contains(&owner_kind) {
-                continue; // unknown owner kind: skip (upstream parity)
-            }
-            let ns = namespace(&obj).unwrap_or("default");
-            let Some(obj_name) = name(&obj) else { continue };
-            // Orphan-vs-backstop ordering (Q20): a pending Orphan deletion
-            // owns these dependents until patched. Unconditional (no cache
-            // authority involved) and uid-strict. Cheap early test; the
-            // binding one is the atomic `authorize_deletion` below (issue 1).
-            if let Some(identity) = intents.pending_for(owner_kind, ns, owner_name, owner_uid) {
-                matched.insert(identity);
-                tracing::trace!(
-                    dependent = %format!("{group}/{resource}/{ns}/{obj_name}"),
-                    owner_kind,
-                    "gc: orphan intent pending; keeping dependent"
-                );
                 continue;
             }
-            // A2/T8.3: reap only on an authoritative view of THIS owner
-            // kind. `--disable-pipeline` leaves `servicepipelines`
-            // detached, so Build/canary children of live pipelines are
-            // skipped here while the rest of the pass keeps collecting.
+            let ns = entry.namespace().unwrap_or("default");
+            let Some(obj_name) = name(obj) else { continue };
+            if !intents_empty {
+                if let Some(identity) = intents.pending_for(owner_kind, ns, owner_name, owner_uid) {
+                    matched.insert(identity);
+                    continue;
+                }
+            }
             if !caches.is_authoritative(owner_kind) {
-                tracing::trace!(
-                    dependent = %format!("{group}/{resource}/{ns}/{obj_name}"),
-                    owner_kind,
-                    "gc: owner view not authoritative; keeping dependent"
-                );
                 continue;
             }
-            // A4: the cached owner must be the SAME object, not merely a
-            // same-named successor -- a deleted-then-recreated owner leaves
-            // its predecessor's dependents dangling.
-            if owner_in_cache(caches, owner_kind, ns, owner_name, owner_uid) {
+            if owner_in_cache(
+                caches,
+                owner_kind,
+                ns,
+                owner_name,
+                owner_uid,
+                &mut owner_key_buf,
+            ) {
                 continue;
             }
-            // Stale-LIST guard: compare-and-delete against the revision THIS
-            // pass listed (the orphan pass or a reconciler may have rewritten
-            // the dependent meanwhile -- Conflict, left for the next pass). A
-            // listed object without a resourceVersion cannot be CAS-guarded
-            // at all: fail CLOSED (keep it), never a blind delete.
             let key = Key::new(group, resource, ns, obj_name);
-            let Some(rv) = resource_version(&obj) else {
+            let Some(rv) = entry.resource_version() else {
                 tracing::warn!(
                     dependent = %key.as_path(), owner_kind, owner_name,
                     "gc: listed dependent has no resourceVersion; keeping it (fail closed)"
@@ -290,15 +272,23 @@ pub async fn sweep(client: &Arc<dyn Client>, caches: &Arc<Caches>) -> Result<(),
                 continue;
             }
             match result {
-                Ok(()) => tracing::debug!(
-                    dependent = %key.as_path(), owner_kind, owner_name,
-                    "gc: deleted dangling dependent"
-                ),
-                Err(e) if e.is_conflict() => tracing::debug!(
-                    dependent = %key.as_path(), owner_kind, owner_name,
-                    "gc: dependent changed since the LIST; leaving it for the next pass"
-                ),
-                Err(e) if e.is_not_found() => {}
+                Ok(()) => {
+                    mutated = true;
+                    tracing::debug!(
+                        dependent = %key.as_path(), owner_kind, owner_name,
+                        "gc: deleted dangling dependent"
+                    );
+                }
+                Err(e) if e.is_conflict() => {
+                    mutated = true;
+                    tracing::debug!(
+                        dependent = %key.as_path(), owner_kind, owner_name,
+                        "gc: dependent changed since the LIST; leaving it for the next pass"
+                    );
+                }
+                Err(e) if e.is_not_found() => {
+                    mutated = true;
+                }
                 Err(e) => {
                     tracing::debug!(
                         dependent = %key.as_path(), error = %e,
@@ -309,15 +299,12 @@ pub async fn sweep(client: &Arc<dyn Client>, caches: &Arc<Caches>) -> Result<(),
             }
         }
     }
-    // Only a COMPLETE pass (every LIST and every delete decision succeeded)
-    // may conclude that an intent protects nothing anymore -- and only for
-    // the generation this pass judged (issue 2).
-    if first_err.is_none() {
+    if first_err.is_none() && !intents_empty {
         intents.prune_unmatched(pass, &matched);
     }
     match first_err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(mutated),
     }
 }
 
@@ -425,41 +412,38 @@ pub(crate) fn strip_controller_owner_ref(
     before != refs.len()
 }
 
-/// Cache lookup for one managed owner kind: the cached owner object (the
-/// sweep needs `/metadata/uid`, not just existence). The kind -> store
-/// mapping lives on [`Caches::owner_store`] so the authority test and this
-/// lookup can never drift apart.
-fn cached_owner(caches: &Caches, kind: &str, ns: &str, owner_name: &str) -> Option<Value> {
-    caches
-        .owner_store(kind)?
-        .get(ns, owner_name)
-        .map(|o| o.as_ref().clone())
-}
-
 /// A4: does the cached owner satisfy the dependent's ownerReference uid?
-///
-/// An ownerReference without a uid (or an owner object stored without one)
-/// falls back to the kind+name identity that placed it in the cache -- the
-/// same convention as [`crate::controllers::owned_by`]. Pure (unit-tested).
 pub(crate) fn owner_alive(cached_owner: &Value, owner_uid: &str) -> bool {
     if owner_uid.is_empty() {
         return true;
     }
     cached_owner
-        .pointer("/metadata/uid")
+        .get("metadata")
+        .and_then(|m| m.get("uid"))
         .and_then(Value::as_str)
         .is_some_and(|uid| uid == owner_uid)
 }
 
-/// `owner_in_cache` == a live owner (A4: same name AND same uid).
+/// Zero-copy cache lookup (`Arc<Value>` + reusable `key_buf`): live owner
+/// means same name AND same uid (A4).
 fn owner_in_cache(
     caches: &Caches,
     kind: &str,
     ns: &str,
     owner_name: &str,
     owner_uid: &str,
+    key_buf: &mut String,
 ) -> bool {
-    cached_owner(caches, kind, ns, owner_name).is_some_and(|o| owner_alive(&o, owner_uid))
+    let Some(store) = caches.owner_store(kind) else {
+        return false;
+    };
+    key_buf.clear();
+    key_buf.push_str(ns);
+    key_buf.push('/');
+    key_buf.push_str(owner_name);
+    store
+        .get_by_key(key_buf)
+        .is_some_and(|o| owner_alive(o.as_ref(), owner_uid))
 }
 
 #[cfg(test)]
@@ -556,7 +540,14 @@ mod tests {
         // never be judged by these caches.
         assert!(!MANAGED_OWNER_KINDS.contains(&"Job"));
         let caches = Caches::new();
-        assert!(!owner_in_cache(&caches, "Job", "default", "any", ""));
+        assert!(!owner_in_cache(
+            &caches,
+            "Job",
+            "default",
+            "any",
+            "",
+            &mut String::new()
+        ));
     }
 
     /// A4: the uid comparison is the identity test; an ownerReference (or a

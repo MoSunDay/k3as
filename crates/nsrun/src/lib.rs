@@ -48,6 +48,42 @@ pub fn poll_writable(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> io
     sys::poll(std::slice::from_mut(&mut pfd), ms)?;
     Ok(pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0)
 }
+
+/// Multiplex-wait up to 16 descriptors for readability (`POLLIN|POLLERR|POLLHUP|POLLNVAL`)
+/// in a single interruptible `poll(2)` syscall. Returns a bitmask of ready indices
+/// (`0` on timeout or `EINTR` from a shutdown signal). Replaces 20ms busy-sleep loops
+/// in `crates/engine` with kernel-parked zero-CPU waiting.
+pub fn poll_readable_fds(
+    fds: &[std::os::fd::RawFd],
+    timeout: std::time::Duration,
+) -> io::Result<u64> {
+    let n = fds.len().min(16);
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut pfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 16];
+    for (dst, &fd) in pfds[..n].iter_mut().zip(fds.iter()) {
+        dst.fd = fd;
+        dst.events = libc::POLLIN;
+        dst.revents = 0;
+    }
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    if !sys::poll_interruptible(&mut pfds[..n], ms)? {
+        return Ok(0);
+    }
+    let mut mask = 0u64;
+    let ready_bits = libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    for (i, pfd) in pfds[..n].iter().enumerate() {
+        if pfd.revents & ready_bits != 0 {
+            mask |= 1u64 << i;
+        }
+    }
+    Ok(mask)
+}
 pub use handle::{Child, Output};
 pub use signal::{install_shutdown_flag, shutdown_requested};
 pub use spec::{root_plan, BindMount, CgroupLimits, Overlay, RootPlan, RunSpec};
@@ -212,6 +248,7 @@ pub fn spawn(spec: &RunSpec) -> io::Result<Child> {
         stdout_open: true,
         stderr_open: true,
         status: None,
+        exited_at: None,
         exit_sent: false,
         grace: 0,
         cgroup_dir: cgroup.map(|c| c.dir),

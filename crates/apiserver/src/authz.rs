@@ -14,6 +14,7 @@
 //! HTTP plane does. Authenticated + no matching rule -> 403 with a
 //! Kubernetes-style `Status` body.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -21,9 +22,12 @@ use axum::http::{Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+#[cfg(test)]
 use storage::{Key, KeyPrefix, StorageBackend};
 
-use api::rbac::{ClusterRoleBinding, PolicyRule, RoleBinding};
+use api::rbac::PolicyRule;
+#[cfg(test)]
+use api::rbac::{ClusterRoleBinding, RoleBinding};
 
 use crate::authn::Identity;
 use crate::state::AppState;
@@ -174,7 +178,7 @@ fn forbidden(identity: &Identity, attrs: &Attrs) -> Response {
 }
 
 /// Pure rule-set check: does any `rules` entry grant `attrs`?
-fn rules_grant(rules: &[PolicyRule], attrs: &Attrs) -> bool {
+pub(crate) fn rules_grant(rules: &[PolicyRule], attrs: &Attrs) -> bool {
     let resource = attrs.grant_resource();
     rules.iter().any(|r| {
         r.grants(
@@ -188,6 +192,7 @@ fn rules_grant(rules: &[PolicyRule], attrs: &Attrs) -> bool {
 
 /// List + decode objects under one rbac resource (all namespaces when
 /// `ns` is None).
+#[cfg(test)]
 async fn list_objects<T: serde::de::DeserializeOwned>(
     store: &Arc<dyn StorageBackend>,
     resource: &str,
@@ -209,6 +214,7 @@ async fn list_objects<T: serde::de::DeserializeOwned>(
 /// The authorization decision for one request. Namespace rule: rules from
 /// a RoleBinding/Role pair apply only when the request carries the SAME
 /// namespace (cluster-scoped requests use ClusterRoleBinding chains only).
+#[cfg(test)]
 pub async fn authorize(
     store: &Arc<dyn StorageBackend>,
     identity: &Identity,
@@ -245,7 +251,10 @@ pub async fn authorize(
         }
     }
     // RoleBinding (namespace-scoped) -> Role/ClusterRole.
-    let rbs: Vec<RoleBinding> = list_objects(store, "rolebindings", None).await;
+    let Some(req_ns) = attrs.namespace.as_deref() else {
+        return false;
+    };
+    let rbs: Vec<RoleBinding> = list_objects(store, "rolebindings", Some(req_ns)).await;
     for rb in &rbs {
         if !rb
             .subjects
@@ -309,7 +318,11 @@ pub(crate) async fn middleware(
     match target {
         Target::NonResource(_) => next.run(req).await,
         Target::Resource(attrs) => {
-            if authorize(&state.store, &identity, &attrs).await {
+            if state
+                .rbac_cache
+                .authorize(&state.store, &identity, &attrs)
+                .await
+            {
                 next.run(req).await
             } else {
                 forbidden(&identity, &attrs)

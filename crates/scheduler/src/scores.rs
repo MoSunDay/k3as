@@ -22,7 +22,20 @@ impl Score for LeastRequestedScore {
     fn weight(&self) -> i64 {
         1
     }
-    fn score(&self, _pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> i64 {
+    fn score(&self, _pod: &Value, info: &NodeInfo, snap: &Snapshot) -> i64 {
+        if let Some(stats) = snap.node_stats(info) {
+            let cpu_free = if stats.cpu_alloc.is_infinite() {
+                100.0
+            } else {
+                ((stats.cpu_alloc - stats.cpu_req) / stats.cpu_alloc * 100.0).clamp(0.0, 100.0)
+            };
+            let mem_free = if stats.mem_alloc.is_infinite() {
+                100.0
+            } else {
+                ((stats.mem_alloc - stats.mem_req) / stats.mem_alloc * 100.0).clamp(0.0, 100.0)
+            };
+            return ((cpu_free + mem_free) / 2.0).round() as i64;
+        }
         let mut sum = 0.0;
         let mut count = 0.0;
         for resource in ["cpu", "memory"] {
@@ -36,8 +49,6 @@ impl Score for LeastRequestedScore {
             sum += free;
             count += 1.0;
         }
-        // The incoming pod's own request is considered by ResourceFit's
-        // filter, not here (upstream also scores free-at-placement).
         (sum / count).round() as i64
     }
 }
@@ -70,8 +81,8 @@ impl Score for PodAntiAffinityPreferredScore {
     fn weight(&self) -> i64 {
         1
     }
-    fn score(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> i64 {
-        (100 - 10 * affinity::anti_affinity_penalty(pod, info)).clamp(0, 100)
+    fn score(&self, pod: &Value, info: &NodeInfo, snap: &Snapshot) -> i64 {
+        (100 - 10 * affinity::anti_affinity_penalty_in_snap(pod, info, snap)).clamp(0, 100)
     }
 }
 

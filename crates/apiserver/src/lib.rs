@@ -20,12 +20,17 @@ mod auth_tests;
 mod authn;
 mod authz;
 pub mod authz_bootstrap;
+mod authz_cache;
+mod wire_cache;
 // S51 hygiene split (D0): the authz unit tests moved out of `authz.rs`
 // to keep that file under the 400-line cap (the `pod_io_tests` precedent).
 #[cfg(test)]
 mod authz_tests;
 pub(crate) mod binding;
 mod collection;
+mod collection_index;
+#[cfg(test)]
+mod collection_index_tests;
 // Second-round APIServer review: the deletion-integrity guards shared by
 // POST/PUT/PATCH/SSA and the status subresources (server-owned
 // `metadata.deletionTimestamp` / `metadata.finalizers`, uid fencing).
@@ -81,8 +86,12 @@ mod pod_io_wire_resolution_tests;
 mod pod_io_wire_tests;
 pub(crate) mod pod_status;
 mod pod_workspace;
+mod selector;
 mod serve;
 mod service;
+mod service_alloc;
+#[cfg(test)]
+mod service_alloc_tests;
 mod service_ip;
 // T4.5 (Q65): the reverse relay tunnel — registry state machine + the
 // agent-dialed HTTP surface (Q31 single-request relay over JSON).

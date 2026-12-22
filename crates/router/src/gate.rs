@@ -23,6 +23,7 @@ use axum::response::Response;
 use tower::Service;
 
 use crate::endpoints::{resolve_with_state, EndpointsResolver};
+use crate::gate_compiled::{apply_compiled_response_headers, CompiledGateTable, GateMatch};
 use crate::ingress_policy::{
     apply_response_headers, denied_response, is_path_denied, rewrite_stripped_uri,
 };
@@ -40,8 +41,12 @@ pub(crate) enum GateRoute {
     /// gate fires only when **every** backend is empty. The receiver lets
     /// a split edit swap the set without restarting the listener.
     Any(Arc<tokio::sync::watch::Receiver<Arc<Vec<UpstreamRef>>>>),
-    /// Ingress gateway: consult the live compiled route table (host + path).
+    /// Ingress gateway (legacy test seam): consult raw `RouteTable`.
+    #[cfg_attr(not(test), allow(dead_code))]
     Table(Arc<tokio::sync::watch::Receiver<Arc<RouteTable>>>),
+    /// Ingress gateway (production fast path): pre-compiled host+path gate table
+    /// with baked peer liveness and pre-parsed headers (zero alloc per request).
+    Compiled(Arc<tokio::sync::watch::Receiver<Arc<CompiledGateTable>>>),
 }
 
 impl GateRoute {
@@ -88,6 +93,7 @@ impl GatedRouter {
     fn targets(&self, req: &Request) -> Vec<UpstreamRef> {
         match &self.route {
             GateRoute::Any(rx) => rx.borrow().as_ref().clone(),
+            GateRoute::Compiled(_) => Vec::new(),
             GateRoute::Table(rx) => {
                 let table = rx.borrow();
                 let host = req
@@ -146,6 +152,63 @@ impl Service<Request> for GatedRouter {
     }
 
     fn call(&mut self, mut req: Request) -> Self::Future {
+        if let GateRoute::Compiled(rx) = &self.route {
+            let compiled = rx.borrow().clone();
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let path = req.uri().path();
+            let resp_headers = match compiled.lookup(host, path) {
+                GateMatch::NoRoute => None,
+                GateMatch::DefaultBackend { has_live_peers } => {
+                    if !has_live_peers {
+                        let resp = no_peers_response();
+                        return Box::pin(async move { Ok(resp) });
+                    }
+                    None
+                }
+                GateMatch::Rule(rule) => {
+                    if is_path_denied(&rule.policy, path) {
+                        let resp = denied_response(rule.policy.deny_status);
+                        return Box::pin(async move { Ok(resp) });
+                    }
+                    if !rule.has_live_peers {
+                        let resp = no_peers_response();
+                        return Box::pin(async move { Ok(resp) });
+                    }
+                    if let Some(orig_host) = req.headers().get(header::HOST).cloned() {
+                        req.headers_mut()
+                            .entry(HeaderName::from_static("x-forwarded-host"))
+                            .or_insert(orig_host);
+                    }
+                    if let (Some(prefix), Some(ihost)) = (
+                        rule.policy.strip_prefix.as_deref(),
+                        rule.internal_host_hdr.as_ref(),
+                    ) {
+                        if let Some(new_uri) = rewrite_stripped_uri(req.uri(), prefix) {
+                            *req.uri_mut() = new_uri;
+                        }
+                        if let Some(pv) = rule.strip_prefix_hdr.as_ref() {
+                            req.headers_mut()
+                                .insert(HeaderName::from_static("x-forwarded-prefix"), pv.clone());
+                        }
+                        req.headers_mut().insert(header::HOST, ihost.clone());
+                    }
+                    (!rule.response_headers.is_empty()).then(|| Arc::clone(&rule.response_headers))
+                }
+            };
+            let mut inner = self.inner.clone();
+            return Box::pin(async move {
+                let mut resp = Service::call(&mut inner, req).await?;
+                if let Some(hdrs) = resp_headers {
+                    apply_compiled_response_headers(&mut resp, &hdrs);
+                }
+                Ok(resp)
+            });
+        }
+
         let matched = self.matched_rule(&req);
         if let Some(rule) = matched.as_ref() {
             if is_path_denied(&rule.policy, req.uri().path()) {

@@ -674,6 +674,10 @@ async fn a_budget_spent_on_the_slot_wait_is_refused_without_a_worker_or_a_quaran
 #[tokio::test]
 async fn a_budget_below_the_dispatch_floor_never_dispatches() {
     let _io_serial = crate::io_test_serial::gate().lock().await;
+    assert!(
+        test_hook::wait_until(SETTLE, || sbx_io::live_workers(IoKind::Stage) == 0).await,
+        "prior stage workers must finish teardown before floor check"
+    );
     assert!(sbx_io::MIN_DISPATCH_BUDGET > Duration::from_millis(30));
     let key = io_key("short");
     let ran = Arc::new(AtomicBool::new(false));

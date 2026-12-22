@@ -46,16 +46,17 @@
 //! tracker to Unknown (NotReady, liveness restart blocked for good).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::cri_backend::CriBackend;
 use crate::probes::run::run_exec_probe;
 use crate::probes::{
     run_http_probe, run_tcp_probe, ContainerProbeState, PodProbeState, ProbeHandler, ProbeKind,
     ProbeSpec,
 };
-use runtime::CriCtl;
 
 /// Most probes running at once across all pods. Beyond the cap a due probe
 /// simply stays due and a later pass dispatches it OLDEST FIRST
@@ -243,7 +244,7 @@ impl ProbeDispatcher {
         attempt: u32,
         spec: &ProbeSpec,
         host: &str,
-        exec_ctl: Option<&CriCtl>,
+        exec_cri: Option<&Arc<dyn CriBackend>>,
     ) -> bool {
         if self.is_full() {
             return false;
@@ -259,7 +260,7 @@ impl ProbeDispatcher {
                 dispatched_at: Instant::now(),
             },
         );
-        let task = run_probe(key, seq, spec.clone(), host.to_string(), exec_ctl.cloned());
+        let task = run_probe(key, seq, spec.clone(), host.to_string(), exec_cri.cloned());
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let _ = tx.send(task.await); // a closed channel = the loop is gone: drop
@@ -387,14 +388,14 @@ async fn run_probe(
     seq: u64,
     spec: ProbeSpec,
     host: String,
-    exec_ctl: Option<CriCtl>,
+    exec_cri: Option<Arc<dyn CriBackend>>,
 ) -> ProbeResult {
     let timeout = Duration::from_secs(u64::from(spec.timeout_seconds));
     let res = match &spec.handler {
         ProbeHandler::HttpGet(g) => run_http_probe(g, &host, g.port, timeout).await,
         ProbeHandler::TcpSocket(t) => run_tcp_probe(&host, t.port, timeout).await,
         ProbeHandler::Exec(e) => {
-            run_exec_probe(exec_ctl.as_ref(), &key.container_id, &e.command, timeout).await
+            run_exec_probe(exec_cri.as_ref(), &key.container_id, &e.command, timeout).await
         }
         ProbeHandler::Invalid(reason) => Err(format!("invalid probe cannot run: {reason}")),
     };

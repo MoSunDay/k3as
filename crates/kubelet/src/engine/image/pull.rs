@@ -20,7 +20,7 @@
 //! unauthenticated until this env seam; the Secret-reading face is future
 //! work). No credentials live in code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +47,9 @@ pub const PULL_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// kubelet's heap -- `Content-Length` past it fails before a byte is read,
 /// a body that grows past it while streaming fails mid-read.
 pub const MAX_MANIFEST_BYTES: usize = 4 << 20;
+
+/// Maximum concurrent blob downloads per pull (09-4, B42b).
+const MAX_CONCURRENT_BLOBS: usize = 8;
 
 /// The "timed out" error string for an expired pull budget (C2). The words
 /// matter: the sync loop's error dedup and the e2e gates match on them.
@@ -226,12 +229,19 @@ impl Puller {
                 ));
             }
         }
-        self.fetch_blob(&host, port, &repo, &single.config.digest, &auth, deadline)
-            .await?;
-        for layer in &single.layers {
-            self.fetch_blob(&host, port, &repo, &layer.digest, &auth, deadline)
-                .await?;
+        // Deduplicate config + layer digests preserving order (B42b), skipping
+        // blobs already present in CAS, then download up to 8 concurrently.
+        let mut seen = HashSet::new();
+        let mut pending: Vec<String> = Vec::with_capacity(single.layers.len() + 1);
+        for d in std::iter::once(single.config.digest.as_str())
+            .chain(single.layers.iter().map(|l| l.digest.as_str()))
+        {
+            if seen.insert(d) && !self.store.has_blob(d) {
+                pending.push(d.to_string());
+            }
         }
+        self.fetch_blobs_concurrent(&host, port, &repo, pending, &auth, deadline)
+            .await?;
         // T4.13 M3 (Q53): per-layer unpack is the pull-side artifact —
         // each layer lands ONCE in `layers/<hex>`; the fused fallback and
         // per-container overlay views resolve lazily at container start.
@@ -379,16 +389,66 @@ impl Puller {
                 .map_err(|e| format!("write blob bytes: {e}"))?;
             hasher.update(&buf[..n]);
         }
-        file.sync_all().map_err(|e| format!("fsync blob: {e}"))?;
+        file.flush().map_err(|e| format!("flush blob: {e}"))?;
         drop(file);
         let computed = sha256_digest_of_hasher(hasher);
         if computed != digest {
-            // The guard drops here: the mismatched bytes never survive.
             return Err(format!(
                 "blob digest verification failed: descriptor says {digest}, downloaded bytes hash {computed}"
             ));
         }
-        self.store.commit(&guard.release(), digest)
+        // `store.commit` performs the single durable fsync + atomic rename
+        // (eliminating the redundant double fsync); offload off Tokio worker.
+        let store = self.store.clone();
+        let released = guard.release();
+        let digest_owned = digest.to_string();
+        tokio::task::spawn_blocking(move || store.commit(&released, &digest_owned))
+            .await
+            .map_err(|e| format!("commit task join: {e}"))?
+    }
+
+    async fn fetch_blobs_concurrent(
+        &self,
+        host: &str,
+        port: u16,
+        repo: &str,
+        digests: Vec<String>,
+        auth: &Option<String>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        if digests.is_empty() {
+            return Ok(());
+        }
+        if digests.len() == 1 {
+            return self
+                .fetch_blob(host, port, repo, &digests[0], auth, deadline)
+                .await;
+        }
+        let mut join_set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+        let mut iter = digests.into_iter();
+        let spawn_one = |set: &mut tokio::task::JoinSet<Result<(), String>>, d: String| {
+            let p = Puller::new(&self.host, self.store.clone());
+            let host = host.to_string();
+            let repo = repo.to_string();
+            let auth = auth.clone();
+            set.spawn(async move { p.fetch_blob(&host, port, &repo, &d, &auth, deadline).await });
+        };
+        for _ in 0..MAX_CONCURRENT_BLOBS {
+            if let Some(d) = iter.next() {
+                spawn_one(&mut join_set, d);
+            }
+        }
+        while let Some(joined) = join_set.join_next().await {
+            let outcome = joined.map_err(|e| format!("blob download task failed: {e}"))?;
+            if let Err(err) = outcome {
+                join_set.abort_all();
+                return Err(err);
+            }
+            if let Some(d) = iter.next() {
+                spawn_one(&mut join_set, d);
+            }
+        }
+        Ok(())
     }
 }
 

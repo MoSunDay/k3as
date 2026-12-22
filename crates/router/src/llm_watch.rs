@@ -17,7 +17,7 @@ pub use crate::llm_route::{
     LLM_STREAM_TIMEOUT_MS,
 };
 
-use crate::llm_external::{load_and_probe_external_peers, merge_external_peers};
+use crate::llm_external::{load_and_probe_external_peers_opt, merge_external_peers};
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -49,9 +49,22 @@ fn ns_name_from_storage_key(key: &str) -> Option<String> {
     Some(format!("{ns}/{name}"))
 }
 
-/// Spawn an in-process LIST->WATCH reflector over `StorageBackend` for `init-pro server`.
+/// Spawn an in-process LIST->WATCH reflector over `StorageBackend`.
+/// Does NOT implicitly read host `/etc/k3as/llm-external-peers.json` (explicit
+/// env overrides still apply); production CLI callers opt into the host file
+/// via [`supervise_llm_storage_with_host_peers`].
 pub fn supervise_llm_storage(
     store: Arc<dyn StorageBackend>,
+    shutdown: Shutdown,
+) -> (watch::Receiver<Arc<LlmRouteTable>>, JoinHandle<()>) {
+    supervise_llm_storage_with_host_peers(store, false, shutdown)
+}
+
+/// Same as [`supervise_llm_storage`], with explicit opt-in for loading
+/// `/etc/k3as/llm-external-peers.json` when no env override is configured.
+pub fn supervise_llm_storage_with_host_peers(
+    store: Arc<dyn StorageBackend>,
+    load_default_host_file: bool,
     shutdown: Shutdown,
 ) -> (watch::Receiver<Arc<LlmRouteTable>>, JoinHandle<()>) {
     let (tx, rx) = watch::channel(Arc::new(LlmRouteTable::default()));
@@ -59,9 +72,9 @@ pub fn supervise_llm_storage(
     let handle = tokio::spawn(async move {
         let prefix = llms_prefix();
         loop {
-            let rev = tokio::select! {
+            let (listed, rev) = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                r = store.current_revision() => match r {
+                r = store.list_shared_with_revision(&prefix) => match r {
                     Ok(v) => v,
                     Err(_) => {
                         tokio::time::sleep(RECONNECT_DELAY).await;
@@ -69,19 +82,11 @@ pub fn supervise_llm_storage(
                     }
                 }
             };
-            let listed = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                r = store.list(&prefix) => match r {
-                    Ok(v) => v,
-                    Err(_) => {
-                        tokio::time::sleep(RECONNECT_DELAY).await;
-                        continue;
-                    }
-                }
-            };
-            let ext_peers = tokio::task::spawn_blocking(load_and_probe_external_peers)
-                .await
-                .unwrap_or_default();
+            let ext_peers = tokio::task::spawn_blocking(move || {
+                load_and_probe_external_peers_opt(load_default_host_file)
+            })
+            .await
+            .unwrap_or_default();
             {
                 let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
                 map.clear();
@@ -106,7 +111,7 @@ pub fn supervise_llm_storage(
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = ext_tick.tick() => {
-                        let ext = tokio::task::spawn_blocking(load_and_probe_external_peers).await.unwrap_or_default();
+                        let ext = tokio::task::spawn_blocking(move || load_and_probe_external_peers_opt(load_default_host_file)).await.unwrap_or_default();
                         let mut map = state.lock().unwrap_or_else(|e| e.into_inner());
                         merge_external_peers(&mut map, &ext);
                         let _ = tx.send_replace(Arc::new(compile_llm_table(&map)));

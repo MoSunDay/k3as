@@ -97,6 +97,7 @@ async fn tag_transition_mid_soak_supersedes_canary() {
         if phase_of(&sp) == "Promoted"
             && sp.pointer("/status/observedTag").and_then(Value::as_str) == Some("v2")
             && split_at_rest(&env).await
+            && sp.pointer("/status/pending").is_none()
         {
             break;
         }

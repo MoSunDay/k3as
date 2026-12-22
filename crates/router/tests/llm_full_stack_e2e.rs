@@ -22,7 +22,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-async fn spawn_mock_llm(label: &'static str, prompt_tok: u64, comp_tok: u64) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn spawn_mock_llm(
+    label: &'static str,
+    prompt_tok: u64,
+    comp_tok: u64,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let hc = hits.clone();
     let hc_fb = hits.clone();
@@ -211,7 +215,10 @@ async fn full_four_plugin_stack_three_nodes_and_4k_salt_affinity() {
         assert_eq!(st, 200);
         let salt_hdr = hdrs
             .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("x-openrusty-salt-status:"))
+            .find(|l| {
+                l.to_ascii_lowercase()
+                    .starts_with("x-openrusty-salt-status:")
+            })
             .unwrap_or("");
         statuses.push(salt_hdr.to_string());
     }
@@ -243,10 +250,26 @@ async fn full_four_plugin_stack_three_nodes_and_4k_salt_affinity() {
     let (st, _, ub) = http_req(addr, "GET", "/openrusty/llm/usage", &[], &[]).await;
     assert_eq!(st, 200, "usage: {ub}");
     let uv: Value = serde_json::from_str(&ub).unwrap();
-    assert_eq!(uv["by_model"]["Qwen3.8-27B-FP8"]["prompt_tokens"].as_u64(), Some(24600), "uv={ub}");
-    assert_eq!(uv["by_model"]["Qwen3.8-27B-FP8"]["completion_tokens"].as_u64(), Some(96), "uv={ub}");
-    assert_eq!(uv["global"]["vision_tokens"].as_u64(), Some(24480), "uv={ub}");
-    assert_eq!(uv["by_model"]["asr"]["requests"].as_u64(), Some(1), "uv={ub}");
+    assert_eq!(
+        uv["by_model"]["Qwen3.8-27B-FP8"]["prompt_tokens"].as_u64(),
+        Some(24600),
+        "uv={ub}"
+    );
+    assert_eq!(
+        uv["by_model"]["Qwen3.8-27B-FP8"]["completion_tokens"].as_u64(),
+        Some(96),
+        "uv={ub}"
+    );
+    assert_eq!(
+        uv["global"]["vision_tokens"].as_u64(),
+        Some(24480),
+        "uv={ub}"
+    );
+    assert_eq!(
+        uv["by_model"]["asr"]["requests"].as_u64(),
+        Some(1),
+        "uv={ub}"
+    );
 
     let (st, _, mb) = http_req(addr, "GET", "/openrusty/llm/monitor", &[], &[]).await;
     assert_eq!(st, 200, "monitor: {mb}");

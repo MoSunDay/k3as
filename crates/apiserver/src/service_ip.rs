@@ -74,6 +74,30 @@ impl ServiceCidr {
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         (u32_of(ip) & net_mask(self.prefix)) == self.base
     }
+
+    /// Inclusive `(first, last)` allocatable host-order `u32` bounds in this
+    /// CIDR. `/32` and `/31` carry no network/broadcast convention (RFC 3021);
+    /// wider CIDRs exclude the all-zeros network and all-ones broadcast.
+    pub(crate) fn alloc_bounds(&self) -> (u32, u32) {
+        let host_bits = 32 - u32::from(self.prefix);
+        if host_bits <= 1 {
+            (self.base, self.base + host_bits)
+        } else {
+            let broadcast = self.base | host_mask(self.prefix);
+            (self.base + 1, broadcast - 1)
+        }
+    }
+
+    /// True when `ip` is an allocatable host address inside the CIDR (rejects
+    /// network and broadcast addresses for `prefix < 31`).
+    pub fn is_allocatable(&self, ip: Ipv4Addr) -> bool {
+        if !self.contains(ip) {
+            return false;
+        }
+        let n = u32_of(ip);
+        let (lo, hi) = self.alloc_bounds();
+        n >= lo && n <= hi
+    }
 }
 
 impl fmt::Display for ServiceCidr {
@@ -131,19 +155,20 @@ fn u32_of(ip: Ipv4Addr) -> u32 {
 }
 
 /// Host-order `u32` -> `Ipv4Addr`.
-fn ip_of(n: u32) -> Ipv4Addr {
+pub(crate) fn ip_of(n: u32) -> Ipv4Addr {
     Ipv4Addr::from(n.to_be_bytes())
 }
 
 /// The parseable `spec.clusterIP` of one Service (`None` for "None",
 /// absent, or garbage).
-fn cluster_ip_of(v: &Value) -> Option<Ipv4Addr> {
+pub(crate) fn cluster_ip_of(v: &Value) -> Option<Ipv4Addr> {
     v.pointer("/spec/clusterIP")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
 }
 
 /// Every parseable `spec.clusterIP` already taken across `services`.
+#[cfg(test)]
 pub(crate) fn used_cluster_ips(services: &[Value]) -> BTreeSet<Ipv4Addr> {
     services.iter().filter_map(cluster_ip_of).collect()
 }
@@ -172,6 +197,25 @@ fn alloc_free(
     found.ok_or_else(|| {
         crate::service::ServiceError::Invalid(format!("service CIDR {cidr} exhausted"))
     })
+}
+
+/// True when a Service body requires ClusterIP validation or allocation
+/// (false for `ExternalName`, portless Services, and headless `clusterIP: "None"`).
+pub(crate) fn needs_cluster_ip(body: &Value) -> bool {
+    if body.pointer("/spec/type").and_then(Value::as_str) == Some("ExternalName") {
+        return false;
+    }
+    let has_ports = body
+        .pointer("/spec/ports")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_ports {
+        return false;
+    }
+    body.pointer("/spec/clusterIP")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        != Some("None")
 }
 
 /// Default/validate `spec.clusterIP` IN PLACE:
@@ -214,6 +258,11 @@ pub(crate) fn default_cluster_ip(
                     "clusterIP {ip} is outside the service CIDR {cidr}"
                 )));
             }
+            if !cidr.is_allocatable(ip) {
+                return Err(ServiceError::Invalid(format!(
+                    "clusterIP {ip} is a network or broadcast address in service CIDR {cidr}"
+                )));
+            }
             if used.contains(&ip) {
                 return Err(ServiceError::Invalid(format!(
                     "clusterIP {ip} is already allocated"
@@ -232,16 +281,26 @@ pub(crate) fn default_cluster_ip(
     Ok(())
 }
 
-/// Create-time Service preparation: LIST services, then default in place.
+/// Create-time Service preparation: short-circuits when no ClusterIP is
+/// needed, otherwise LIST services (fail-closed on storage error) and default.
+#[cfg(test)]
 pub(crate) async fn prepare(
     store: &Arc<dyn StorageBackend>,
     body: &mut Value,
     cidr: &ServiceCidr,
 ) -> Result<(), crate::service::ServiceError> {
+    if !needs_cluster_ip(body) {
+        return Ok(());
+    }
+    let (existing, _) = store
+        .list_shared_with_revision(&KeyPrefix::new("", "services", None))
+        .await
+        .map_err(|e| crate::service::ServiceError::Storage(e.to_string()))?;
     let mut used = BTreeSet::new();
-    if let Ok(existing) = store.list(&KeyPrefix::new("", "services", None)).await {
-        let vals: Vec<Value> = existing.into_iter().map(|e| e.value).collect();
-        used = used_cluster_ips(&vals);
+    for e in &existing {
+        if let Some(ip) = cluster_ip_of(&e.value) {
+            used.insert(ip);
+        }
     }
     default_cluster_ip(body, &mut used, cidr)
 }
@@ -264,7 +323,10 @@ pub(crate) async fn heal_clusterip_collision(
         if ty == Some("ExternalName") {
             return entry;
         }
-        let Ok(listing) = store.list(&KeyPrefix::new("", "services", None)).await else {
+        let Ok((listing, _)) = store
+            .list_shared_with_revision(&KeyPrefix::new("", "services", None))
+            .await
+        else {
             return entry; // give up gracefully
         };
         let foreign: BTreeSet<Ipv4Addr> = listing
@@ -338,30 +400,14 @@ pub(crate) async fn validate_on_write(
     // Other Services only: a value this object already holds is not a
     // conflict against itself (the create path lists the whole collection
     // precisely because the object does not exist yet).
-    let others: Vec<Value> = match store.list(&KeyPrefix::new("", "services", None)).await {
-        Ok(listing) => listing
-            .into_iter()
-            .filter(|e| e.key != key.as_path())
-            .map(|e| e.value)
-            .collect(),
-        Err(_) => Vec::new(), // graceful: the `prepare` posture
-    };
-    // nodePort: per-entry immutable-or-retain semantics (k8s update parity:
-    // an omitted nodePort persists the stored allocation, an explicit
-    // different value is immutable, a removed entry releases it; a literal
-    // `nodePort: 0` counts as omitted - S53 P1-4, 0 = unspecified); the
-    // create-path judgment (range, per-object duplicates, cross-Service
-    // conflicts, allocate-if-absent) then runs on the final object.
+    // Pure in-memory checks first so updating an existing ClusterIP Service
+    // (or ExternalName/headless) avoids unnecessary storage scans.
     if let Some(old) = old {
         crate::service::retain_node_ports(old, new)?;
     }
-    let mut used_ports = crate::service::used_node_ports(&others);
-    crate::service::default_service(new, &mut used_ports)?;
-    // clusterIP: immutable once set — an explicit different value (the
-    // headless "None" included) is rejected, while an OMITTED value is
-    // defaulted from the stored object (k8s update parity: the allocation
-    // persists; `kubectl replace` bodies routinely drop the field).
-    if let Some(stored) = old.and_then(cluster_ip_raw) {
+    let needs_np = crate::service::default_type_and_needs_nodeports(new);
+    let stored_ip = old.and_then(cluster_ip_raw);
+    if let Some(stored) = &stored_ip {
         let requested = cluster_ip_raw(new);
         if requested.as_deref() != Some(stored.as_str()) {
             if let Some(req) = requested {
@@ -373,8 +419,27 @@ pub(crate) async fn validate_on_write(
                 spec.insert("clusterIP".to_string(), Value::String(stored.clone()));
             }
         }
-    } else {
-        let mut used_ips = used_cluster_ips(&others);
+    }
+    let needs_ip = stored_ip.is_none() && needs_cluster_ip(new);
+    if !needs_np && !needs_ip {
+        return Ok(());
+    }
+
+    let (listing, _) = store
+        .list_shared_with_revision(&KeyPrefix::new("", "services", None))
+        .await
+        .map_err(|e| ServiceError::Storage(e.to_string()))?;
+    let others_iter = || listing.iter().filter(|e| e.key != key.as_path());
+    if needs_np {
+        let mut used_ports: BTreeSet<(String, u16)> = others_iter()
+            .flat_map(|e| crate::service::node_ports_of(&e.value))
+            .collect();
+        crate::service::default_service(new, &mut used_ports)?;
+    }
+    if needs_ip {
+        let mut used_ips: BTreeSet<Ipv4Addr> = others_iter()
+            .filter_map(|e| cluster_ip_of(&e.value))
+            .collect();
         default_cluster_ip(new, &mut used_ips, cidr)?;
     }
     Ok(())

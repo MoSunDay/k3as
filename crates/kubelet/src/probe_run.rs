@@ -4,25 +4,26 @@
 //! crictl seam -- each bounded by the probe's `timeoutSeconds` and
 //! returning every outcome as a value. Re-exported by `probes`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cri_backend::CriBackend;
 use crate::http::HttpJson;
 use crate::probes::HttpGetSpec;
-use runtime::CriCtl;
 
-/// One exec probe (T4.8): run `command` in the LIVE container incarnation
-/// (the id the probe pass dispatched against) via the staged-crictl seam --
-/// the same `CriCtl::exec_container` primitive behind the kubelet's local
-/// exec route (Q31). Missing crictl, spawn/io/timeout errors: plain
-/// failures (observed `false`).
+/// One exec probe (T4.8 / builtin-engine fix): run `command` in the LIVE
+/// container incarnation via the active [`CriBackend::exec_container`] seam,
+/// so both `--runtime=builtin` (`EngineBackend`) and `--runtime=containerd`
+/// (`CriCtlBackend`) support exec probes uniformly. Missing backend or
+/// exec/io/timeout errors are plain failures (observed `false`).
 pub(crate) async fn run_exec_probe(
-    ctl: Option<&CriCtl>,
+    cri: Option<&Arc<dyn CriBackend>>,
     container_id: &str,
     command: &[String],
     timeout: Duration,
 ) -> Result<(), String> {
-    let ctl = ctl.ok_or_else(|| "exec probe: no staged crictl binary (T4.1)".to_string())?;
-    let (rc, out) = ctl
+    let cri = cri.ok_or_else(|| "exec probe: no CRI backend configured".to_string())?;
+    let (rc, out) = cri
         .exec_container(container_id, command, timeout)
         .await
         .map_err(|e| format!("exec probe in {container_id} failed: {e}"))?;

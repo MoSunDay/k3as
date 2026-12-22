@@ -9,6 +9,8 @@
 //! resources; the cluster-path collection lists across all namespaces for
 //! namespaced resources AND serves cluster-scoped resources.
 
+use std::sync::Arc;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -16,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use storage::{StoredEntry, WatchEvent};
+use storage::StoredEntry;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -64,6 +66,12 @@ pub(crate) struct ListParams {
     /// kubectl always send it); absent = live until the client disconnects.
     #[serde(default, rename = "timeoutSeconds")]
     pub timeout_seconds: Option<u64>,
+    /// Kubernetes label selector (`?labelSelector=app=web,tier in (fe,be)`).
+    #[serde(default, rename = "labelSelector")]
+    pub label_selector: Option<String>,
+    /// Kubernetes field selector (`?fieldSelector=spec.nodeName=n1,status.phase=Running`).
+    #[serde(default, rename = "fieldSelector")]
+    pub field_selector: Option<String>,
 }
 
 /// Upper bound on a client-asked watch lifetime (a typo must not pin a
@@ -211,32 +219,21 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     if res.kind == "Namespace" {
         ensure_namespace_finalizer(&mut body);
     }
-    // Sprint 18 / S3: Service defaulting — spec.type defaults to ClusterIP;
-    // NodePort/LoadBalancer services get nodePorts allocated (30000-32767).
-    if res.kind == "Service" {
-        if let Err(service::ServiceError::Invalid(message)) =
-            service::prepare(&st.store, &mut body).await
+    // Sprint 18 / S3 + Q44 + Round-5 (B43/B44): unified version-fenced O(1)
+    // Service defaulting & ClusterIP/NodePort allocation (fail-closed on
+    // storage errors; network/broadcast rejected for prefix < 31).
+    let svc_fence = if res.kind == "Service" {
+        match st
+            .service_alloc
+            .prepare_create(&st.store, &mut body, &st.service_cidr)
+            .await
         {
-            return ApiError::Invalid {
-                kind: res.kind.clone(),
-                message,
-            }
-            .into_response();
+            Ok(fence) => Some(fence),
+            Err(err) => return service::error_response(err, &res.kind),
         }
-        // T4.3 Scope C (Q44): ClusterIP allocation — `spec.clusterIP`
-        // defaulted lowest-free from --service-cidr for every non-headless,
-        // non-ExternalName Service (NodePort/LoadBalancer included,
-        // upstream parity); explicit IPs validated in-CIDR + unique.
-        if let Err(service::ServiceError::Invalid(message)) =
-            service_ip::prepare(&st.store, &mut body, &st.service_cidr).await
-        {
-            return ApiError::Invalid {
-                kind: res.kind.clone(),
-                message,
-            }
-            .into_response();
-        }
-    }
+    } else {
+        None
+    };
     // T7.5 (Q43): per-Pod anyhome defaulting — init-pro.io/anyhome(-mounts)
     // become injected nfs volumes + mounts at create time; None = the anyhome
     // plane is off (--disable-anyhome): annotations inert, bytes untouched.
@@ -262,13 +259,39 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     // The RV is wire-only (Q10): a create body must not persist a client
     // `metadata.resourceVersion` into the raw blob.
     strip_resource_version(&mut body);
+    let pre_create_revs = if svc_fence.is_some() {
+        let global_before = st.store.current_revision().await.ok();
+        let svc_rev_check = st.store.group_revision("services").await.ok();
+        Some((global_before, svc_rev_check))
+    } else {
+        None
+    };
     match st.store.create(&key, body).await {
         Ok(entry) => {
-            let entry = if res.kind == "Service" {
-                let entry = service::heal_nodeport_collision(&st.store, &key, entry).await;
-                // T4.3 Scope C (Q44): same CAS self-heal for a clusterIP
-                // double-allocation lost to a LIST/CREATE race.
-                service_ip::heal_clusterip_collision(&st.store, &key, entry, &st.service_cidr).await
+            let entry = if let Some(fence) = svc_fence {
+                let uncontended = matches!(
+                    (fence.snapshot_rev, pre_create_revs),
+                    (Some(snap_rev), Some((Some(gb), Some(sc))))
+                        if sc == snap_rev && entry.mod_revision == gb + 1
+                );
+                if uncontended {
+                    if let Some(snap_rev) = fence.snapshot_rev {
+                        st.service_alloc.record_created(
+                            snap_rev,
+                            entry.mod_revision,
+                            st.service_cidr,
+                            fence.allocated_ip,
+                            &fence.allocated_nodeports,
+                        );
+                    }
+                    entry
+                } else {
+                    let entry = service::heal_nodeport_collision(&st.store, &key, entry).await;
+                    // T4.3 Scope C (Q44): same CAS self-heal for a clusterIP
+                    // double-allocation lost to a LIST/CREATE race.
+                    service_ip::heal_clusterip_collision(&st.store, &key, entry, &st.service_cidr)
+                        .await
+                }
             } else {
                 entry
             };
@@ -301,31 +324,70 @@ pub(crate) async fn do_list(st: &AppState, loc: &Loc, params: &ListParams) -> Re
     if loc.namespace.is_some() && !res.scope.is_namespaced() {
         return ApiError::NotFoundResource.into_response();
     }
+    if let Some(limit) = params.limit {
+        if limit < 0 {
+            return ApiError::BadRequest(format!(
+                "invalid limit {limit}: must be a non-negative integer"
+            ))
+            .into_response();
+        }
+    }
+    let filter = match crate::selector::ObjectFilter::parse(
+        params.label_selector.as_deref(),
+        params.field_selector.as_deref(),
+    ) {
+        Ok(f) => f,
+        Err(msg) => return ApiError::BadRequest(msg).into_response(),
+    };
     let prefix = collection_prefix(&loc.group, &loc.resource, loc.namespace.as_deref());
     if params.is_watch() {
-        return do_watch(st, &res, &prefix, params).await;
+        return do_watch(st, &res, &prefix, params, Arc::new(filter)).await;
     }
-    let entries = match st.store.list(&prefix).await {
-        Ok(v) => sorted_by_key(v),
+    let (snapshot, rev) = match st
+        .collection_index
+        .snapshot(st.store.as_ref(), &prefix)
+        .await
+    {
+        Ok(pair) => pair,
         Err(e) => return storage_error(e, &res.kind, "").into_response(),
     };
-    let rev = st.store.current_revision().await.unwrap_or(0);
-    let (page, continue_token) = paginate(&entries, params);
-    let items: Vec<Value> = page
-        .iter()
-        .map(|e| {
-            let mut v = e.value.clone();
-            set_resource_version(&mut v, e.mod_revision);
-            v
-        })
-        .collect();
-    let body = json!({
-        "kind": res.list_kind,
-        "apiVersion": res.api_version,
-        "metadata": { "resourceVersion": rev.to_string(), "continue": continue_token },
-        "items": items,
-    });
-    (StatusCode::OK, Json(body)).into_response()
+    let query_key = crate::collection_index::ListQueryKey {
+        api_version: res.api_version.clone(),
+        list_kind: res.list_kind.clone(),
+        label_selector: params.label_selector.clone().unwrap_or_default(),
+        field_selector: params.field_selector.clone().unwrap_or_default(),
+        limit: params.limit.unwrap_or(0),
+        continue_token: params.continue_token.clone().unwrap_or_default(),
+    };
+    let body = if let Some(cached) = snapshot.get_cached_reply(&query_key, rev) {
+        cached
+    } else {
+        let filtered;
+        let slice: &[Arc<StoredEntry>] = if filter.is_empty() {
+            snapshot.entries()
+        } else {
+            filtered = snapshot.filter_entries(&filter);
+            &filtered
+        };
+        let (page, continue_token) = paginate(slice, params);
+        let rendered = st.wire_cache.render_list_body(
+            &res.list_kind,
+            &res.api_version,
+            rev,
+            &continue_token,
+            page,
+        );
+        snapshot.put_cached_reply(query_key, rev, rendered.clone());
+        rendered
+    };
+    match axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+    {
+        Ok(r) => r,
+        Err(e) => ApiError::Internal(e.to_string()).into_response(),
+    }
 }
 
 /// The SERVER-OWNED Namespace finalizer (upstream injects it on every
@@ -364,24 +426,20 @@ pub(crate) fn ensure_namespace_finalizer(body: &mut Value) {
     }
 }
 
-/// A1 (pagination cursor): order listed entries by storage key -- upstream
-/// etcd key order, which the `continue` cursor is defined over. The storage
-/// trait lists by `mod_revision` (storage/src/backend.rs), so slicing an
-/// RV-ordered page and resuming "at the first key >= cursor" re-serves or
-/// skips entries (RV order `[b, a, c]` + `limit=1` used to loop on `b`).
-fn sorted_by_key(mut entries: Vec<StoredEntry>) -> Vec<StoredEntry> {
+#[cfg(test)]
+fn sorted_by_key(mut entries: Vec<Arc<StoredEntry>>) -> Vec<Arc<StoredEntry>> {
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     entries
 }
 
-/// Key-cursor pagination over a list sorted by storage key (callers go
-/// through [`sorted_by_key`] first: the cursor is a key, not a revision).
-fn paginate<'a>(entries: &'a [StoredEntry], params: &ListParams) -> (&'a [StoredEntry], String) {
+/// Key-cursor pagination over a list sorted by storage key (`CollectionIndex`
+/// guarantees ascending key order, so `continue` uses O(log N) binary search).
+fn paginate<'a>(
+    entries: &'a [Arc<StoredEntry>],
+    params: &ListParams,
+) -> (&'a [Arc<StoredEntry>], String) {
     let start = match &params.continue_token {
-        Some(c) if !c.is_empty() => entries
-            .iter()
-            .position(|e| e.key.as_str() >= c.as_str())
-            .unwrap_or(entries.len()),
+        Some(c) if !c.is_empty() => entries.partition_point(|e| e.key.as_str() < c.as_str()),
         _ => 0,
     };
     let limit = params.limit.unwrap_or(0);
@@ -403,6 +461,7 @@ async fn do_watch(
     res: &Resolved,
     prefix: &storage::KeyPrefix,
     params: &ListParams,
+    filter: Arc<crate::selector::ObjectFilter>,
 ) -> Response {
     // Kubernetes watch semantics: `resourceVersion=N` = "Start at N" (events
     // AFTER N) and `0` = "start at any retained version". The storage trait
@@ -421,6 +480,7 @@ async fn do_watch(
     };
     let api_version = res.api_version.clone();
     let kind = res.kind.clone();
+    let wire_cache = Arc::clone(&st.wire_cache);
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let budget = params
         .timeout_seconds
@@ -429,12 +489,22 @@ async fn do_watch(
         let forward = async move {
             let mut w = watch;
             while let Some(ev) = w.recv().await {
-                let Some(line) = watch_event_line(&ev, &api_version, &kind) else {
+                if !filter.is_empty() {
+                    let matched = match &ev {
+                        storage::WatchEvent::Put(e) => filter.matches_entry(e),
+                        storage::WatchEvent::Delete { prev: Some(p), .. } => {
+                            filter.matches_entry(p)
+                        }
+                        storage::WatchEvent::Delete { prev: None, .. } => false,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                let Some(bytes) = wire_cache.render_watch_event(&ev, &api_version, &kind) else {
                     continue;
                 };
-                let mut bytes = line.into_bytes();
-                bytes.push(b'\n');
-                if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
+                if tx.send(Ok(bytes)).await.is_err() {
                     break; // client disconnected
                 }
             }
@@ -460,45 +530,6 @@ async fn do_watch(
     {
         Ok(r) => r,
         Err(e) => ApiError::Internal(e.to_string()).into_response(),
-    }
-}
-
-/// Render one watch event as a single JSON line (`{"type","object"}`).
-fn watch_event_line(ev: &WatchEvent, api_version: &str, kind: &str) -> Option<String> {
-    match ev {
-        WatchEvent::Put(e) => {
-            let typ = if e.create_revision == e.mod_revision {
-                "ADDED"
-            } else {
-                "MODIFIED"
-            };
-            let mut obj = e.value.clone();
-            set_resource_version(&mut obj, e.mod_revision);
-            Some(serde_json::to_string(&json!({ "type": typ, "object": obj })).unwrap_or_default())
-        }
-        WatchEvent::Delete {
-            key,
-            mod_revision,
-            prev,
-        } => {
-            // Upstream `DELETED` events carry the object's final state; the
-            // deletion revision is stamped as its resourceVersion. Backends
-            // that do not retain the previous value degrade to a minimal
-            // stub (name is the last path segment).
-            let mut obj = match prev {
-                Some(e) => e.value.clone(),
-                None => json!({
-                    "apiVersion": api_version,
-                    "kind": kind,
-                    "metadata": { "name": key.rsplit('/').next().unwrap_or("") },
-                }),
-            };
-            set_resource_version(&mut obj, *mod_revision);
-            Some(
-                serde_json::to_string(&json!({ "type": "DELETED", "object": obj }))
-                    .unwrap_or_default(),
-            )
-        }
     }
 }
 
@@ -596,18 +627,18 @@ mod tests {
 
     const PREFIX: &str = "/registry/configmaps/default";
 
-    fn entry(name: &str, rev: u64) -> StoredEntry {
-        StoredEntry {
+    fn entry(name: &str, rev: u64) -> Arc<StoredEntry> {
+        Arc::new(StoredEntry {
             key: format!("{PREFIX}/{name}"),
             value: json!({"metadata": {"name": name}}),
             create_revision: rev,
             mod_revision: rev,
             version: 1,
-        }
+        })
     }
 
     /// Last key segment (the object name) of every entry on a page.
-    fn names(page: &[StoredEntry]) -> Vec<String> {
+    fn names(page: &[Arc<StoredEntry>]) -> Vec<String> {
         page.iter()
             .map(|e| e.key.rsplit('/').next().unwrap_or("").to_string())
             .collect()
@@ -623,7 +654,7 @@ mod tests {
 
     /// Walk every page of `entries` with `limit`; bails out after 8 pages so
     /// a non-advancing cursor fails the test instead of hanging it.
-    fn walk(entries: &[StoredEntry], limit: i64) -> Vec<Vec<String>> {
+    fn walk(entries: &[Arc<StoredEntry>], limit: i64) -> Vec<Vec<String>> {
         let mut cursor = None;
         let mut pages = Vec::new();
         loop {

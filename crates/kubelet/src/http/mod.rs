@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 
 mod body;
 mod client;
+mod pool;
 #[cfg(test)]
 mod tests;
 
@@ -66,8 +67,10 @@ impl std::error::Error for HttpError {}
 /// Connect with the shared fast-fail budget (refused/unroutable servers).
 async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, HttpError> {
     let addr = (host, port);
-    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| HttpError::Connect(format!("connect to {host}:{port} timed out")))?
-        .map_err(|e| HttpError::Connect(format!("connect to {host}:{port} failed: {e}")))
+        .map_err(|e| HttpError::Connect(format!("connect to {host}:{port} failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }

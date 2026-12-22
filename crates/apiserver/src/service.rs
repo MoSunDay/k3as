@@ -30,6 +30,21 @@ const HEAL_MAX_ATTEMPTS: u32 = 5;
 pub(crate) enum ServiceError {
     /// 422-class: nodePort out of range, already allocated, or duplicated.
     Invalid(String),
+    /// 500-class: backing store read failed during admission (fail-closed).
+    Storage(String),
+}
+
+/// Map a [`ServiceError`] to its HTTP response (`422 Invalid` or `500 Internal`).
+pub(crate) fn error_response(err: ServiceError, kind: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match err {
+        ServiceError::Invalid(message) => crate::error::ApiError::Invalid {
+            kind: kind.to_string(),
+            message,
+        }
+        .into_response(),
+        ServiceError::Storage(message) => crate::error::ApiError::Internal(message).into_response(),
+    }
 }
 
 /// NodePort-bearing types (k8s also gives LoadBalancers nodePorts).
@@ -39,7 +54,7 @@ fn is_nodeport_type(v: &Value) -> bool {
 }
 
 /// Protocol of a port entry; k8s defaults to `"TCP"` when absent.
-fn protocol_of(port: &Value) -> String {
+pub(crate) fn protocol_of(port: &Value) -> String {
     let p = port.get("protocol").and_then(Value::as_str);
     p.unwrap_or("TCP").to_string()
 }
@@ -52,7 +67,7 @@ fn protocol_of(port: &Value) -> String {
 /// (create) or retains the stored allocation (update) instead of failing
 /// the 30000-32767 range check. Non-integral junk (strings, floats,
 /// negatives) still yields the integer-parse error.
-fn explicit_node_port(port: &Value) -> Option<Result<u16, ServiceError>> {
+pub(crate) fn explicit_node_port(port: &Value) -> Option<Result<u16, ServiceError>> {
     let v = port.get("nodePort").filter(|v| !v.is_null())?;
     if v.as_u64() == Some(0) {
         return None; // 0 = unspecified (S53 P1-4, k8s parity)
@@ -94,6 +109,7 @@ pub(crate) fn node_ports_of(v: &Value) -> BTreeSet<(String, u16)> {
 }
 
 /// Every `(protocol, nodePort)` pair already taken across `services`.
+#[cfg(test)]
 pub(crate) fn used_node_ports(services: &[Value]) -> BTreeSet<(String, u16)> {
     services.iter().flat_map(node_ports_of).collect()
 }
@@ -164,6 +180,32 @@ fn alloc_free(proto: &str, used: &BTreeSet<(String, u16)>) -> Result<u16, Servic
             let msg = format!("NodePort range {NODE_PORT_MIN}-{NODE_PORT_MAX} exhausted");
             ServiceError::Invalid(msg)
         })
+}
+
+/// Default empty/absent `spec.type` to `"ClusterIP"` in place, and report
+/// whether this Service is a NodePort/LoadBalancer with at least one port
+/// (the only case that requires NodePort validation/allocation).
+pub(crate) fn default_type_and_needs_nodeports(body: &mut Value) -> bool {
+    let Some(root) = body.as_object_mut() else {
+        return false;
+    };
+    let spec = root.entry("spec").or_insert_with(|| json!({}));
+    let Some(spec) = spec.as_object_mut() else {
+        return false;
+    };
+    let ty = spec.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_np = if ty.is_empty() {
+        spec.insert("type".into(), json!("ClusterIP"));
+        false
+    } else {
+        ty == "NodePort" || ty == "LoadBalancer"
+    };
+    if !is_np {
+        return false;
+    }
+    spec.get("ports")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
 }
 
 /// Default `spec.type` and allocate/validate nodePorts IN PLACE: absent
@@ -238,15 +280,23 @@ pub(crate) fn default_service(
     Ok(())
 }
 
-/// Create-time Service preparation: LIST services, then default in place.
+/// Create-time Service preparation: short-circuits when no NodePort is
+/// required, otherwise LIST services (fail-closed on storage error) and default.
+#[cfg(test)]
 pub(crate) async fn prepare(
     store: &Arc<dyn StorageBackend>,
     body: &mut Value,
 ) -> Result<(), ServiceError> {
+    if !default_type_and_needs_nodeports(body) {
+        return Ok(());
+    }
+    let (existing, _) = store
+        .list_shared_with_revision(&KeyPrefix::new("", "services", None))
+        .await
+        .map_err(|e| ServiceError::Storage(e.to_string()))?;
     let mut used = BTreeSet::new();
-    if let Ok(existing) = store.list(&KeyPrefix::new("", "services", None)).await {
-        let vals: Vec<Value> = existing.into_iter().map(|e| e.value).collect();
-        used = used_node_ports(&vals);
+    for e in &existing {
+        used.extend(node_ports_of(&e.value));
     }
     default_service(body, &mut used)
 }
@@ -264,7 +314,10 @@ pub(crate) async fn heal_nodeport_collision(
         if !is_nodeport_type(&entry.value) || node_ports_of(&entry.value).is_empty() {
             return entry;
         }
-        let Ok(listing) = store.list(&KeyPrefix::new("", "services", None)).await else {
+        let Ok((listing, _)) = store
+            .list_shared_with_revision(&KeyPrefix::new("", "services", None))
+            .await
+        else {
             return entry; // give up gracefully
         };
         let foreign: BTreeSet<(String, u16)> = listing

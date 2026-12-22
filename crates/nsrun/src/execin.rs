@@ -121,6 +121,7 @@ pub struct ExecProc {
     pid_len: usize,
     container_pid: Option<u32>,
     status: Option<i32>,
+    exited_at: Option<std::time::Instant>,
     exit_sent: bool,
     grace: u8,
 }
@@ -135,6 +136,19 @@ impl ExecProc {
     /// namespace, once the report pipe delivered it.
     pub fn container_pid(&self) -> Option<u32> {
         self.container_pid
+    }
+
+    /// Open capture-pipe raw descriptors for external `poll(2)` multiplexing.
+    pub fn poll_fds(&self) -> [Option<RawFd>; 2] {
+        [
+            self.stdout_open.then(|| self.stdout.as_raw_fd()),
+            self.stderr_open.then(|| self.stderr.as_raw_fd()),
+        ]
+    }
+
+    /// True once the exec relay has been reaped.
+    pub fn is_reaped(&self) -> bool {
+        self.status.is_some()
     }
 
     /// Next stdout/stderr chunk, or the one-shot relay exit. Semantics
@@ -167,10 +181,15 @@ impl ExecProc {
         // A grandchild may still hold the pipes: bound the drain the same
         // way `handle::Child` does (data always wins while in grace).
         if let Some(code) = status {
-            if self.grace >= handle::EXIT_GRACE_SLICES {
+            let started = *self.exited_at.get_or_insert_with(std::time::Instant::now);
+            if self.grace >= handle::EXIT_GRACE_SLICES
+                || started.elapsed() >= handle::EXIT_GRACE_WALL
+            {
                 return Ok(Some(self.emit_exit(code)));
             }
-            self.grace = self.grace.saturating_add(1);
+            if !timeout.is_zero() {
+                self.grace = self.grace.saturating_add(1);
+            }
         }
         Ok(None)
     }
@@ -353,6 +372,7 @@ pub fn exec_into(spec: &ExecSpec) -> io::Result<ExecProc> {
         pid_len: 0,
         container_pid: None,
         status: None,
+        exited_at: None,
         exit_sent: false,
         grace: 0,
     })
@@ -428,6 +448,7 @@ mod tests {
             pid_len: 0,
             container_pid: None,
             status: None,
+            exited_at: None,
             exit_sent: false,
             grace: 0,
         };
