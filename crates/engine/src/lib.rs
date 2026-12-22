@@ -15,6 +15,7 @@ mod cli;
 mod convert;
 mod exec;
 mod logs;
+mod poll_wait;
 mod server;
 mod session;
 mod wire;

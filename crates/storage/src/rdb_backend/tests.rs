@@ -255,3 +255,125 @@ async fn replay_scan_is_inclusive_ordered_and_prefix_filtered() {
     drop(store);
     cleanup(&path);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_commit_preserves_same_key_cas_linearizability_and_watch_order() {
+    let path = temp_data_dir();
+    let store = Arc::new(RdbStorage::open(&path).await.expect("open"));
+    let mut watch = store.watch(&pods_prefix(), None).await.expect("watch");
+
+    // 16 concurrent creates on the SAME key: exactly 1 succeeds, 15 get AlreadyExists.
+    let mut create_handles = Vec::new();
+    for i in 0..16usize {
+        let s = Arc::clone(&store);
+        create_handles.push(tokio::spawn(async move {
+            s.create(&pod_key("contended"), pod_value(&format!("v-{i}")))
+                .await
+        }));
+    }
+    let mut created_rev = None;
+    let mut already_exists = 0usize;
+    for h in create_handles {
+        match h.await.unwrap() {
+            Ok(e) => {
+                assert!(created_rev.is_none(), "only one creator may succeed");
+                created_rev = Some(e.mod_revision);
+            }
+            Err(StorageError::AlreadyExists { .. }) => already_exists += 1,
+            Err(e) => panic!("unexpected create error: {e:?}"),
+        }
+    }
+    let rev1 = created_rev.expect("one creator won");
+    assert_eq!(already_exists, 15);
+    assert_eq!(rev1, 1);
+
+    // 16 concurrent CAS updates all expecting rev1: exactly 1 succeeds, 15 get Conflict.
+    let mut upd_handles = Vec::new();
+    for i in 0..16usize {
+        let s = Arc::clone(&store);
+        upd_handles.push(tokio::spawn(async move {
+            s.update(
+                &pod_key("contended"),
+                pod_value(&format!("u-{i}")),
+                Some(rev1),
+            )
+            .await
+        }));
+    }
+    let mut updated_rev = None;
+    let mut conflicts = 0usize;
+    for h in upd_handles {
+        match h.await.unwrap() {
+            Ok(e) => {
+                assert!(updated_rev.is_none(), "only one CAS updater may win");
+                updated_rev = Some(e.mod_revision);
+            }
+            Err(StorageError::Conflict { .. }) => conflicts += 1,
+            Err(e) => panic!("unexpected update error: {e:?}"),
+        }
+    }
+    let rev2 = updated_rev.expect("one updater won");
+    assert_eq!(conflicts, 15);
+    assert_eq!(rev2, 2);
+
+    // Watch stream observed exact revision sequence 1, 2 with zero gaps/duplicates.
+    let e1 = must_recv(&mut watch).await;
+    let e2 = must_recv(&mut watch).await;
+    assert_eq!(e1.revision(), 1);
+    assert_eq!(e2.revision(), 2);
+
+    // Durability check across reopen.
+    drop(watch);
+    drop(store);
+    let reopened = RdbStorage::open(&path).await.expect("reopen");
+    assert_eq!(reopened.revision().await.unwrap(), 2);
+    let live = reopened.get(&pod_key("contended")).await.unwrap().unwrap();
+    assert_eq!(live.mod_revision, 2);
+    drop(reopened);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn delete_rejects_invalid_keys_in_both_backends() {
+    let path = temp_data_dir();
+    let rdb = RdbStorage::open(&path).await.expect("open");
+    let emb = crate::EmbeddedStorage::new();
+    let bad = Key::new("", "pods", "default", "../escape");
+
+    assert!(matches!(
+        rdb.delete(&bad, None).await,
+        Err(StorageError::InvalidKey { .. })
+    ));
+    assert!(matches!(
+        emb.delete(&bad, None).await,
+        Err(StorageError::InvalidKey { .. })
+    ));
+    drop(rdb);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn watch_replay_falls_back_to_disk_when_older_than_ram_cache() {
+    let path = temp_data_dir();
+    let store = RdbStorage::open(&path).await.expect("open");
+    put_pods(&store, &["p1", "p2", "p3", "p4", "p5"]).await;
+
+    // Simulate RAM cache eviction past rev 3 while RocksDB log still retains 1..=5.
+    {
+        let mut st = store.state.lock().await;
+        st.history.compact(3);
+    }
+
+    // rev 2 > watermark (0), older than RAM floor (4) -> transparent disk fallback!
+    let mut w = store
+        .watch(&pods_prefix(), Some(2))
+        .await
+        .expect("disk fallback");
+    for expected in 2..=5 {
+        let ev = must_recv(&mut w).await;
+        assert_eq!(ev.revision(), expected);
+    }
+    drop(w);
+    drop(store);
+    cleanup(&path);
+}

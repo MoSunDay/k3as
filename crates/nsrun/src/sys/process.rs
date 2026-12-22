@@ -459,3 +459,21 @@ pub fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<()> {
         remaining = left.as_millis().min(i32::MAX as u128) as i32;
     }
 }
+
+/// Interruptible `poll(2)` for the single-threaded engine event loop: returns
+/// `Ok(false)` immediately on `EINTR` (e.g. SIGTERM/SIGINT/SIGHUP) or timeout
+/// instead of sleeping out the rest of the budget, and `Ok(true)` when at
+/// least one descriptor has events in `revents`.
+pub fn poll_interruptible(fds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<bool> {
+    // SAFETY: `fds` is a valid mutable slice of pollfd structs; the kernel only
+    // writes `revents` within `fds.len()`.
+    let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if ret >= 0 {
+        return Ok(ret > 0);
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::Interrupted {
+        return Ok(false);
+    }
+    Err(e)
+}

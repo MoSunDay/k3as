@@ -264,15 +264,19 @@ def exec_req(argv):
     events, out, err = [], b"", b""
     while True:
         kind, payload = recv_frame(s)
-        if kind == 2:
+        if kind == 5:
             out += payload
-        elif kind == 3:
+        elif kind == 6:
             err += payload
-        else:
+        elif kind in (2, 3):
+            continue
+        elif kind == 1:
             event = json.loads(payload)
             events.append(event)
             if event.get("event") in ("exec_exited", "error"):
                 return events, out, err
+        else:
+            raise AssertionError(f"unexpected frame kind {kind}")
 
 
 events, out, err = exec_req(["/bin/busybox", "ps"])
@@ -282,7 +286,7 @@ assert events[-1] == {"event": "exec_exited", "exec_id": "exec-1", "code": 0}, e
 assert b"sleep" in out, f"B6 ps output {out!r}"
 print("OK   B6 exec sees PID 1 (sleep) in the container ns")
 
-# B7: exec output merges raw kinds 2/3 and the exit code rides ExecExited.
+# B7: exec output rides isolated kinds 5/6 (ExecStdout/ExecStderr) and the exit code rides ExecExited.
 events, out, err = exec_req(
     ["/bin/busybox", "sh", "-c", "echo xout; echo xerr >&2; exit 5"]
 )
@@ -307,7 +311,7 @@ send_json(
                 "/bin/busybox",
                 "sh",
                 "-c",
-                "trap 'exit 23' TERM; while :; do sleep 1; done",
+                "trap 'exit 23' TERM; echo armed; while :; do sleep 1; done",
             ],
             "mounts": MOUNT,
         },
@@ -315,6 +319,13 @@ send_json(
 )
 started = recv_event(s)
 assert started.get("event") == "started" and started.get("id") == "b8a", started
+# Wait until sh has actually installed its TERM trap; on Linux, PID 1 silently
+# drops unhandled SIGTERM (and the poll(2)-driven engine delivers signal in <2ms).
+armed = b""
+while b"armed\n" not in armed:
+    k, chunk = recv_frame(s)
+    assert k == 2, f"B8 expected stdout armed sentinel, got kind={k} {chunk!r}"
+    armed += chunk
 send_json(s, {"op": "signal", "id": "b8a", "signo": 15})
 assert recv_event(s) == {"event": "exited", "id": "b8a", "code": 23}, "B8 graceful TERM must run the init's trap"
 events, out, err = run(

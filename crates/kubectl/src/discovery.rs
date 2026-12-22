@@ -175,29 +175,53 @@ pub(crate) async fn api_versions(http: &HttpClient) -> Result<String, String> {
 /// `APIResourceList`, and print the combined NAME-sorted table. A 404 on
 /// one group/version is skipped (the group may have been served by
 /// another member); other failures abort like the other verbs.
+/// Maximum concurrent group discovery requests in `kubectl api-resources`.
+const DISCOVERY_CONCURRENCY: usize = 8;
+
 pub(crate) async fn api_resources(http: &HttpClient) -> Result<String, String> {
     let (core, groups) = fetch_discovery_roots(http).await?;
+    let gvs = collect_group_versions(&core, &groups);
     let mut rows: Vec<ResourceRow> = Vec::new();
-    for gv in collect_group_versions(&core, &groups) {
-        let path = resources_path(&gv);
-        let (code, list) = http.get_json(&path).await?;
+    let mut iter = gvs.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..DISCOVERY_CONCURRENCY {
+        let Some(gv) = iter.next() else { break };
+        let client = http.clone();
+        set.spawn(async move {
+            let path = resources_path(&gv);
+            let res = client.get_json(&path).await;
+            (gv, path, res)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        let (gv, path, res) = joined.map_err(|e| format!("discovery task failed: {e}"))?;
+        let (code, list) = res?;
         match code {
             200..=299 => rows.extend(resource_rows(&list, &gv)),
-            404 => continue,
+            404 => {}
             code => return Err(format!("GET {path} failed: HTTP {code} {list}")),
+        }
+        if let Some(next_gv) = iter.next() {
+            let client = http.clone();
+            set.spawn(async move {
+                let path = resources_path(&next_gv);
+                let res = client.get_json(&path).await;
+                (next_gv, path, res)
+            });
         }
     }
     Ok(render_api_resources(&sorted_rows(&rows)))
 }
 
-/// Fetch the two discovery roots (`GET /api`, `GET /apis`) with uniform
-/// error rendering; both must succeed for either listing verb.
+/// Fetch the two discovery roots (`GET /api`, `GET /apis`) concurrently with
+/// uniform error rendering; both must succeed for either listing verb.
 async fn fetch_discovery_roots(http: &HttpClient) -> Result<(Value, Value), String> {
-    let (core_code, core) = http.get_json("/api").await?;
+    let (core_res, groups_res) = tokio::join!(http.get_json("/api"), http.get_json("/apis"));
+    let (core_code, core) = core_res?;
     if !(200..300).contains(&core_code) {
         return Err(format!("GET /api failed: HTTP {core_code} {core}"));
     }
-    let (groups_code, groups) = http.get_json("/apis").await?;
+    let (groups_code, groups) = groups_res?;
     if !(200..300).contains(&groups_code) {
         return Err(format!("GET /apis failed: HTTP {groups_code} {groups}"));
     }

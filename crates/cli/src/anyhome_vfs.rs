@@ -42,6 +42,8 @@ pub(crate) struct FSEntry {
 #[derive(Debug)]
 pub(crate) struct FSMap {
     pub(crate) root: PathBuf,
+    /// Export root canonicalized once at `FSMap::new` (avoids repeated `canonicalize(root)`).
+    pub(crate) canon_root: PathBuf,
     pub(crate) next_fileid: AtomicU64,
     pub(crate) intern: SymbolTable,
     pub(crate) id_to_path: HashMap<fileid3, FSEntry>,
@@ -84,51 +86,53 @@ pub(crate) fn validate_filename(name: &filename3) -> Result<&OsStr, nfsstat3> {
 /// Guard a directory path before `lookup`, `readdir`, `create`, `remove`, or
 /// `rename`: the directory itself must be a real directory (never a symlink)
 /// whose canonical path stays within the canonical export root.
-pub(crate) fn ensure_dir_within_root(root: &Path, dir: &Path) -> Result<(), nfsstat3> {
-    let canon_root = std::fs::canonicalize(root).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+/// Fast variant taking an already-canonicalized export root (`FSMap::canon_root`).
+pub(crate) fn ensure_dir_within_canon_root(canon_root: &Path, dir: &Path) -> Result<(), nfsstat3> {
     let meta = std::fs::symlink_metadata(dir).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(nfsstat3::NFS3ERR_NOTDIR);
     }
     let canon = std::fs::canonicalize(dir).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
-    if !canon.starts_with(&canon_root) {
+    if !canon.starts_with(canon_root) {
         return Err(nfsstat3::NFS3ERR_ACCES);
     }
     Ok(())
 }
 
-/// Guard a resolved path before `read`, `write`, or `setattr`: reject symlinks
-/// outright (preventing symlink-to-host-file reads/writes outside the export
-/// root) and verify the canonical parent stays under the canonical export root.
-pub(crate) fn ensure_within_root(root: &Path, path: &Path) -> Result<(), nfsstat3> {
-    let canon_root = std::fs::canonicalize(root).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+/// Fast variant taking an already-canonicalized export root (`FSMap::canon_root`):
+/// reject symlinks outright and verify canonical target/parent stays inside root.
+pub(crate) fn ensure_within_canon_root(canon_root: &Path, path: &Path) -> Result<(), nfsstat3> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(nfsstat3::NFS3ERR_BADTYPE);
         }
         let canon = std::fs::canonicalize(path).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
-        if !canon.starts_with(&canon_root) {
+        if !canon.starts_with(canon_root) {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        ensure_dir_within_root(root, parent)?;
+        ensure_dir_within_canon_root(canon_root, parent)?;
     }
     Ok(())
 }
 
 impl FSMap {
     pub(crate) fn new(root: PathBuf) -> FSMap {
-        // create root entry
+        let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let root_meta = root.metadata().unwrap();
+        // Root directory uses fileid 0 (matching `root_dir() == 0` and `refresh_entry(0)`),
+        // while allocated children start at 1 — eliminating root/first-child inode aliasing.
         let root_entry = FSEntry {
             name: Vec::new(),
-            fsmeta: metadata_to_fattr3(1, &root.metadata().unwrap()),
-            children_meta: metadata_to_fattr3(1, &root.metadata().unwrap()),
+            fsmeta: metadata_to_fattr3(0, &root_meta),
+            children_meta: metadata_to_fattr3(0, &root_meta),
             children: None,
         };
         FSMap {
             root,
+            canon_root,
             next_fileid: AtomicU64::new(1),
             intern: SymbolTable::new(),
             id_to_path: HashMap::from([(0, root_entry)]),
@@ -369,10 +373,10 @@ impl FSMap {
         let valid_name = validate_filename(objectname)?;
         let ent = self.find_entry(dirid)?;
         let mut path = self.sym_to_path(&ent.name).await;
-        ensure_dir_within_root(&self.root, &path)?;
+        ensure_dir_within_canon_root(&self.canon_root, &path)?;
         let objectname_osstr = valid_name.to_os_string();
         path.push(&objectname_osstr);
-        ensure_within_root(&self.root, &path)?;
+        ensure_within_canon_root(&self.canon_root, &path)?;
 
         match object {
             CreateFSObject::Directory => {

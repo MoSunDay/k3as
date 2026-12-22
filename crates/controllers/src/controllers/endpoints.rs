@@ -47,17 +47,48 @@ pub async fn reconcile(
     let Some(sel) = selector.filter(|s| !selector_is_empty(s)) else {
         return Ok(());
     };
-    let selector = sel.clone();
+    // Fast path for standard Service map selectors (`{"app": "web"}`):
+    // pre-extract `(key, val)` pairs once and read `metadata` once per Pod
+    // instead of repeating selector shape checks and top-level lookups O(N) times.
+    let plain_pairs: Option<Vec<(&str, Option<&str>)>> = sel.as_object().and_then(|map| {
+        if map.is_empty() || map.contains_key("matchLabels") || map.contains_key("matchExpressions")
+        {
+            None
+        } else {
+            Some(map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        }
+    });
 
     let pods = client
-        .list(&storage::KeyPrefix::new("", "pods", Some(ns.to_string())))
+        .list_shared_entries(&storage::KeyPrefix::new("", "pods", Some(ns.to_string())))
         .await?;
+    let matched_pods: Vec<&Value> = if let Some(pairs) = &plain_pairs {
+        pods.iter()
+            .map(crate::client::SharedEntry::value)
+            .filter(|p| {
+                let Some(meta) = p.get("metadata").and_then(Value::as_object) else {
+                    return false;
+                };
+                if meta.contains_key("deletionTimestamp") {
+                    return false;
+                }
+                let Some(labels) = meta.get("labels").and_then(Value::as_object) else {
+                    return false;
+                };
+                pairs
+                    .iter()
+                    .all(|(k, want)| labels.get(*k).and_then(Value::as_str) == *want)
+            })
+            .collect()
+    } else {
+        pods.iter()
+            .map(crate::client::SharedEntry::value)
+            .filter(|p| !is_terminating(p) && selector_matches(p, sel))
+            .collect()
+    };
     let mut ready = Vec::new();
     let mut not_ready = Vec::new();
-    for pod in pods
-        .iter()
-        .filter(|p| !is_terminating(p) && selector_matches(p, &selector))
-    {
+    for pod in &matched_pods {
         let pod_name = name(pod).unwrap_or_default();
         let identity = pod
             .pointer("/metadata/uid")
@@ -89,7 +120,7 @@ pub async fn reconcile(
         .map(|ps| {
             ps.iter()
                 .filter_map(|p| {
-                    let port = resolve_target_port(p, &pods)?;
+                    let port = resolve_target_port(p, &matched_pods)?;
                     let mut out = json!({
                         "port": port,
                         "protocol": p.get("protocol").cloned().unwrap_or(json!("TCP")),
@@ -184,7 +215,7 @@ fn owned_by_service(obj: &Value, svc_name: &str) -> bool {
 /// `spec.containers[].ports` (first pod wins, k8s-style). An unresolvable
 /// name yields None -> the port is omitted from Endpoints (upstream drops
 /// it too rather than guessing).
-fn resolve_target_port(port_entry: &Value, pods: &[Value]) -> Option<u16> {
+fn resolve_target_port(port_entry: &Value, pods: &[&Value]) -> Option<u16> {
     let target = port_entry.get("targetPort");
     match target {
         None => port_entry.get("port")?.as_u64()?.try_into().ok(),
@@ -285,7 +316,7 @@ mod tests {
     fn resolve_target_port_named_from_pod() {
         let pods = [pod_with_named_port()];
         assert_eq!(
-            resolve_target_port(&json!({"port": 80, "targetPort": "web"}), &pods),
+            resolve_target_port(&json!({"port": 80, "targetPort": "web"}), &[&pods[0]]),
             Some(9000)
         );
     }
@@ -294,7 +325,7 @@ mod tests {
     fn resolve_target_port_named_unmatched_is_none() {
         let pods = [pod_with_named_port()];
         assert_eq!(
-            resolve_target_port(&json!({"port": 80, "targetPort": "nope"}), &pods),
+            resolve_target_port(&json!({"port": 80, "targetPort": "nope"}), &[&pods[0]]),
             None
         );
     }
@@ -447,5 +478,79 @@ mod tests {
             client.get(&ep_key()).await.unwrap().is_none(),
             "Endpoints must not outlive its Service"
         );
+    }
+
+    #[tokio::test]
+    async fn named_target_port_resolves_only_from_matched_non_terminating_pods() {
+        let client: Arc<dyn crate::client::Client> =
+            Arc::new(StorageClient::new(Arc::new(EmbeddedStorage::new())));
+        // Unrelated pod in same namespace with same port name "http" -> port 9999.
+        client
+            .create(
+                &Key::new("", "pods", "default", "aaa-unrelated"),
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "aaa-unrelated", "namespace": "default", "labels": {"app": "other"}},
+                    "spec": {"containers": [{"name": "c", "ports": [
+                        {"name": "http", "containerPort": 9999},
+                        {"name": "ghost", "containerPort": 6666}
+                    ]}]},
+                    "status": {"podIP": "10.42.0.9"}
+                }),
+            )
+            .await
+            .unwrap();
+        // Terminating pod matching selector -> port 7777 must be ignored.
+        client
+            .create(
+                &Key::new("", "pods", "default", "aab-terminating"),
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {
+                        "name": "aab-terminating", "namespace": "default",
+                        "labels": {"app": "web"},
+                        "deletionTimestamp": "2026-01-01T00:00:00Z"
+                    },
+                    "spec": {"containers": [{"name": "c", "ports": [{"name": "http", "containerPort": 7777}]}]},
+                    "status": {"podIP": "10.42.0.7"}
+                }),
+            )
+            .await
+            .unwrap();
+        // Live matched pod -> port 8080 must win.
+        client
+            .create(
+                &Key::new("", "pods", "default", "zzz-matched"),
+                json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "zzz-matched", "namespace": "default", "labels": {"app": "web"}},
+                    "spec": {"containers": [{"name": "c", "ports": [{"name": "http", "containerPort": 8080}]}]},
+                    "status": {"podIP": "10.42.0.8"}
+                }),
+            )
+            .await
+            .unwrap();
+
+        let svc = json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "web", "namespace": "default", "uid": "svc-uid"},
+            "spec": {
+                "selector": {"app": "web"},
+                "ports": [
+                    {"name": "http", "port": 80, "targetPort": "http"},
+                    {"name": "ghost", "port": 81, "targetPort": "ghost"}
+                ]
+            }
+        });
+        reconcile(&client, &svc, None).await.unwrap();
+        let ep = client.get(&ep_key()).await.unwrap().unwrap();
+        let ports = ep["subsets"][0]["ports"].as_array().unwrap();
+        assert_eq!(
+            ports.len(),
+            1,
+            "unrelated pod ghost port must not leak: {ports:?}"
+        );
+        assert_eq!(ports[0]["name"], json!("http"));
+        assert_eq!(ports[0]["port"], json!(8080));
     }
 }

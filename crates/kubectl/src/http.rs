@@ -16,13 +16,13 @@
 //! One connection per request (`Connection: close`): the poll loop is 4 qps
 //! at most, so connection churn is irrelevant and the code stays trivial.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
+#[cfg(test)]
+use crate::http_pool::{chunked_complete_end, parse_framing, status_has_no_body};
+use crate::http_pool::{read_framed, write_request, TransportPool};
 use crate::kubeconfig::{Kubeconfig, Resolved};
 
 /// Connect timeout — a refused/unroutable server must fail fast (2s).
@@ -45,6 +45,8 @@ pub(crate) struct HttpClient {
     /// from the kubeconfig; sent over http and https alike (the h2c
     /// posture is trusted-loopback by construction, Q47 default).
     token: Option<String>,
+    /// Pre-compiled TLS connector + bounded Keep-Alive connection pool.
+    pool: TransportPool,
 }
 
 impl HttpClient {
@@ -82,6 +84,7 @@ impl HttpClient {
             port,
             tls_ca_pem: None,
             token: None,
+            pool: TransportPool::plain(),
         })
     }
 
@@ -113,11 +116,13 @@ impl HttpClient {
                         .map_err(|e| format!("read certificate-authority {ca_path}: {e}"))?;
                     let (host, port) = split_host_port(rest, 443)
                         .map_err(|e| format!("{e} (kubeconfig server)"))?;
+                    let pool = TransportPool::with_tls(&pem, &host)?;
                     Ok(HttpClient {
                         host,
                         port,
                         tls_ca_pem: Some(pem),
                         token: k.token.clone(),
+                        pool,
                     })
                 } else {
                     let mut c = Self::parse(url)?;
@@ -165,9 +170,8 @@ impl HttpClient {
         ))
     }
 
-    /// The one-and-only request engine (one `Connection: close` session):
-    /// a plain TCP stream, or a rustls stream when the kubeconfig armed
-    /// https (Q47). The request/response exchange itself is identical.
+    /// Pooled HTTP/1.1 Keep-Alive exchange with pre-compiled TLS and RFC 9112
+    /// single retry when an idle pooled socket closed server-side.
     async fn exchange(
         &self,
         method: &str,
@@ -175,123 +179,88 @@ impl HttpClient {
         content_type: Option<&str>,
         body: Option<&str>,
     ) -> Result<Vec<u8>, String> {
-        match &self.tls_ca_pem {
-            Some(pem) => {
-                let stream = tls_connect(pem, &self.host, self.port).await?;
-                self.exchange_over(stream, method, path, content_type, body)
-                    .await
-            }
-            None => {
-                let addr = (self.host.as_str(), self.port);
-                let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| format!("connection to {}:{} timed out", self.host, self.port))?
-                    .map_err(|e| {
-                        format!("connection to {}:{} failed: {e}", self.host, self.port)
-                    })?;
-                self.exchange_over(connect, method, path, content_type, body)
-                    .await
-            }
-        }
-    }
-
-    /// The wire exchange over an established stream (shared by the plain
-    /// and TLS branches).
-    async fn exchange_over<S>(
-        &self,
-        mut stream: S,
-        method: &str,
-        path: &str,
-        content_type: Option<&str>,
-        body: Option<&str>,
-    ) -> Result<Vec<u8>, String>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
-    {
-        let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
-            self.host
-        );
-        if let Some(tok) = &self.token {
-            request.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-        }
-        if let (Some(ct), Some(payload)) = (content_type, body) {
-            request.push_str(&format!(
-                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
-                payload.len()
-            ));
-        }
-        request.push_str("\r\n");
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| format!("write request failed: {e}"))?;
-        if let Some(payload) = body {
-            stream
-                .write_all(payload.as_bytes())
-                .await
-                .map_err(|e| format!("write request body failed: {e}"))?;
-        }
-        stream
-            .flush()
-            .await
-            .map_err(|e| format!("flush failed: {e}"))?;
-
-        // Read until EOF, or as soon as Content-Length says we are complete
-        // (chunked / length-less bodies still wait for the server close).
-        let mut raw: Vec<u8> = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 8192];
-        loop {
-            if let Some(needed) = complete_response_len(&raw) {
-                if raw.len() >= needed {
-                    break;
+        if let Some(mut pooled) = self.pool.take().await {
+            let wrote = write_request(
+                &mut pooled,
+                &self.host,
+                self.token.as_deref(),
+                method,
+                path,
+                content_type,
+                body,
+            )
+            .await;
+            if wrote.is_ok() {
+                if let Ok(outcome) =
+                    read_framed(&mut pooled, method, READ_TIMEOUT, MAX_RESPONSE_BYTES).await
+                {
+                    if !outcome.early_eof {
+                        if outcome.reusable {
+                            self.pool.put(pooled).await;
+                        }
+                        return Ok(outcome.raw);
+                    }
                 }
             }
-            let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk))
-                .await
-                .map_err(|_| "timed out reading response".to_string())?
-                .map_err(|e| format!("read response failed: {e}"))?;
-            if n == 0 {
-                break; // EOF (we asked for Connection: close)
-            }
-            raw.extend_from_slice(&chunk[..n]);
-            if raw.len() > MAX_RESPONSE_BYTES {
-                return Err("response exceeds 32 MiB limit".to_string());
-            }
         }
-        Ok(raw)
+        let mut stream = self
+            .pool
+            .dial(&self.host, self.port, CONNECT_TIMEOUT)
+            .await?;
+        write_request(
+            &mut stream,
+            &self.host,
+            self.token.as_deref(),
+            method,
+            path,
+            content_type,
+            body,
+        )
+        .await?;
+        let outcome = read_framed(&mut stream, method, READ_TIMEOUT, MAX_RESPONSE_BYTES).await?;
+        if outcome.reusable {
+            self.pool.put(stream).await;
+        }
+        Ok(outcome.raw)
     }
 
     /// GET `path`, return `(status_code, json_body)` (thin wrapper, Q21).
     pub(crate) async fn get_json(&self, path: &str) -> Result<(u16, Value), String> {
         self.request_json("GET", path, None, None).await
     }
+
+    /// Open a streaming Kubernetes `?watch=1` connection sharing this client's
+    /// TLS configuration and Bearer token, bounded by `deadline`.
+    pub(crate) async fn open_watch(
+        &self,
+        path: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<crate::http_watch::WatchOpen, crate::http_watch::WatchOpenError> {
+        crate::http_watch::open_watch(
+            &self.pool,
+            &self.host,
+            self.port,
+            self.token.as_deref(),
+            path,
+            deadline,
+        )
+        .await
+    }
 }
 
 /// If the buffered bytes carry a determinable total length
 /// (headers + Content-Length body), return it. `None` = need more bytes or
 /// must wait for EOF (chunked / no length).
+#[cfg(test)]
 fn complete_response_len(raw: &[u8]) -> Option<usize> {
-    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let headers = std::str::from_utf8(&raw[..hdr_end]).ok()?;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in headers.split("\r\n").skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if name == "content-length" {
-            content_length = value.parse::<usize>().ok();
-        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        }
+    let f = parse_framing(raw)?;
+    if status_has_no_body(f.status) {
+        return Some(f.hdr_end);
     }
-    if chunked {
-        return None;
+    if f.chunked {
+        return chunked_complete_end(&raw[f.hdr_end..]).map(|end| f.hdr_end + end);
     }
-    content_length.map(|n| hdr_end + n)
+    f.content_length.and_then(|n| f.hdr_end.checked_add(n))
 }
 
 /// One parsed HTTP response with framing applied (headers only in this
@@ -335,7 +304,7 @@ fn parse_raw(raw: &[u8]) -> Result<RawParts, String> {
         let value = value.trim();
         match name.as_str() {
             "content-length" => content_length = value.parse::<usize>().ok(),
-            "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "transfer-encoding" => chunked |= value.to_ascii_lowercase().contains("chunked"),
             "content-type" => content_type = value.to_ascii_lowercase(),
             _ => {}
         }
@@ -429,42 +398,6 @@ fn split_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), S
 /// bundle; rustls + ring, TLS 1.2/1.3, no client cert (the bearer token
 /// is the credential). One handshake per request — same profile as the
 /// plain transport (Connection: close).
-async fn tls_connect(
-    ca_pem: &[u8],
-    host: &str,
-    port: u16,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    let certs: Vec<_> = rustls_pemfile::certs(&mut &ca_pem[..])
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("parse CA PEM: {e}"))?;
-    roots.add_parsable_certificates(certs);
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("tls protocol versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-
-    let addr = (host, port);
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connection to {host}:{port} timed out"))?
-        .map_err(|e| format!("connection to {host}:{port} failed: {e}"))?;
-
-    // SNI: DNS name when possible, else a literal IP (rustls accepts both).
-    let server_name = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
-        Err(_) => rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|_| format!("tls server name {host:?} is not a valid DNS name"))?,
-    };
-    connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("tls handshake with {host}:{port} failed: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +475,27 @@ mod tests {
         // Chunked: length not determinable -> None (wait for EOF).
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"";
         assert_eq!(complete_response_len(chunked), None);
+    }
+
+    #[test]
+    fn complete_response_len_handles_204_304_1xx_and_complete_chunked() {
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(complete_response_len(no_content), Some(no_content.len()));
+        let not_mod = b"HTTP/1.1 304 Not Modified\r\n\r\n";
+        assert_eq!(complete_response_len(not_mod), Some(not_mod.len()));
+        let complete_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(
+            complete_response_len(complete_chunk),
+            Some(complete_chunk.len())
+        );
+    }
+
+    #[test]
+    fn parse_raw_preserves_chunked_across_multiple_transfer_encoding_headers() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        let (code, v) = parse_response(raw).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(v, serde_json::json!({"a": 1}));
     }
 }

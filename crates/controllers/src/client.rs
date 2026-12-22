@@ -16,6 +16,68 @@ use storage::{Key, KeyPrefix, StorageBackend, StoredEntry, Watch};
 
 use crate::error::ControllerError;
 
+/// Zero-copy read view returned by [`Client::list_shared_entries`].
+///
+/// On [`StorageClient`] this borrows `Arc<StoredEntry>` directly from the
+/// storage cache with zero `serde_json::Value::clone()` and zero string
+/// formatting of `metadata.resourceVersion`; mock `Client` doubles inherit the
+/// default `list()` fallback via [`SharedEntry::Owned`].
+pub enum SharedEntry {
+    Stored {
+        entry: Arc<StoredEntry>,
+        is_grouped: bool,
+    },
+    Owned(Value),
+}
+
+impl SharedEntry {
+    pub fn value(&self) -> &Value {
+        match self {
+            Self::Stored { entry, .. } => &entry.value,
+            Self::Owned(v) => v,
+        }
+    }
+
+    /// Namespace projected from the storage key path first (matching
+    /// `StorageClient::project_ref`), falling back to `metadata.namespace`.
+    pub fn namespace(&self) -> Option<&str> {
+        match self {
+            Self::Stored { entry, is_grouped } => namespace_slice_of_path(&entry.key, *is_grouped)
+                .or_else(|| crate::object::namespace(&entry.value)),
+            Self::Owned(v) => crate::object::namespace(v),
+        }
+    }
+
+    /// Authoritative CAS revision (`entry.mod_revision` directly on `Stored`,
+    /// or `metadata.resourceVersion` on `Owned` so fail-closed missing-RV
+    /// checks stay intact for test doubles).
+    pub fn resource_version(&self) -> Option<u64> {
+        match self {
+            Self::Stored { entry, .. } => Some(entry.mod_revision),
+            Self::Owned(v) => crate::object::resource_version(v),
+        }
+    }
+}
+
+/// Zero-allocation namespace slice extraction for `/registry/[g/]r/[ns/]name`.
+pub(crate) fn namespace_slice_of_path(path: &str, is_grouped: bool) -> Option<&str> {
+    let mut it = path
+        .strip_prefix("/registry/")
+        .unwrap_or(path)
+        .split('/')
+        .filter(|s| !s.is_empty());
+    if is_grouped {
+        it.next()?;
+    }
+    let _resource = it.next()?;
+    let ns = it.next()?;
+    let _name = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some(ns)
+}
+
 /// Read/write/watch surface consumed by informers and reconcilers.
 #[async_trait]
 pub trait Client: Send + Sync {
@@ -68,6 +130,30 @@ pub trait Client: Send + Sync {
     async fn current_revision(&self) -> Result<Option<u64>, ControllerError> {
         Ok(None)
     }
+
+    /// Atomic LIST + snapshot cluster revision (closes the LIST -> WATCH gap
+    /// without a separate `current_revision()` call when the backend supports it).
+    async fn list_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<Value>, Option<u64>), ControllerError> {
+        let rev = self.current_revision().await?;
+        let items = self.list(prefix).await?;
+        Ok((items, rev))
+    }
+
+    /// Zero-copy read-only LIST for scanners such as `gc::sweep` (09-3, B39).
+    async fn list_shared_entries(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<Vec<SharedEntry>, ControllerError> {
+        Ok(self
+            .list(prefix)
+            .await?
+            .into_iter()
+            .map(SharedEntry::Owned)
+            .collect())
+    }
 }
 
 /// In-process client over a shared storage backend (Q19).
@@ -85,6 +171,15 @@ impl StorageClient {
     /// `mod_revision`, namespace from the key path.
     fn project(entry: StoredEntry, namespace: Option<String>) -> Value {
         let mut v = entry.value;
+        set_resource_version(&mut v, entry.mod_revision);
+        if let Some(ns) = namespace {
+            set_namespace(&mut v, &ns);
+        }
+        v
+    }
+
+    fn project_ref(entry: &StoredEntry, namespace: Option<String>) -> Value {
+        let mut v = entry.value.clone();
         set_resource_version(&mut v, entry.mod_revision);
         if let Some(ns) = namespace {
             set_namespace(&mut v, &ns);
@@ -143,15 +238,42 @@ pub(crate) fn set_namespace(value: &mut Value, namespace: &str) {
 
 #[async_trait]
 impl Client for StorageClient {
+    async fn list_shared_entries(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<Vec<SharedEntry>, ControllerError> {
+        let entries = self.store.list_shared_unordered(prefix).await?;
+        let is_grouped = !prefix.group.is_empty();
+        Ok(entries
+            .into_iter()
+            .map(|entry| SharedEntry::Stored { entry, is_grouped })
+            .collect())
+    }
+
     async fn list(&self, prefix: &KeyPrefix) -> Result<Vec<Value>, ControllerError> {
-        let entries = self.store.list(prefix).await?;
+        let (entries, _) = self.store.list_shared_with_revision(prefix).await?;
         Ok(entries
             .into_iter()
             .map(|e| {
                 let ns = namespace_of_path(&e.key, &prefix.group);
-                StorageClient::project(e, ns)
+                StorageClient::project_ref(&e, ns)
             })
             .collect())
+    }
+
+    async fn list_with_revision(
+        &self,
+        prefix: &KeyPrefix,
+    ) -> Result<(Vec<Value>, Option<u64>), ControllerError> {
+        let (entries, rev) = self.store.list_shared_with_revision(prefix).await?;
+        let items = entries
+            .into_iter()
+            .map(|e| {
+                let ns = namespace_of_path(&e.key, &prefix.group);
+                StorageClient::project_ref(&e, ns)
+            })
+            .collect();
+        Ok((items, Some(rev)))
     }
 
     async fn get(&self, key: &Key) -> Result<Option<Value>, ControllerError> {

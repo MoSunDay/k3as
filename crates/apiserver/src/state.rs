@@ -37,6 +37,10 @@ pub(crate) struct AppState {
     /// name. Always present (default-on like the embedded registry);
     /// `kubelet_hop` falls back to it only after a DIRECT connect failure.
     pub(crate) tunnels: std::sync::Arc<crate::tunnel_registry::TunnelRegistry>,
+    pub(crate) rbac_cache: Arc<crate::authz_cache::RbacCache>,
+    pub(crate) wire_cache: Arc<crate::wire_cache::WireJsonCache>,
+    pub(crate) collection_index: Arc<crate::collection_index::CollectionIndex>,
+    pub(crate) service_alloc: Arc<crate::service_alloc::ServiceAllocCache>,
 }
 
 /// A resource resolved from the schema for one REST request.

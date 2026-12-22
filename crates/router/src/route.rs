@@ -42,7 +42,7 @@ pub enum PortRef {
 }
 
 /// How a rule's host header is matched.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostMatcher {
     /// Match any host (an empty Ingress `host`).
     Any,
@@ -64,24 +64,23 @@ impl HostMatcher {
         }
     }
 
-    /// True if `req_host` (port-stripped) satisfies this matcher.
+    /// True if `req_host` (port-stripped) satisfies this matcher (zero-alloc ASCII).
     pub fn matches(&self, req_host: &str) -> bool {
-        let host = host_without_port(req_host).to_ascii_lowercase();
         match self {
             HostMatcher::Any => true,
-            HostMatcher::Exact(h) => host == *h,
+            HostMatcher::Exact(h) => host_without_port(req_host).eq_ignore_ascii_case(h),
             // K8s: `*.foo.com` matches a single extra label, so `bar.foo.com`
             // matches but `a.b.foo.com` and `foo.com` do not.
             HostMatcher::Wildcard(suffix) => {
-                // `*.example.com` matches exactly one extra label: the char
-                // before the suffix is '.', and the single label before it
-                // contains no further dots (so `a.example.com` matches but
-                // `a.b.example.com` does not).
-                if !host.ends_with(suffix) || host.len() <= suffix.len() {
+                let host = host_without_port(req_host);
+                if host.len() <= suffix.len() {
                     return false;
                 }
                 let sep = host.len() - suffix.len() - 1;
                 if host.as_bytes()[sep] != b'.' {
+                    return false;
+                }
+                if !host[sep + 1..].eq_ignore_ascii_case(suffix) {
                     return false;
                 }
                 let label = &host[..sep];
@@ -100,7 +99,7 @@ impl HostMatcher {
 }
 
 /// How a rule's path is matched.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PathMatcher {
     /// Element-wise prefix (K8s `Prefix`): `/foo` matches `/foo` and
     /// `/foo/bar` but **not** `/foobar`.

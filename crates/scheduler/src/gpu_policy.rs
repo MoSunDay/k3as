@@ -11,7 +11,7 @@ use serde_json::Value;
 
 pub use crate::gpu_score::{GpuScoringStrategy, GpuTopologyScore};
 use crate::plugin::{NodeInfo, Snapshot, Verdict};
-use crate::resources::{self, escape_pointer_token, parse_quantity};
+use crate::resources;
 
 /// Managed Node labels published by kubelet GPU discovery (TODO 02-1).
 pub const GPU_LABEL_PRODUCT: &str = "gpu.init-pro.io/product";
@@ -133,16 +133,70 @@ pub fn workload_gpu_request(workload: &Value, resource: &str) -> f64 {
             return 1.0;
         }
     }
-    let key = escape_pointer_token(resource);
-    workload
-        .pointer(&format!("/spec/resources/requests/{key}"))
-        .and_then(Value::as_str)
-        .and_then(parse_quantity)
-        .unwrap_or(0.0)
+    0.0
+}
+
+/// Fast zero-allocation pre-check: returns `false` when a workload clearly has
+/// no GPU resource requests, no `spec.gpu`, is not an `Llm`, and carries no
+/// `gpu.init-pro.io/*` annotations (the common case for CPU pods).
+fn has_any_gpu_hint(workload: &Value) -> bool {
+    if workload.get("kind").and_then(Value::as_str) == Some("Llm") {
+        return true;
+    }
+    if let Some(spec) = workload.get("spec") {
+        if spec.get("gpu").is_some() || spec.get("gpuCount").is_some() {
+            return true;
+        }
+        for field in ["containers", "initContainers"] {
+            if let Some(list) = spec.get(field).and_then(Value::as_array) {
+                for c in list {
+                    if let Some(rm) = c
+                        .get("resources")
+                        .and_then(|r| r.get("requests"))
+                        .and_then(Value::as_object)
+                    {
+                        for res in common::gpu::GPU_RESOURCES {
+                            if rm.contains_key(res) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rm) = spec
+            .get("resources")
+            .and_then(|r| r.get("requests"))
+            .and_then(Value::as_object)
+        {
+            for res in common::gpu::GPU_RESOURCES {
+                if rm.contains_key(res) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(anns) = workload
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_object)
+    {
+        if anns.contains_key(ANN_MIN_VRAM_MIB)
+            || anns.contains_key(ANN_MIN_VRAM_GIB)
+            || anns.contains_key(ANN_COMPUTE_ARCH)
+            || anns.contains_key(ANN_GPU_PRODUCT)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract full GPU requirements from a `Pod` or `Llm` JSON object (pure).
 pub fn extract_gpu_requirements(workload: &Value) -> GpuRequirements {
+    if !has_any_gpu_hint(workload) {
+        return GpuRequirements::default();
+    }
     let mut req = GpuRequirements {
         resource: common::gpu::GPU_RESOURCE_NVIDIA.to_string(),
         ..Default::default()

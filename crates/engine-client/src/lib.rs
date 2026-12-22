@@ -108,6 +108,8 @@ pub enum StreamEvent {
     },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    ExecStdout(Vec<u8>),
+    ExecStderr(Vec<u8>),
     Exited {
         code: i32,
     },
@@ -187,6 +189,8 @@ impl RunStream {
         match frame.kind {
             FrameKind::Stdout => Ok(Some(StreamEvent::Stdout(frame.payload))),
             FrameKind::Stderr => Ok(Some(StreamEvent::Stderr(frame.payload))),
+            FrameKind::ExecStdout => Ok(Some(StreamEvent::ExecStdout(frame.payload))),
+            FrameKind::ExecStderr => Ok(Some(StreamEvent::ExecStderr(frame.payload))),
             FrameKind::Json => {
                 let event: Event = decode_json(&frame.payload)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

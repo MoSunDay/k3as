@@ -76,6 +76,10 @@ pub fn api_app_full(
         service_cidr: crate::service_ip::ServiceCidr::default(),
         // T4.5 (Q65): default-on reverse relay tunnel registry.
         tunnels: crate::tunnel_registry::TunnelRegistry::new_shared(),
+        rbac_cache: crate::authz_cache::RbacCache::new_shared(),
+        wire_cache: crate::wire_cache::WireJsonCache::new_shared(),
+        collection_index: crate::collection_index::CollectionIndex::new_shared(),
+        service_alloc: crate::service_alloc::ServiceAllocCache::new_shared(),
     };
     router(state)
 }

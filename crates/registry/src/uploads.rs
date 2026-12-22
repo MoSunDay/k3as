@@ -15,8 +15,9 @@ use std::path::Path;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt as _;
 
@@ -97,11 +98,27 @@ async fn append_body(body: Body, path: &Path) -> io::Result<u64> {
 }
 
 async fn append_body_with_limit(body: Body, path: &Path, limit: u64) -> io::Result<u64> {
-    match append_chunks_with_limit(body, path, limit).await {
-        Ok(n) => Ok(n),
+    append_and_hash_with_limit(body, path, limit, false)
+        .await
+        .map(|(n, _)| n)
+}
+
+/// Stream body to `path` while computing SHA-256 in a single pass when the
+/// staging file starts empty (`existing == 0`), eliminating the second full
+/// disk read on monolithic `POST ?digest=` and single-shot `PUT ?digest=`.
+async fn append_and_hash_body(body: Body, path: &Path) -> io::Result<(u64, Option<String>)> {
+    append_and_hash_with_limit(body, path, MAX_BLOB_UPLOAD_BYTES, true).await
+}
+
+async fn append_and_hash_with_limit(
+    body: Body,
+    path: &Path,
+    limit: u64,
+    want_hash: bool,
+) -> io::Result<(u64, Option<String>)> {
+    match append_chunks_with_limit(body, path, limit, want_hash).await {
+        Ok(res) => Ok(res),
         Err(e) => {
-            // Best-effort: the IO error is the one worth reporting, a
-            // failed unlink only delays reclamation to the next sweep.
             if let Err(cleanup) = tokio::fs::remove_file(path).await {
                 tracing::debug!(
                     target: "init-pro",
@@ -116,14 +133,20 @@ async fn append_body_with_limit(body: Body, path: &Path, limit: u64) -> io::Resu
 }
 
 /// The append itself: open (create) the staging file, stream the body up to
-/// `limit` total staged bytes, flush. Every error path is the caller's cue to unlink.
-async fn append_chunks_with_limit(body: Body, path: &Path, limit: u64) -> io::Result<u64> {
+/// `limit` total staged bytes, optionally hashing in-flight when `existing == 0`.
+async fn append_chunks_with_limit(
+    body: Body,
+    path: &Path,
+    limit: u64,
+    want_hash: bool,
+) -> io::Result<(u64, Option<String>)> {
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .await?;
     let existing = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let mut hasher = (want_hash && existing == 0).then(Sha256::new);
     let mut stream = body.into_data_stream();
     let mut n = 0u64;
     while let Some(chunk) = stream.next().await {
@@ -137,17 +160,45 @@ async fn append_chunks_with_limit(body: Body, path: &Path, limit: u64) -> io::Re
                 format!("blob upload exceeds {limit} byte limit"),
             ));
         }
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
         file.write_all(&chunk).await?;
         n += chunk.len() as u64;
     }
     file.flush().await?;
-    Ok(n)
+    let digest = hasher.map(|h| format!("sha256:{:x}", h.finalize()));
+    Ok((n, digest))
 }
 
 fn range_start(v: &str) -> Option<u64> {
-    let first = v.split('/').next()?;
-    let (a, _) = first.split_once('-')?;
-    a.parse().ok()
+    let first = v.trim().split('/').next()?;
+    let (a, b) = first.split_once('-')?;
+    let start: u64 = a.parse().ok()?;
+    let end: u64 = b.parse().ok()?;
+    (end >= start).then_some(start)
+}
+
+/// Fail closed with `416 RANGE_INVALID` whenever `Content-Range` is present
+/// but malformed, non-UTF-8, or misaligned with `cur` (Bug B41).
+fn check_content_range(headers: &HeaderMap, cur: u64) -> Option<Response> {
+    let raw = headers.get("content-range")?;
+    let parsed = raw.to_str().ok().and_then(range_start);
+    match parsed {
+        Some(start) if start == cur => None,
+        Some(start) => Some(respond(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            &[("Range", format!("0-{}", cur.saturating_sub(1)))],
+            format!(
+                "{{\"errors\":[{{\"code\":\"RANGE_INVALID\",\"message\":\"offset {start} does not match current {cur}\"}}]}}"
+            ),
+        )),
+        None => Some(respond(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            &[("Range", format!("0-{}", cur.saturating_sub(1)))],
+            "{\"errors\":[{\"code\":\"RANGE_INVALID\",\"message\":\"malformed Content-Range header\"}]}",
+        )),
+    }
 }
 
 /// POST `/v2/<name>/blobs/uploads/` — start a session, mount, or
@@ -190,22 +241,29 @@ pub(crate) async fn create(st: &RegState, repo: &str, query: Option<&str>, body:
         }
         let uuid = new_uuid();
         let staged = store::upload_file(&st.root, &uuid);
-        if let Err(e) = append_body(body, &staged).await {
-            if e.kind() == io::ErrorKind::FileTooLarge {
+        let streamed_hash = match append_and_hash_body(body, &staged).await {
+            Ok((_, h)) => h,
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
                 return v2_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "SIZE_INVALID",
                     "blob upload exceeds maximum allowed size",
                 );
             }
-            tracing::warn!(target: "init-pro", error = %e, "registry: monolithic upload failed");
-            return v2_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "upload staging failed",
-            );
-        }
-        return match store::hash_file(&staged).await {
+            Err(e) => {
+                tracing::warn!(target: "init-pro", error = %e, "registry: monolithic upload failed");
+                return v2_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "UNKNOWN",
+                    "upload staging failed",
+                );
+            }
+        };
+        let actual_res = match streamed_hash {
+            Some(h) => Ok(h),
+            None => store::hash_file(&staged).await,
+        };
+        return match actual_res {
             Ok(actual) if actual == *digest => {
                 match store::commit_blob(&st.root, &staged, digest).await {
                     Ok(()) => respond(
@@ -281,19 +339,8 @@ pub(crate) async fn patch(st: &RegState, repo: &str, uuid: &str, req: Request) -
             "upload session not found",
         );
     };
-    if let Some(start) = parts
-        .headers
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(range_start)
-    {
-        if start != cur {
-            return respond(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                &[("Range", format!("0-{}", cur.saturating_sub(1)))],
-                format!("{{\"errors\":[{{\"code\":\"RANGE_INVALID\",\"message\":\"offset {start} does not match current {cur}\"}}]}}"),
-            );
-        }
+    if let Some(resp) = check_content_range(&parts.headers, cur) {
+        return resp;
     }
     let staged = store::upload_file(&st.root, uuid);
     match append_body(body, &staged).await {
@@ -363,37 +410,33 @@ pub(crate) async fn finish(
             "upload session not found",
         );
     };
-    if let Some(start) = parts
-        .headers
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(range_start)
-    {
-        if start != cur {
-            return v2_error(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                "RANGE_INVALID",
-                "offset does not match current",
-            );
-        }
+    if let Some(resp) = check_content_range(&parts.headers, cur) {
+        return resp;
     }
     let staged = store::upload_file(&st.root, uuid);
-    if let Err(e) = append_body(body, &staged).await {
-        if e.kind() == io::ErrorKind::FileTooLarge {
+    let streamed_hash = match append_and_hash_body(body, &staged).await {
+        Ok((_, h)) => h,
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
             return v2_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "SIZE_INVALID",
                 "blob upload exceeds maximum allowed size",
             );
         }
-        tracing::warn!(target: "init-pro", error = %e, "registry: upload finalize append failed");
-        return v2_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            "upload append failed",
-        );
-    }
-    match store::hash_file(&staged).await {
+        Err(e) => {
+            tracing::warn!(target: "init-pro", error = %e, "registry: upload finalize append failed");
+            return v2_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                "upload append failed",
+            );
+        }
+    };
+    let actual_res = match streamed_hash {
+        Some(h) => Ok(h),
+        None => store::hash_file(&staged).await,
+    };
+    match actual_res {
         Ok(actual) if actual == *digest => {
             match store::commit_blob(&st.root, &staged, digest).await {
                 Ok(()) => respond(
@@ -529,5 +572,41 @@ mod tests {
         assert_ne!(a, b);
         assert!(valid_uuid(&a) && valid_uuid(&b));
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn malformed_content_range_returns_416_fail_closed() {
+        assert_eq!(range_start("100-50"), None);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-range", "garbage".parse().unwrap());
+        let resp = check_content_range(&hdrs, 0).expect("malformed range must fail");
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        hdrs.insert("content-range", "10-5".parse().unwrap());
+        let resp2 = check_content_range(&hdrs, 10).expect("inverted range must fail");
+        assert_eq!(resp2.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        hdrs.insert("content-range", "10-20".parse().unwrap());
+        assert!(check_content_range(&hdrs, 10).is_none());
+    }
+
+    #[tokio::test]
+    async fn single_pass_append_and_hash_matches_file_hash() {
+        let dir = scratch("single-pass-hash").await;
+        let staged = dir.join("blob-1");
+        let payload = b"single-pass-streaming-digest-payload";
+        let (n, streamed) = append_and_hash_body(Body::from(&payload[..]), &staged)
+            .await
+            .unwrap();
+        assert_eq!(n, payload.len() as u64);
+        let expected = store::hash_file(&staged).await.unwrap();
+        assert_eq!(streamed.as_deref(), Some(expected.as_str()));
+
+        let (n2, streamed2) = append_and_hash_body(Body::from(&b"-tail"[..]), &staged)
+            .await
+            .unwrap();
+        assert_eq!(n2, 5);
+        assert_eq!(streamed2, None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

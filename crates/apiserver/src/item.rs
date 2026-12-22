@@ -39,7 +39,8 @@
 //! object must pass the identity fence (`require_final_identity`, `422`)
 //! and `admit` again before the CAS write.
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::Value;
@@ -68,11 +69,17 @@ pub(crate) async fn do_get(st: &AppState, loc: &Loc, name: &str) -> Response {
         return ApiError::NotFoundResource.into_response();
     }
     let key = item_key(loc, &res, name);
-    match st.store.get(&key).await {
+    match st.store.get_shared(&key).await {
         Ok(Some(entry)) => {
-            let mut v = entry.value;
-            set_resource_version(&mut v, entry.mod_revision);
-            (StatusCode::OK, Json(v)).into_response()
+            let bytes = st.wire_cache.get_or_render(&entry);
+            match axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes))
+            {
+                Ok(r) => r,
+                Err(e) => ApiError::Internal(e.to_string()).into_response(),
+            }
         }
         Ok(None) => ApiError::NotFound {
             kind: res.kind,
@@ -274,7 +281,7 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
     // the write: a set clusterIP/nodePort is immutable (change or drop ->
     // 422), otherwise the create-path judgment (validate-or-allocate) runs.
     if res.kind == "Service" {
-        if let Err(service::ServiceError::Invalid(message)) = service_ip::validate_on_write(
+        if let Err(err) = service_ip::validate_on_write(
             &st.store,
             &key,
             Some(&stored.value),
@@ -283,11 +290,7 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
         )
         .await
         {
-            return ApiError::Invalid {
-                kind: res.kind.clone(),
-                message,
-            }
-            .into_response();
+            return service::error_response(err, &res.kind);
         }
     }
     // Third-round review (P2): admission runs again on the FINAL body (after
@@ -467,21 +470,16 @@ pub(crate) async fn do_patch(
                 // clusterIP/nodePort is immutable (change or drop -> 422),
                 // otherwise the create-path judgment (validate-or-allocate) runs.
                 if res.kind == "Service" {
-                    if let Err(service::ServiceError::Invalid(message)) =
-                        service_ip::validate_on_write(
-                            &st.store,
-                            key,
-                            Some(&current.value),
-                            &mut merged,
-                            &st.service_cidr,
-                        )
-                        .await
+                    if let Err(err) = service_ip::validate_on_write(
+                        &st.store,
+                        key,
+                        Some(&current.value),
+                        &mut merged,
+                        &st.service_cidr,
+                    )
+                    .await
                     {
-                        return Err(ApiError::Invalid {
-                            kind: res.kind.clone(),
-                            message,
-                        }
-                        .into_response());
+                        return Err(service::error_response(err, &res.kind));
                     }
                 }
                 Ok(merged)

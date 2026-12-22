@@ -21,6 +21,10 @@ pub enum FrameKind {
     Stdout = 2,
     Stderr = 3,
     Stdin = 4,
+    /// Tagged exec-process stdout (isolates exec output from container logs).
+    ExecStdout = 5,
+    /// Tagged exec-process stderr (isolates exec output from container logs).
+    ExecStderr = 6,
 }
 
 impl FrameKind {
@@ -34,6 +38,8 @@ impl FrameKind {
             2 => Some(Self::Stdout),
             3 => Some(Self::Stderr),
             4 => Some(Self::Stdin),
+            5 => Some(Self::ExecStdout),
+            6 => Some(Self::ExecStderr),
             _ => None,
         }
     }
@@ -189,6 +195,12 @@ pub struct ContainerSpec {
     /// (T4.12, Q50). None keeps stdout/stderr on the socket only.
     #[serde(default)]
     pub log_path: Option<String>,
+    /// When `false`, container stdout/stderr are written only to `log_path`
+    /// and not echoed as socket frames (eliminates wasted IPC copy when the
+    /// daemon reads CRI logs from disk). Defaults to `true` for legacy wire
+    /// parity and sandbox stderr streaming.
+    #[serde(default = "default_true")]
+    pub stream_stdio: bool,
     #[serde(default = "default_true")]
     pub no_new_privs: bool,
     /// Capability bounding-set mask applied by the engine child
@@ -226,6 +238,7 @@ impl ContainerSpec {
             host_root: false,
             pause: false,
             log_path: None,
+            stream_stdio: true,
             no_new_privs: true,
             caps: DEFAULT_CAPS,
             cgroup_name: None,
@@ -439,5 +452,24 @@ mod tests {
         bytes.push(FrameKind::Json.as_u8());
         bytes.extend_from_slice(b"abc");
         assert!(read_frame(&mut Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn exec_frame_kinds_and_stream_stdio_default_round_trip() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, FrameKind::ExecStdout, b"exec-out").unwrap();
+        write_frame(&mut bytes, FrameKind::ExecStderr, b"exec-err").unwrap();
+        let mut cur = Cursor::new(bytes);
+        let f1 = read_frame(&mut cur).unwrap().unwrap();
+        let f2 = read_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(f1.kind, FrameKind::ExecStdout);
+        assert_eq!(f1.payload, b"exec-out");
+        assert_eq!(f2.kind, FrameKind::ExecStderr);
+        assert_eq!(f2.payload, b"exec-err");
+
+        let legacy = br#"{"id":"c1","rootfs":"/r","argv":["/bin/true"]}"#;
+        assert!(decode_json::<ContainerSpec>(legacy).unwrap().stream_stdio);
+        let muted = br#"{"id":"c1","rootfs":"/r","argv":["/bin/true"],"stream_stdio":false}"#;
+        assert!(!decode_json::<ContainerSpec>(muted).unwrap().stream_stdio);
     }
 }

@@ -40,6 +40,7 @@ mod clusterip_tests;
 mod endpoints;
 mod endpoints_watch;
 mod gate;
+pub mod gate_compiled;
 mod gateway;
 mod gateway_config;
 mod ingress;
@@ -48,10 +49,11 @@ mod ingress_watch;
 pub mod llm_external;
 pub mod llm_gateway;
 pub mod llm_http_watch;
+pub mod llm_plugins_config;
 pub mod llm_route;
+mod llm_scan;
 pub mod llm_watch;
 pub mod nodeport;
-pub mod llm_plugins_config;
 pub mod plugins;
 mod route;
 mod serve;
@@ -62,22 +64,24 @@ mod vip;
 
 pub use clusterip::{spawn as spawn_clusterip_plane, ClusterIpPlane};
 pub use endpoints::{
-    resolve_with_state, EndpointsResolver, EndpointsView, ResolverState, ServiceView, SvcPort,
-    TargetPort,
+    parse_endpoints, parse_service, resolve_with_state, EndpointsResolver, EndpointsView,
+    ResolverState, ServiceView, SvcPort, TargetPort,
 };
 pub use endpoints_watch::{endpoints_prefix, services_prefix, supervise};
+pub use gate_compiled::{CompiledGateTable, CompiledRule, GateMatch};
 pub use gateway_config::{ingress_config_with_plugins, llm_gateway_config, llm_upstream_config};
 pub use ingress::compile_ingress;
 pub use ingress_watch::{ingresses_prefix, IngressMap};
-pub use llm_gateway::{spawn_llm_gateway, LlmGatewayHandle};
-pub use llm_http_watch::supervise_llm_http;
-pub use llm_watch::{llms_prefix, supervise_llm_storage, LlmRouteTable};
-pub use nodeport::{spawn as spawn_nodeport_plane, NodePortConfig, NodePortPlane};
 pub use llm_external::{load_and_probe_external_peers, ExternalLlmPeer};
+pub use llm_gateway::{spawn_llm_gateway, LlmGatewayHandle};
+pub use llm_http_watch::{supervise_llm_http, supervise_llm_http_with_host_peers};
+pub use llm_watch::{
+    llms_prefix, supervise_llm_storage, supervise_llm_storage_with_host_peers, LlmRouteTable,
+};
+pub use nodeport::{spawn as spawn_nodeport_plane, NodePortConfig, NodePortPlane};
 pub use plugins::{
-    KvSchedulerConfig, LlmAuthConfig, LlmPluginStackConfig, RouterPluginsSpec,
-    ALLOWED_PLUGINS, PLUGIN_LLM_AUTH, PLUGIN_LLM_MONITOR, PLUGIN_LLM_TOKEN_METER,
-    PLUGIN_VLLM_KV_SCHEDULER,
+    KvSchedulerConfig, LlmAuthConfig, LlmPluginStackConfig, RouterPluginsSpec, ALLOWED_PLUGINS,
+    PLUGIN_LLM_AUTH, PLUGIN_LLM_MONITOR, PLUGIN_LLM_TOKEN_METER, PLUGIN_VLLM_KV_SCHEDULER,
 };
 pub use route::{HostMatcher, PathMatcher, PortRef, RouteRule, RouteTable, UpstreamRef};
 pub use split::{endpoint_weights, plan_for, PeerWeight, SplitBackendView, SplitView};

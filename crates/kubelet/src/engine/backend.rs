@@ -36,7 +36,6 @@ use runtime::{ContainerConfig, PodSandboxConfig};
 /// to 1..=600s; see [`EngineBackend::stop_grace`]).
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
-const STATE_POLL: Duration = Duration::from_millis(100);
 
 pub struct EngineBackend {
     engine_dir: PathBuf,
@@ -330,40 +329,38 @@ impl EngineBackend {
 
     async fn wait_state(&self, id: &str, want: &str, budget: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + budget;
+        let notify = self.registry.state_notify();
         loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.registry.state(id) {
                 Some((state, _)) if state != want => {}
                 _ => return true, // matched, or removed => settled
             }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !matches!(self.registry.state(id), Some((s, _)) if s != want);
             }
-            tokio::time::sleep(STATE_POLL).await;
         }
     }
 
-    /// Stop a pause engine: Signal(15) -> engine Exited+Bye and exits
-    /// (its own 10s grace); connect failures mean it is already gone.
+    /// Stop a sandbox: virtual host-net sandboxes (`Proc::Sandbox(None)`)
+    /// settle immediately with zero I/O; flannel isolated-netns pause engines
+    /// receive `Shutdown` (killing PID 1 inside the netns immediately instead
+    /// of sending SIGTERM which PID 1 ignores) and drop stdin before reap.
     async fn stop_sandbox_engine(&self, id: &str) {
-        let Some(socket) = self.registry.socket(id) else {
+        let Some(mut child) = self.registry.take_child(id) else {
+            self.registry.set_sandbox_notready(id);
             return;
         };
-        let signalled = match EngineClient::connect(&socket).await {
-            Ok(client) => tokio::time::timeout(STOP_GRACE, client.signal(id, 15))
-                .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false),
-            Err(_) => false,
-        };
-        if !signalled {
+        if let Some(socket) = self.registry.socket(id) {
             if let Ok(client) = EngineClient::connect(&socket).await {
                 let _ = tokio::time::timeout(STOP_GRACE, client.shutdown()).await;
             }
+            let _ = std::fs::remove_file(&socket);
         }
-        if let Some(child) = self.registry.take_child(id) {
-            let _ = launch::reap_offload(child, STOP_GRACE).await;
-        }
-        let _ = std::fs::remove_file(&socket);
+        drop(child.stdin.take());
+        let _ = launch::reap_offload(child, STOP_GRACE).await;
         self.registry.set_sandbox_notready(id);
     }
 
@@ -403,10 +400,10 @@ impl EngineBackend {
         id: &str,
         pending: &Pending,
     ) -> Result<engine_proto::ContainerSpec, String> {
-        let sandbox_netns = self
-            .registry
-            .netns_of(&pending.sandbox_id)
-            .ok_or_else(|| format!("sandbox {} is not ready", pending.sandbox_id))?;
+        if !self.registry.is_sandbox_ready(&pending.sandbox_id) {
+            return Err(format!("sandbox {} is not ready", pending.sandbox_id));
+        }
+        let sandbox_netns = self.registry.netns_of(&pending.sandbox_id);
         // T4.14 (Q55): the pod annotation may flip this container onto the
         // Q53 pull chain while the engine default stays host.
         let mode = self.mode_for(&pending.pcfg.annotations)?;
@@ -454,8 +451,7 @@ impl EngineBackend {
         };
         let resolve_named_user = named_user_lookup(&layer_dirs);
         let launch = spec::merge_launch(&pending.ccfg, img.as_ref(), Some(&resolve_named_user))?;
-        let mut es =
-            spec::container_spec(id, &rootfs, pending, Some(sandbox_netns), launch, false)?;
+        let mut es = spec::container_spec(id, &rootfs, pending, sandbox_netns, launch, false)?;
         // T4.13 M3 (Q53): the engine child mounts the overlay view over
         // `rootfs` before entering it; plain dirs keep `overlay: None`.
         es.overlay = overlay;
@@ -570,38 +566,46 @@ impl CriBackend for EngineBackend {
         let socket = self.socket_for(&id);
         let pod_netns =
             net::use_pod_netns(self.flannel_net.is_some(), host_direct, &cfg.annotations);
-        let child = launch::spawn_engine(&socket, true, !pod_netns)
-            .map_err(|e| format!("spawn pause engine: {e}"))?;
-        let child = launch::settle(child, &socket, "pause engine").await?;
-        let pause_pid = EngineClient::connect(&socket)
-            .await
-            .map_err(|e| format!("pause engine ping: {e}"))?
-            .ping_pid()
-            .await
-            .map_err(|e| format!("pause engine ping: {e}"))?
-            .ok_or_else(|| "pause engine answered without a pid".to_string())?;
-        let lease = if pod_netns {
+        let (proc, pid, netns, lease) = if pod_netns {
+            let child = launch::spawn_engine(&socket, true, false)
+                .map_err(|e| format!("spawn pause engine: {e}"))?;
+            let child = launch::settle(child, &socket, "pause engine").await?;
+            let pause_pid = EngineClient::connect(&socket)
+                .await
+                .map_err(|e| format!("pause engine ping: {e}"))?
+                .ping_pid()
+                .await
+                .map_err(|e| format!("pause engine ping: {e}"))?
+                .ok_or_else(|| "pause engine answered without a pid".to_string())?;
             let fnet = self.flannel_net.as_ref().expect("flannel_net checked");
-            match fnet.attach(&id, pause_pid).await {
-                Ok(l) => Some(l),
+            let l = match fnet.attach(&id, pause_pid).await {
+                Ok(l) => l,
                 Err(e) => {
                     let _ = launch::reap_offload(child, KILL_GRACE).await;
                     let _ = std::fs::remove_file(&socket);
                     return Err(format!("sandbox flannel net attach: {e}"));
                 }
-            }
+            };
+            (
+                Proc::Sandbox(Some(child)),
+                Some(pause_pid),
+                Some(format!("/proc/{pause_pid}/ns/net")),
+                Some(l),
+            )
         } else {
-            None
+            // Host-Direct & Host-Net virtual sandbox: zero pause fork+exec,
+            // zero UDS/log overhead; containers remain in the host netns.
+            (Proc::Sandbox(None), None, None, None)
         };
         let (name, namespace, uid, labels) = Self::sandbox_entry(cfg);
         self.registry.insert(Entry {
             id: id.clone(),
             socket,
-            proc: Proc::Sandbox(Some(child)),
+            proc,
             state: "SANDBOX_READY".into(),
             exit_code: None,
-            pid: Some(pause_pid),
-            netns: Some(format!("/proc/{pause_pid}/ns/net")),
+            pid,
+            netns,
             ip: lease.as_ref().map(|l| l.ip.clone()),
             veth: lease.map(|l| l.veth),
             name,
@@ -681,10 +685,13 @@ impl CriBackend for EngineBackend {
         let client = EngineClient::connect(&socket)
             .await
             .map_err(|e| wrap("engine connect", format!("connect engine: {e}")))?;
-        let stream = client
+        let mut stream = client
             .run(es)
             .await
             .map_err(|e| wrap("engine run", format!("engine refused run: {e}")))?;
+        let child = pump::wait_started(&self.registry, id, &socket, &mut stream, child, STOP_GRACE)
+            .await
+            .map_err(|e| wrap("engine run", format!("engine start failed: {e}")))?;
         let ctrl = pump::spawn_pump(self.registry.clone(), id.to_string(), socket, stream, child);
         self.registry.set_ctrl(id, ctrl);
         Ok(())

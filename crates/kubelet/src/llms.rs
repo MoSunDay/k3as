@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::agents::{cancel_slot, Killers, SlotGuard};
@@ -105,6 +105,7 @@ pub fn spawn_llm_runner(
     let active_fps: ActiveFingerprints = Arc::new(Mutex::new(BTreeMap::new()));
     let hotswap_senders: HotSwapSenders = Arc::new(Mutex::new(BTreeMap::new()));
     let backoffs: BackoffMap = Arc::new(Mutex::new(BTreeMap::new()));
+    let wake = Arc::new(Notify::new());
 
     tracing::info!(
         target: "init-pro",
@@ -121,6 +122,7 @@ pub fn spawn_llm_runner(
             killers.clone(),
             active_fps.clone(),
             hotswap_senders.clone(),
+            wake.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(llm_run_task(
@@ -133,6 +135,7 @@ pub fn spawn_llm_runner(
             active_fps,
             hotswap_senders,
             backoffs,
+            wake,
             shutdown,
         )),
     ]
@@ -147,6 +150,7 @@ async fn llm_watch_task(
     killers: Killers,
     active_fps: ActiveFingerprints,
     hotswap_senders: HotSwapSenders,
+    wake: Arc<Notify>,
     shutdown: infra::Shutdown,
 ) {
     let mut attempt: u32 = 0;
@@ -167,6 +171,7 @@ async fn llm_watch_task(
         {
             Ok(rv) => {
                 synced.store(true, Ordering::Release);
+                wake.notify_one();
                 attempt = 0;
                 rv
             }
@@ -213,7 +218,7 @@ async fn llm_watch_task(
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            apply_watch_event(
+            if apply_watch_event(
                 &ev,
                 &node_name,
                 &desired,
@@ -221,7 +226,10 @@ async fn llm_watch_task(
                 &active_fps,
                 &hotswap_senders,
             )
-            .await;
+            .await
+            {
+                wake.notify_one();
+            }
         }
     }
 }
@@ -282,20 +290,20 @@ async fn apply_watch_event(
     killers: &Killers,
     active_fps: &ActiveFingerprints,
     hotswap_senders: &HotSwapSenders,
-) {
+) -> bool {
     let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(obj) = ev.get("object") else {
-        return;
+        return false;
     };
     let Some(rec) = parse_llm_record(obj) else {
-        return;
+        return false;
     };
     let key = rec.key.clone();
     let should_keep = ty != "DELETED" && is_bound_to_node(&rec, node_name);
     let mut live_hotswap: Option<LlmHotSwapDesired> = None;
-    let cancel = if !should_keep {
-        desired.lock().await.remove(&key);
-        true
+    let (cancel, changed) = if !should_keep {
+        let removed = desired.lock().await.remove(&key).is_some();
+        (true, removed)
     } else {
         let needs_stop = rec.deleting || rec.teardown_hold_active || {
             let active = active_fps.lock().await;
@@ -308,13 +316,14 @@ async fn apply_watch_event(
             live_hotswap = Some(rec.hotswap.clone());
         }
         desired.lock().await.insert(key.clone(), rec);
-        needs_stop
+        (needs_stop, true)
     };
     if cancel {
         cancel_slot(killers, &key, None, false).await;
     } else if let Some(hs) = live_hotswap {
         notify_hotswap(hotswap_senders, &key, &hs).await;
     }
+    changed
 }
 
 async fn diff_cancellations(
@@ -348,6 +357,7 @@ async fn llm_run_task(
     active_fps: ActiveFingerprints,
     hotswap_senders: HotSwapSenders,
     backoffs: BackoffMap,
+    wake: Arc<Notify>,
     shutdown: infra::Shutdown,
 ) {
     let mut orphan_swept = false;
@@ -367,6 +377,7 @@ async fn llm_run_task(
                 return;
             }
             _ = tick.tick() => {}
+            _ = wake.notified() => {}
         }
         if !synced.load(Ordering::Acquire) {
             continue;
@@ -431,6 +442,7 @@ async fn llm_run_task(
             let fps_c = active_fps.clone();
             let hs_c = hotswap_senders.clone();
             let bo_c = backoffs.clone();
+            let wake_c = wake.clone();
             tokio::spawn(async move {
                 let outcome = run_llm_attempt(&cfg_c, &c, &gpu_c, &rec, cancel_rx, hs_rx).await;
                 fps_c.lock().await.remove(&rec.key);
@@ -458,7 +470,92 @@ async fn llm_run_task(
                 }
                 // Guard drops LAST — strictly AFTER child exit + GPU release.
                 drop(guard);
+                // Wake llm_run_task immediately so a queued recreate/spec-edit
+                // acquires the freed slot without sleeping out RUN_PERIOD (250 ms).
+                wake_c.notify_one();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Proves that `apply_watch_event` ignores foreign-node events (returning
+    /// `false` so no spurious wake occurs) and returns `true` for bound-node
+    /// additions and removals.
+    #[tokio::test]
+    async fn llm_watch_event_wakes_only_on_bound_node_changes() {
+        let desired: DesiredMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let killers: Killers = Arc::new(Mutex::new(BTreeMap::new()));
+        let active_fps: ActiveFingerprints = Arc::new(Mutex::new(BTreeMap::new()));
+        let hotswap_senders: HotSwapSenders = Arc::new(Mutex::new(BTreeMap::new()));
+
+        let foreign = json!({
+            "type": "ADDED",
+            "object": {
+                "apiVersion": "init-pro.io/v1",
+                "kind": "Llm",
+                "metadata": { "name": "m1", "namespace": "default", "uid": "u1" },
+                "spec": { "nodeName": "node-b", "model": "qwen" }
+            }
+        });
+        assert!(
+            !apply_watch_event(
+                &foreign,
+                "node-a",
+                &desired,
+                &killers,
+                &active_fps,
+                &hotswap_senders,
+            )
+            .await
+        );
+
+        let local = json!({
+            "type": "ADDED",
+            "object": {
+                "apiVersion": "init-pro.io/v1",
+                "kind": "Llm",
+                "metadata": { "name": "m2", "namespace": "default", "uid": "u2" },
+                "spec": { "nodeName": "node-a", "model": "qwen" }
+            }
+        });
+        assert!(
+            apply_watch_event(
+                &local,
+                "node-a",
+                &desired,
+                &killers,
+                &active_fps,
+                &hotswap_senders,
+            )
+            .await
+        );
+        assert!(desired.lock().await.contains_key("default/m2"));
+
+        let del = json!({
+            "type": "DELETED",
+            "object": {
+                "apiVersion": "init-pro.io/v1",
+                "kind": "Llm",
+                "metadata": { "name": "m2", "namespace": "default", "uid": "u2" },
+                "spec": { "nodeName": "node-a", "model": "qwen" }
+            }
+        });
+        assert!(
+            apply_watch_event(
+                &del,
+                "node-a",
+                &desired,
+                &killers,
+                &active_fps,
+                &hotswap_senders,
+            )
+            .await
+        );
+        assert!(desired.lock().await.is_empty());
     }
 }

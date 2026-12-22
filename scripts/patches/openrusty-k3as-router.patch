@@ -1,3 +1,25 @@
+diff --git a/crates/openrusty-core/src/config.rs b/crates/openrusty-core/src/config.rs
+index 7809317..2bc72f4 100644
+--- a/crates/openrusty-core/src/config.rs
++++ b/crates/openrusty-core/src/config.rs
+@@ -318,7 +318,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
+         if up.name.is_empty() {
+             return Err(bad("upstream with empty name"));
+         }
+-        if !seen.insert(up.name.clone()) {
++        if !seen.insert(up.name.as_str()) {
+             return Err(bad(&format!("duplicate upstream name: {}", up.name)));
+         }
+         if up.peers.is_empty() && up.endpoints.is_empty() {
+@@ -382,7 +382,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
+                 return Err(bad(&format!("route #{i} host must not be empty")));
+             }
+         }
+-        if !cfg.upstreams.iter().any(|u| u.name == route.upstream) {
++        if !seen.contains(route.upstream.as_str()) {
+             return Err(bad(&format!(
+                 "route #{i} references unknown upstream: {}",
+                 route.upstream
 diff --git a/crates/openrusty-proxy/Cargo.toml b/crates/openrusty-proxy/Cargo.toml
 index ea7057b..bf61757 100644
 --- a/crates/openrusty-proxy/Cargo.toml

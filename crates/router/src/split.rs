@@ -211,6 +211,7 @@ mod tests {
             subsets: vec![EpSubset {
                 addresses: ips.iter().map(|s| s.to_string()).collect(),
                 ports: vec![EpPort { name: None, port }],
+                ..Default::default()
             }],
         }
     }

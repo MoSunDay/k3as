@@ -13,9 +13,12 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::framing::{find_subsequence, parse_head, parse_response, response_shape};
+#[cfg(test)]
+use crate::framing::response_shape;
+use crate::framing::{find_subsequence, parse_head, parse_response};
 use crate::watch::WatchConn;
 
+use super::pool::{compile_tls, read_keepalive_response, ConnPool, HttpTransport};
 use super::{tcp_connect, HttpError, CONNECT_TIMEOUT, READ_TIMEOUT};
 
 /// Hard upper bound on a single buffered HTTP response from the apiserver
@@ -45,6 +48,7 @@ fn validate_request_inputs(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn read_response_capped<S: AsyncRead + Unpin>(
     stream: &mut S,
     read_timeout: Duration,
@@ -140,6 +144,8 @@ pub struct HttpJson {
     /// [`READ_TIMEOUT`]; the T4.5 reverse-tunnel dialer widens it past the
     /// apiserver's 25s long-poll window (Q65) via [`Self::with_read_timeout`].
     read_timeout: Duration,
+    /// Pre-compiled rustls connector + bounded HTTP/1.1 Keep-Alive pool.
+    transport: HttpTransport,
 }
 
 impl HttpJson {
@@ -197,6 +203,10 @@ impl HttpJson {
         if host.is_empty() {
             return Err(format!("server address {url:?} has an empty host"));
         }
+        let tls = match tls_ca_pem.as_deref() {
+            Some(pem) => Some(Arc::new(compile_tls(&host, pem)?)),
+            None => None,
+        };
         Ok(Self {
             host,
             port,
@@ -204,6 +214,10 @@ impl HttpJson {
             tls_ca_pem,
             token: None,
             read_timeout: READ_TIMEOUT,
+            transport: HttpTransport {
+                tls,
+                pool: ConnPool::new(),
+            },
         })
     }
 
@@ -270,54 +284,39 @@ impl HttpJson {
         self.port
     }
 
+    /// Number of requests served by reusing an idle Keep-Alive connection.
+    pub fn keepalive_pool_hits(&self) -> usize {
+        self.transport.pool.hits()
+    }
+
     pub(super) fn target(&self, path: &str) -> String {
         format!("{}{}", self.base_path, path)
     }
 
     async fn connect(&self) -> Result<KubeStream, HttpError> {
         let tcp = tcp_connect(&self.host, self.port).await?;
-        let Some(ca_pem) = &self.tls_ca_pem else {
+        let Some(prepared) = &self.transport.tls else {
             return Ok(KubeStream::Plain(tcp));
         };
-        let mut roots = rustls::RootCertStore::empty();
-        let certs: Vec<_> = rustls_pemfile::certs(&mut ca_pem.as_slice())
-            .collect::<Result<_, _>>()
-            .map_err(|e| HttpError::Connect(format!("parse server CA PEM: {e}")))?;
-        if certs.is_empty() {
-            return Err(HttpError::Connect(
-                "server CA PEM contains no certificates".to_string(),
-            ));
-        }
-        for cert in certs {
-            roots
-                .add(cert)
-                .map_err(|e| HttpError::Connect(format!("load server CA cert: {e}")))?;
-        }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| HttpError::Connect(format!("tls protocol versions: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let server_name =
-            rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|e| {
-                HttpError::Connect(format!("invalid TLS server name {:?}: {e}", self.host))
-            })?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| {
-                HttpError::Connect(format!(
-                    "TLS handshake to {}:{} timed out",
-                    self.host, self.port
-                ))
-            })?
-            .map_err(|e| {
-                HttpError::Connect(format!(
-                    "TLS handshake to {}:{} failed: {e}",
-                    self.host, self.port
-                ))
-            })?;
+        let tls = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            prepared
+                .connector
+                .connect(prepared.server_name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| {
+            HttpError::Connect(format!(
+                "TLS handshake to {}:{} timed out",
+                self.host, self.port
+            ))
+        })?
+        .map_err(|e| {
+            HttpError::Connect(format!(
+                "TLS handshake to {}:{} failed: {e}",
+                self.host, self.port
+            ))
+        })?;
         Ok(KubeStream::Tls(Box::new(tls)))
     }
 
@@ -335,7 +334,7 @@ impl HttpJson {
         content_type: &str,
     ) -> String {
         let mut req = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\nAccept: application/json\r\n",
             target = self.target(path),
             host = self.host,
         );
@@ -376,9 +375,35 @@ impl HttpJson {
         content_type: &str,
     ) -> Result<(u16, Vec<u8>), HttpError> {
         validate_request_inputs(method, path, content_type, self.token.as_deref())?;
-        let mut stream = self.connect().await?;
         let payload = body.map(|v| v.to_string());
         let req = self.request_head_ct(method, path, payload.as_deref(), content_type);
+
+        // Try one idle Keep-Alive connection first; if the peer already closed
+        // it before sending any response byte (RFC 9112 §6.3.1), transparently
+        // dial a fresh connection and retry once.
+        if let Some(mut pooled) = self.transport.pool.take().await {
+            if pooled.write_all(req.as_bytes()).await.is_ok() && pooled.flush().await.is_ok() {
+                match read_keepalive_response(
+                    &mut pooled,
+                    method,
+                    self.read_timeout,
+                    MAX_RESPONSE_BYTES,
+                )
+                .await
+                {
+                    Ok(res) if !res.early_eof => {
+                        let parsed = parse_response(&res.raw)?;
+                        if res.reusable {
+                            self.transport.pool.put(pooled).await;
+                        }
+                        return Ok(parsed);
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+
+        let mut stream = self.connect().await?;
         stream
             .write_all(req.as_bytes())
             .await
@@ -388,8 +413,14 @@ impl HttpJson {
             .await
             .map_err(|e| HttpError::Io(format!("flush request: {e}")))?;
 
-        let raw = read_response_capped(&mut stream, self.read_timeout, MAX_RESPONSE_BYTES).await?;
-        parse_response(&raw)
+        let res =
+            read_keepalive_response(&mut stream, method, self.read_timeout, MAX_RESPONSE_BYTES)
+                .await?;
+        let parsed = parse_response(&res.raw)?;
+        if res.reusable {
+            self.transport.pool.put(stream).await;
+        }
+        Ok(parsed)
     }
 
     /// GET returning `(status, json)` (empty body -> `Value::Null`).

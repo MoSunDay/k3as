@@ -42,6 +42,7 @@ pub(super) fn obj_key(path: &str) -> Vec<u8> {
 /// Lower bound for a list scan: `obj/` + the prefix path. Callers append the
 /// trailing `/` to the [`crate::KeyPrefix`] path first (segment-delimiting,
 /// embedded/sqlite parity: `/registry/pods` must not match `/registry/podsabc`).
+#[cfg(test)]
 pub(super) fn obj_list_prefix(prefixed_path: &str) -> Vec<u8> {
     suffixed(OBJ_PREFIX, prefixed_path.as_bytes())
 }

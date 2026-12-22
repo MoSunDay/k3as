@@ -84,52 +84,142 @@ pub(crate) const DRAIN_KINDS: [(&str, &str); 26] = [
 #[cfg(test)]
 pub(crate) const DRAIN_EXEMPT_KINDS: [(&str, &str); 0] = [];
 
+/// Bounded concurrency per drained kind so deletes coalesce in `RdbStorage`'s
+/// `WriteGroup` group commit while strictly preserving `DRAIN_KINDS` order.
+const DRAIN_DELETE_CONCURRENCY: usize = 128;
+
 /// Reconcile one Namespace: no `deletionTimestamp` -> nothing to do;
-/// otherwise drain every kind under it, then finalize (clear finalizers +
-/// terminal delete). A CAS loss on the finalize write propagates so the
-/// worker requeues (retry) -- the object was concurrently modified.
+/// otherwise drain every kind under it (zero-copy scan + bounded concurrent
+/// deletes per kind), strip only the `"kubernetes"` finalizer (B47: preserve
+/// third-party finalizers), and execute the terminal delete only once
+/// `metadata.finalizers` is empty.
 pub async fn reconcile(client: &Arc<dyn Client>, ns: &Value) -> Result<(), ControllerError> {
     let Some(ns_name) = name(ns) else {
         return Ok(());
     };
-    if ns.pointer("/metadata/deletionTimestamp").is_none() {
+    if ns
+        .get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .is_none()
+    {
         return Ok(()); // not terminating
     }
     let mut drained = true;
     for (group, resource) in DRAIN_KINDS {
-        let objs = client
-            .list(&KeyPrefix::new(group, resource, Some(ns_name.to_string())))
+        let entries = client
+            .list_shared_entries(&KeyPrefix::new(group, resource, Some(ns_name.to_string())))
             .await?;
-        for obj in &objs {
-            let Some(obj_name) = name(obj) else { continue };
-            let key = Key::new(group, resource, ns_name, obj_name);
-            match client.delete(&key).await {
-                Ok(()) => {}
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e),
-            }
+        if entries.is_empty() {
+            continue;
         }
-        if !objs.is_empty() {
-            drained = false; // re-verify next pass (recreating owners race)
+        drained = false; // re-verify next pass (recreating owners race)
+        let keys: Vec<Key> = entries
+            .iter()
+            .filter_map(|e| name(e.value()).map(|n| Key::new(group, resource, ns_name, n)))
+            .collect();
+        if keys.len() <= 1 {
+            for key in keys {
+                match client.delete(&key).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let mut join_set: tokio::task::JoinSet<Result<(), ControllerError>> =
+                tokio::task::JoinSet::new();
+            let mut first_err: Option<ControllerError> = None;
+            for key in keys {
+                if join_set.len() >= DRAIN_DELETE_CONCURRENCY {
+                    if let Some(res) = join_set.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) if e.is_not_found() => {}
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                            Err(je) => {
+                                if first_err.is_none() {
+                                    first_err = Some(ControllerError::Internal(format!(
+                                        "drain task: {je}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                }
+                let c = Arc::clone(client);
+                join_set.spawn(async move { c.delete(&key).await });
+            }
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if e.is_not_found() => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(je) => {
+                        if first_err.is_none() {
+                            first_err =
+                                Some(ControllerError::Internal(format!("drain task: {je}")));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
     }
     if !drained {
         return Ok(()); // the runner's backstop re-enqueues terminating ns
     }
-    // Finalize: empty finalizers, then the terminal delete (Q19/Q20).
+    // Finalize (B47): strip ONLY `"kubernetes"`; if custom finalizers remain,
+    // persist the trimmed list and defer terminal delete until they clear.
     let mut final_state = ns.clone();
-    clear_finalizers(&mut final_state);
+    let (changed, empty_after) = remove_kubernetes_finalizer(&mut final_state);
     let key = Key::new("", "namespaces", "", ns_name);
-    client
-        .update(&key, final_state, resource_version(ns))
-        .await?;
+    if changed {
+        client
+            .update(&key, final_state, resource_version(ns))
+            .await?;
+    }
+    if !empty_after {
+        tracing::debug!(
+            namespace = ns_name,
+            "namespace drained; custom finalizers remain, deferring terminal delete"
+        );
+        return Ok(());
+    }
     client.delete(&key).await?;
     tracing::debug!(namespace = ns_name, "namespace drained and finalized");
     Ok(())
 }
 
+/// Remove only `"kubernetes"` from `metadata.finalizers` (B47).
+/// Returns `(changed, remaining_is_empty)`.
+pub(crate) fn remove_kubernetes_finalizer(obj: &mut Value) -> (bool, bool) {
+    let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return (false, true);
+    };
+    let Some(arr) = meta.get_mut("finalizers").and_then(Value::as_array_mut) else {
+        return (false, true);
+    };
+    let before = arr.len();
+    arr.retain(|v| v.as_str() != Some("kubernetes"));
+    (arr.len() != before, arr.is_empty())
+}
+
 /// Set `metadata.finalizers = []` (pure mutation; unit-tested). Returns
 /// whether the value changed.
+#[cfg(test)]
 pub(crate) fn clear_finalizers(obj: &mut Value) -> bool {
     let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) else {
         return false;
@@ -424,5 +514,81 @@ mod tests {
         let mut bare = json!({"metadata": {"name": "ns"}});
         assert!(clear_finalizers(&mut bare));
         assert_eq!(bare.pointer("/metadata/finalizers").unwrap(), &json!([]));
+    }
+
+    #[test]
+    fn remove_kubernetes_finalizer_preserves_custom_entries() {
+        let mut ns = json!({
+            "metadata": {
+                "name": "ns",
+                "finalizers": ["kubernetes", "example.com/hold"]
+            }
+        });
+        assert_eq!(remove_kubernetes_finalizer(&mut ns), (true, false));
+        assert_eq!(
+            ns.pointer("/metadata/finalizers").unwrap(),
+            &json!(["example.com/hold"])
+        );
+        assert_eq!(remove_kubernetes_finalizer(&mut ns), (false, false));
+
+        let mut k8s_only = json!({"metadata": {"name": "ns", "finalizers": ["kubernetes"]}});
+        assert_eq!(remove_kubernetes_finalizer(&mut k8s_only), (true, true));
+        assert_eq!(
+            k8s_only.pointer("/metadata/finalizers").unwrap(),
+            &json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_custom_finalizers_and_defers_terminal_delete() {
+        use crate::client::StorageClient;
+        use storage::{EmbeddedStorage, StorageBackend};
+
+        let store: Arc<dyn StorageBackend> = Arc::new(EmbeddedStorage::new());
+        let client: Arc<dyn Client> = Arc::new(StorageClient::new(store.clone()));
+        let key = Key::new("", "namespaces", "", "held");
+        let entry = store
+            .create(
+                &key,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": "held",
+                        "deletionTimestamp": "2026-01-01T00:00:00Z",
+                        "finalizers": ["kubernetes", "example.com/hold"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let mut ns_val = entry.value;
+        ns_val["metadata"]["resourceVersion"] = json!(entry.mod_revision.to_string());
+
+        reconcile(&client, &ns_val).await.unwrap();
+        let live = store
+            .get(&key)
+            .await
+            .unwrap()
+            .expect("custom finalizer must keep ns alive");
+        assert_eq!(
+            live.value.pointer("/metadata/finalizers").unwrap(),
+            &json!(["example.com/hold"])
+        );
+
+        // Once the external controller clears its custom finalizer, next reconcile hard-deletes.
+        let mut cleared = live.value.clone();
+        cleared["metadata"]["finalizers"] = json!([]);
+        let updated = store
+            .update(&key, cleared, Some(live.mod_revision))
+            .await
+            .unwrap();
+        let mut cleared_wire = updated.value;
+        cleared_wire["metadata"]["resourceVersion"] = json!(updated.mod_revision.to_string());
+        reconcile(&client, &cleared_wire).await.unwrap();
+        assert!(
+            store.get(&key).await.unwrap().is_none(),
+            "terminal delete runs once finalizers empty"
+        );
     }
 }

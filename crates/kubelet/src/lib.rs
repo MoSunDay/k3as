@@ -86,6 +86,7 @@ pub mod probes;
 mod readiness_tests;
 pub mod resources;
 pub mod runner;
+mod runner_wake;
 pub mod server;
 #[cfg(test)] // pure-helper cases split out of server.rs (file size limit)
 mod server_tests;

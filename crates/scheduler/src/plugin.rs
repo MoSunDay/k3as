@@ -36,6 +36,8 @@ pub struct Snapshot {
     /// Non-terminal `init-pro.io/v1 Llm` workloads (TODO 02-3 — unlike informational
     /// Agents, bound Llms deduct whole-GPU capacity in `resources::node_requested`).
     pub llms: Vec<Arc<Value>>,
+    /// Precomputed O(1) node/resource/label indices built by `Snapshot::build*`.
+    pub(crate) index: Option<Arc<crate::snapshot_index::SnapshotIndex>>,
 }
 
 impl Snapshot {
@@ -64,42 +66,20 @@ impl Snapshot {
         agents: &[Arc<Value>],
         llms: &[Arc<Value>],
     ) -> Self {
-        let live: Vec<Arc<Value>> = pods.iter().filter(|p| !is_terminal(p)).cloned().collect();
-        let live_agents: Vec<Arc<Value>> =
-            agents.iter().filter(|a| !is_terminal(a)).cloned().collect();
-        let live_llms: Vec<Arc<Value>> = llms.iter().filter(|l| !is_terminal(l)).cloned().collect();
-        let nodes = nodes
-            .iter()
-            .map(|n| {
-                let nname = node_name(n).unwrap_or_default();
-                NodeInfo {
-                    node: n.clone(),
-                    pods: live
-                        .iter()
-                        .filter(|p| pod_on_node(p, &nname))
-                        .cloned()
-                        .collect(),
-                    llms: live_llms
-                        .iter()
-                        .filter(|l| pod_on_node(l, &nname))
-                        .cloned()
-                        .collect(),
-                }
-            })
-            .collect();
-        Snapshot {
-            nodes,
-            pods: live,
-            pvcs: pvcs.to_vec(),
-            agents: live_agents,
-            llms: live_llms,
-        }
+        crate::snapshot_index::build_indexed_snapshot(pods, nodes, pvcs, agents, llms)
     }
 
     pub fn node(&self, name: &str) -> Option<&NodeInfo> {
+        if let Some(idx) = self.index.as_ref().and_then(|i| i.node_by_name.get(name)) {
+            return self.nodes.get(*idx);
+        }
         self.nodes
             .iter()
-            .find(|i| node_name(&i.node).map(|n| n == name).unwrap_or(false))
+            .find(|i| i.node.pointer("/metadata/name").and_then(Value::as_str) == Some(name))
+    }
+
+    pub(crate) fn node_stats(&self, info: &NodeInfo) -> Option<&crate::snapshot_index::NodeStats> {
+        self.index.as_ref()?.stats_for(info)
     }
 
     pub fn node_names(&self) -> Vec<String> {
@@ -164,7 +144,9 @@ pub fn pod_on_node(pod: &Value, node: &str) -> bool {
 /// Terminal pods never re-enter scheduling (Succeeded/Failed).
 pub fn is_terminal(pod: &Value) -> bool {
     matches!(
-        pod.pointer("/status/phase").and_then(|v| v.as_str()),
+        pod.get("status")
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str),
         Some("Succeeded") | Some("Failed")
     )
 }

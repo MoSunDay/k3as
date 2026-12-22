@@ -12,8 +12,8 @@ use nsrun::{ExecProc, ExecSpec, Output};
 
 use crate::wire::write_polled;
 
-/// Per-pump slice: short so container output interleaves promptly.
-const EXEC_SLICE: Duration = Duration::from_millis(20);
+/// Non-blocking pump slice: `run_one` multiplex-polls exec pipes via `poll(2)`.
+const EXEC_SLICE: Duration = Duration::ZERO;
 /// Monotonic exec ids: `exec-<n>`; the kubelet only matches them back.
 pub(crate) fn next_exec_id(seq: &mut u64) -> String {
     *seq += 1;
@@ -82,10 +82,10 @@ pub(crate) fn pump(
     loop {
         match proc.next_event(EXEC_SLICE) {
             Ok(Some(Output::Stdout(bytes))) => {
-                write_polled(stream, &raw_frame(FrameKind::Stdout, &bytes))?;
+                write_polled(stream, &raw_frame(FrameKind::ExecStdout, &bytes))?;
             }
             Ok(Some(Output::Stderr(bytes))) => {
-                write_polled(stream, &raw_frame(FrameKind::Stderr, &bytes))?;
+                write_polled(stream, &raw_frame(FrameKind::ExecStderr, &bytes))?;
             }
             Ok(Some(Output::Exited(code))) => {
                 let event = Event::ExecExited {

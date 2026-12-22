@@ -21,19 +21,21 @@ pub fn object_key(v: &Value) -> String {
 
 /// `metadata.name` if present.
 pub fn name(v: &Value) -> Option<&str> {
-    v.pointer("/metadata/name").and_then(Value::as_str)
+    v.get("metadata")?.get("name")?.as_str()
 }
 
 /// `metadata.namespace` if present.
 pub fn namespace(v: &Value) -> Option<&str> {
-    v.pointer("/metadata/namespace").and_then(Value::as_str)
+    v.get("metadata")?.get("namespace")?.as_str()
 }
 
 /// `metadata.resourceVersion` parsed as the storage mod_revision.
 pub fn resource_version(v: &Value) -> Option<u64> {
-    v.pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse().ok())
+    v.get("metadata")?
+        .get("resourceVersion")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 /// k8s `LabelSelector` match. An **empty** selector (`{}` or only empty
@@ -46,7 +48,7 @@ pub fn selector_matches(obj: &Value, selector: &Value) -> bool {
     let Some(sel) = selector.as_object() else {
         return false;
     };
-    let labels = obj.pointer("/metadata/labels");
+    let labels = obj.get("metadata").and_then(|m| m.get("labels"));
     let mut constraints = 0usize;
     // LabelSelector shape (`matchLabels`/`matchExpressions`): Deployment/RS
     // spec.selector. Plain map shape (Service spec.selector, `app=web`):
@@ -73,12 +75,17 @@ pub fn selector_matches(obj: &Value, selector: &Value) -> bool {
 }
 
 /// The `controller: true` ownerReference, if any (clone).
-pub fn controller_of(obj: &Value) -> Option<Value> {
-    obj.pointer("/metadata/ownerReferences")?
+/// Borrow the `controller: true` ownerReference without cloning (zero-copy).
+pub fn controller_ref(obj: &Value) -> Option<&Value> {
+    obj.get("metadata")?
+        .get("ownerReferences")?
         .as_array()?
         .iter()
         .find(|r| r.get("controller").and_then(Value::as_bool) == Some(true))
-        .cloned()
+}
+
+pub fn controller_of(obj: &Value) -> Option<Value> {
+    controller_ref(obj).cloned()
 }
 
 /// Build a `controller: true` + `blockOwnerDeletion: true` ownerReference.

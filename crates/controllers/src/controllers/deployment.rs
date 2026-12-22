@@ -97,11 +97,13 @@ async fn create_target_rs(
     let mut rs_template = template.clone();
     add_label(&mut rs_template, "pod-template-hash", short);
     let mut rs_selector = selector.clone();
-    if let Some(ml) = rs_selector
-        .get_mut("matchLabels")
-        .and_then(Value::as_object_mut)
-    {
-        ml.insert("pod-template-hash".into(), json!(short));
+    if let Some(sel_obj) = rs_selector.as_object_mut() {
+        let ml = sel_obj
+            .entry("matchLabels")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(ml_obj) = ml.as_object_mut() {
+            ml_obj.insert("pod-template-hash".into(), json!(short));
+        }
     }
     let mut rs_labels = template
         .pointer("/metadata/labels")

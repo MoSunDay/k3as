@@ -38,6 +38,7 @@ mod gc_claims_tests;
 /// doubles with synchronous hooks (issues 1 and 4).
 #[cfg(test)]
 mod gc_coordination_tests;
+pub mod gc_fence;
 /// Orphan-intent registry with epoch-scoped pruning (T3.1b, Q20); the
 /// shared coordination state both halves (`gc_claims`, `gc_orphan`) use.
 pub(crate) mod gc_intents;
@@ -161,6 +162,7 @@ pub struct Caches {
     /// process-global singleton. Process-local by design (crash boundary is
     /// documented in `gc_orphan`).
     pub(crate) orphan_intents: Arc<OrphanIntents>,
+    pub(crate) gc_fence: Arc<gc_fence::GcSweepFence>,
 }
 
 impl Default for Caches {
@@ -245,6 +247,7 @@ impl Caches {
             servicepipelines: Arc::new(ObjectStore::detached()),
             builds: Arc::new(ObjectStore::detached()),
             orphan_intents: Arc::new(OrphanIntents::default()),
+            gc_fence: Arc::new(gc_fence::GcSweepFence::default()),
         }
     }
 
@@ -285,7 +288,9 @@ pub(crate) fn owned_by(obj: &Value, kind: &str, name: &str, uid: &str) -> bool {
 /// Objects with `metadata.deletionTimestamp` are terminating: controllers
 /// stop counting them (upstream parity).
 pub(crate) fn is_terminating(obj: &Value) -> bool {
-    obj.pointer("/metadata/deletionTimestamp").is_some()
+    obj.get("metadata")
+        .and_then(|m| m.get("deletionTimestamp"))
+        .is_some()
 }
 
 #[cfg(test)]

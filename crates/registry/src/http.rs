@@ -362,7 +362,17 @@ fn reply_complete(raw: &[u8]) -> bool {
     let Ok(head) = std::str::from_utf8(&raw[..hdr_end]) else {
         return false;
     };
-    for line in head.split("\r\n").skip(1) {
+    let mut lines = head.split("\r\n");
+    if let Some(status) = lines
+        .next()
+        .and_then(|sl| sl.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+    {
+        if (100..200).contains(&status) || status == 204 || status == 304 {
+            return true;
+        }
+    }
+    for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
@@ -559,5 +569,16 @@ mod tests {
             .expect_err("a spent budget must fail fast");
         acceptor.abort();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn reply_complete_accepts_bodyless_status_codes_without_content_length() {
+        assert!(reply_complete(b"HTTP/1.1 204 No Content\r\n\r\n"));
+        assert!(reply_complete(b"HTTP/1.1 304 Not Modified\r\n\r\n"));
+        assert!(reply_complete(b"HTTP/1.1 100 Continue\r\n\r\n"));
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(reply_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        ));
     }
 }

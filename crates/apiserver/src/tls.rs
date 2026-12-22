@@ -316,6 +316,7 @@ impl TlsListener {
                 };
                 match tcp.accept().await {
                     Ok((stream, addr)) => {
+                        let _ = stream.set_nodelay(true);
                         let tls = tls.clone();
                         let tx = tx.clone();
                         tokio::spawn(async move {

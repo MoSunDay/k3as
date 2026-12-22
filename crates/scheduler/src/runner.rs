@@ -41,6 +41,7 @@ use crate::plugin::{
     default_filters, is_agent_pending, is_llm_pending, is_pending, is_terminal, scheduler_scores,
     Filter, Score,
 };
+use crate::snapshot_index::SnapshotCache;
 
 /// Default scheduler name (`spec.schedulerName` values we claim).
 pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
@@ -450,6 +451,8 @@ fn spawn_set(
         }));
     }
 
+    let snap_cache = Arc::new(SnapshotCache::new());
+
     // Workers: inline reconcile (the controllers-runner loop shape).
     for _ in 0..WORKERS {
         let client = client.clone();
@@ -460,6 +463,7 @@ fn spawn_set(
         let llms = llms.clone();
         let queue = queue.clone();
         let extenders = extenders.clone();
+        let snap_cache = snap_cache.clone();
         let stop = stop.clone();
         let gate = scheduler_name.clone();
         handles.push(tokio::spawn(async move {
@@ -471,7 +475,7 @@ fn spawn_set(
                     key = queue.next() => {
                         let Some(key) = key else { break };
                         reconcile_key(
-                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &snap_cache, &queue,
                             &filters, &scores, Some(extenders.as_ref()), &key,
                         ).await;
                     }
@@ -491,6 +495,7 @@ fn spawn_set(
         let llms = llms.clone();
         let queue = agent_queue.clone();
         let extenders = extenders.clone();
+        let snap_cache = snap_cache.clone();
         let stop = stop.clone();
         let gate = scheduler_name.clone();
         handles.push(tokio::spawn(async move {
@@ -502,7 +507,7 @@ fn spawn_set(
                     key = queue.next() => {
                         let Some(key) = key else { break };
                         reconcile_agent_key(
-                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &snap_cache, &queue,
                             &filters, &scores, Some(extenders.as_ref()), &key,
                         ).await;
                     }
@@ -521,6 +526,7 @@ fn spawn_set(
         let llms = llms.clone();
         let queue = llm_queue.clone();
         let extenders = extenders.clone();
+        let snap_cache = snap_cache.clone();
         let stop = stop.clone();
         let gate = scheduler_name.clone();
         handles.push(tokio::spawn(async move {
@@ -532,7 +538,7 @@ fn spawn_set(
                     key = queue.next() => {
                         let Some(key) = key else { break };
                         reconcile_llm_key(
-                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &queue,
+                            &client, &gate, &pods, &nodes, &pvcs, &agents, &llms, &snap_cache, &queue,
                             &filters, &scores, Some(extenders.as_ref()), &key,
                         ).await;
                     }
@@ -553,6 +559,7 @@ async fn reconcile_key(
     pvcs: &Arc<ObjectStore>,
     agents: &Arc<ObjectStore>,
     llms: &Arc<ObjectStore>,
+    snap_cache: &SnapshotCache,
     queue: &Arc<WorkQueue>,
     filters: &[Box<dyn Filter>],
     scores: &[Box<dyn Score>],
@@ -570,13 +577,7 @@ async fn reconcile_key(
                 queue.done(key);
                 return; // bound / not ours: drop quietly (no requeue)
             }
-            let snap = crate::plugin::Snapshot::build_with_workloads(
-                &pods.list(None),
-                &nodes.list(None),
-                &pvcs.list(None),
-                &agents.list(None),
-                &llms.list(None),
-            );
+            let snap = snap_cache.get_or_build(pods, nodes, pvcs, agents, llms);
             match schedule_one(&pod, &snap, filters, scores, extenders).await {
                 crate::Outcome {
                     node: Some(node), ..
@@ -618,6 +619,7 @@ async fn reconcile_agent_key(
     pvcs: &Arc<ObjectStore>,
     agents: &Arc<ObjectStore>,
     llms: &Arc<ObjectStore>,
+    snap_cache: &SnapshotCache,
     queue: &Arc<WorkQueue>,
     filters: &[Box<dyn Filter>],
     scores: &[Box<dyn Score>],
@@ -635,13 +637,7 @@ async fn reconcile_agent_key(
                 queue.done(key);
                 return; // bound / not ours / terminal: drop quietly
             }
-            let snap = crate::plugin::Snapshot::build_with_workloads(
-                &pods.list(None),
-                &nodes.list(None),
-                &pvcs.list(None),
-                &agents.list(None),
-                &llms.list(None),
-            );
+            let snap = snap_cache.get_or_build(pods, nodes, pvcs, agents, llms);
             match schedule_one(&agent, &snap, filters, scores, extenders).await {
                 crate::Outcome {
                     node: Some(node), ..
@@ -679,6 +675,7 @@ async fn reconcile_llm_key(
     pvcs: &Arc<ObjectStore>,
     agents: &Arc<ObjectStore>,
     llms: &Arc<ObjectStore>,
+    snap_cache: &SnapshotCache,
     queue: &Arc<WorkQueue>,
     filters: &[Box<dyn Filter>],
     scores: &[Box<dyn Score>],
@@ -696,13 +693,7 @@ async fn reconcile_llm_key(
                 queue.done(key);
                 return;
             }
-            let snap = crate::plugin::Snapshot::build_with_workloads(
-                &pods.list(None),
-                &nodes.list(None),
-                &pvcs.list(None),
-                &agents.list(None),
-                &llms.list(None),
-            );
+            let snap = snap_cache.get_or_build(pods, nodes, pvcs, agents, llms);
             match schedule_one(&llm, &snap, filters, scores, extenders).await {
                 crate::Outcome {
                     node: Some(node), ..

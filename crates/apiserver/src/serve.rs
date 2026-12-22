@@ -98,6 +98,10 @@ where
         // (embedded-registry doctrine); agents opt their dialer out with
         // `--disable-proxy-tunnel`.
         tunnels: crate::tunnel_registry::TunnelRegistry::new_shared(),
+        rbac_cache: crate::authz_cache::RbacCache::new_shared(),
+        wire_cache: crate::wire_cache::WireJsonCache::new_shared(),
+        collection_index: crate::collection_index::CollectionIndex::new_shared(),
+        service_alloc: crate::service_alloc::ServiceAllocCache::new_shared(),
     });
 
     let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();

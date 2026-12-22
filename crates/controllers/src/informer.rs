@@ -9,8 +9,9 @@
 //! once a watch proves healthy), so an unreachable apiserver is not
 //! hammered by every informer at a fixed 50ms cadence.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -50,13 +51,17 @@ pub type PreApplyHook = Arc<dyn Fn(&WatchEvent) + Send + Sync>;
 /// [`detached`](ObjectStore::detached) (no reflector => unsynced AND
 /// unmounted), so it is permanently NON-authoritative (T8.3/Q56).
 pub struct ObjectStore {
-    items: RwLock<HashMap<String, Arc<Value>>>,
+    items: RwLock<BTreeMap<String, Arc<Value>>>,
     synced: AtomicBool,
     /// A2 / T8.3 (Q56): false when NO reflector owns this store. A cache
     /// whose plane is off (`--disable-pipeline` leaves `servicepipelines`
     /// without an informer) never LISTs, so it is unsynced for its whole
     /// lifetime and must not hold the set-wide GC readiness gate closed.
     mounted: AtomicBool,
+    /// Monotonic mutation counter bumped on every `replace_all` / `apply_event`
+    /// so downstream read caches (e.g. scheduler `SnapshotCache`) can validate
+    /// freshness in O(1) without locking or listing the store.
+    version: AtomicU64,
 }
 
 impl Default for ObjectStore {
@@ -71,9 +76,10 @@ impl ObjectStore {
     /// until something deliberately marks them synced.
     pub fn new() -> Self {
         Self {
-            items: RwLock::new(HashMap::new()),
+            items: RwLock::new(BTreeMap::new()),
             synced: AtomicBool::new(false),
             mounted: AtomicBool::new(true),
+            version: AtomicU64::new(0),
         }
     }
 
@@ -86,9 +92,10 @@ impl ObjectStore {
     /// cache that nobody LISTs into can never authorize a delete.
     pub fn detached() -> Self {
         Self {
-            items: RwLock::new(HashMap::new()),
+            items: RwLock::new(BTreeMap::new()),
             synced: AtomicBool::new(false),
             mounted: AtomicBool::new(false),
+            version: AtomicU64::new(0),
         }
     }
 
@@ -127,22 +134,25 @@ impl ObjectStore {
             .cloned()
     }
 
+    /// Borrow-key lookup avoiding per-call `format!` allocation in hot loops.
+    pub fn get_by_key(&self, key: &str) -> Option<Arc<Value>> {
+        self.items.read().unwrap().get(key).cloned()
+    }
+
     /// All objects, optionally filtered to one namespace (key-sorted).
     pub fn list(&self, namespace: Option<&str>) -> Vec<Arc<Value>> {
-        let prefix = namespace.map(|ns| format!("{ns}/"));
-        let mut pairs: Vec<(String, Arc<Value>)> = self
-            .items
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| match &prefix {
-                Some(p) => k.starts_with(p.as_str()),
-                None => true,
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        pairs.into_iter().map(|(_, v)| v).collect()
+        let guard = self.items.read().unwrap();
+        match namespace {
+            Some(ns) => {
+                let prefix = format!("{ns}/");
+                guard
+                    .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                    .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                    .map(|(_, v)| Arc::clone(v))
+                    .collect()
+            }
+            None => guard.values().cloned().collect(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -153,10 +163,15 @@ impl ObjectStore {
         self.len() == 0
     }
 
+    /// Monotonic mutation counter incremented on every store update.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
     /// Swap the whole map (re-LIST); returns the keys REMOVED so the caller
     /// can synthesize Delete events for them.
     pub(crate) fn replace_all(&self, objs: Vec<(String, Arc<Value>)>) -> Vec<String> {
-        let new: HashMap<String, Arc<Value>> = objs.into_iter().collect();
+        let new: BTreeMap<String, Arc<Value>> = objs.into_iter().collect();
         let mut old = self.items.write().unwrap();
         let removed: Vec<String> = old
             .keys()
@@ -164,6 +179,7 @@ impl ObjectStore {
             .cloned()
             .collect();
         *old = new;
+        self.version.fetch_add(1, Ordering::Release);
         removed
     }
 
@@ -185,6 +201,7 @@ impl ObjectStore {
                     .write()
                     .unwrap()
                     .insert(object_key(&value), Arc::new(value));
+                self.version.fetch_add(1, Ordering::Release);
             }
             WatchEvent::Delete { key, prev, .. } => {
                 let k = prev
@@ -192,6 +209,7 @@ impl ObjectStore {
                     .map(|p| object_key(&p.value))
                     .unwrap_or_else(|| key_from_path(key));
                 self.items.write().unwrap().remove(&k);
+                self.version.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -317,23 +335,12 @@ impl Informer {
             // derived from it cannot skip a write the LIST missed. Without
             // this floor a silent prefix would re-watch from its own stale
             // max RV and spin on `Compacted` once the watermark passed it.
-            let cluster_rev = tokio::select! {
+            // Phase 1: atomic LIST + cluster revision seeds the cache and
+            // closes the LIST -> WATCH seam in a single storage read (B19).
+            let (listed, cluster_rev) = tokio::select! {
                 _ = stop.cancelled() => return,
-                res = client.current_revision() => match res {
-                    Ok(rev) => rev,
-                    Err(e) => {
-                        tracing::warn!(prefix = %self.prefix.as_path(), error = %e,
-                            "informer revision read failed; retrying");
-                        relist_backoff(&store, &stop, &mut failures).await;
-                        continue;
-                    }
-                },
-            };
-            // Phase 1: full LIST seeds the cache + initial enqueue events.
-            let listed = tokio::select! {
-                _ = stop.cancelled() => return,
-                res = client.list(&self.prefix) => match res {
-                    Ok(v) => v,
+                res = client.list_with_revision(&self.prefix) => match res {
+                    Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(prefix = %self.prefix.as_path(), error = %e,
                             "informer list failed; retrying");

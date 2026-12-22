@@ -19,7 +19,11 @@ impl Filter for NodeNameFilter {
         "NodeName"
     }
     fn filter(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> Verdict {
-        match pod.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
+        match pod
+            .get("spec")
+            .and_then(|s| s.get("nodeName"))
+            .and_then(Value::as_str)
+        {
             Some(want) if !want.is_empty() => {
                 if node_name(&info.node).as_deref() == Some(want) {
                     Verdict::Pass
@@ -49,21 +53,20 @@ impl Filter for NodeUnschedulableFilter {
     fn filter(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> Verdict {
         let cordoned = info
             .node
-            .pointer("/spec/unschedulable")
-            .and_then(|v| v.as_bool())
+            .get("spec")
+            .and_then(|s| s.get("unschedulable"))
+            .and_then(Value::as_bool)
             .unwrap_or(false);
         if !cordoned {
             return Verdict::Pass;
         }
         let tolerates = pod
-            .pointer("/spec/tolerations")
-            .and_then(|v| v.as_array())
+            .get("spec")
+            .and_then(|s| s.get("tolerations"))
+            .and_then(Value::as_array)
             .map(|a| {
                 a.iter().any(|t| {
-                    let key = t.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    key == UNSCHEDULABLE_TAINT_KEY
-                        || key.is_empty()
-                            && t.get("operator").and_then(|v| v.as_str()) == Some("Exists")
+                    affinity::tolerates_taint_parts(t, UNSCHEDULABLE_TAINT_KEY, "", "NoSchedule")
                 })
             })
             .unwrap_or(false);
@@ -99,7 +102,7 @@ impl Filter for NodeAffinityFilter {
         "NodeAffinity"
     }
     fn filter(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> Verdict {
-        if let Some(sel) = pod.pointer("/spec/nodeSelector") {
+        if let Some(sel) = pod.get("spec").and_then(|s| s.get("nodeSelector")) {
             if !affinity::node_selector_matches(&info.node, sel) {
                 return Verdict::reject(self.name(), "node(s) didn't match pod's node selector");
             }
@@ -140,11 +143,11 @@ impl Filter for ResourceFitFilter {
     fn name(&self) -> &'static str {
         "ResourceFit"
     }
-    fn filter(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> Verdict {
+    fn filter(&self, pod: &Value, info: &NodeInfo, snap: &Snapshot) -> Verdict {
         if let Some(reason) = crate::gpu_policy::gpu_topology_fit_reason(pod, info) {
             return Verdict::reject(self.name(), &reason);
         }
-        if resources::fits(pod, info) {
+        if resources::fits_with_snap(pod, info, snap) {
             Verdict::Pass
         } else {
             Verdict::reject(self.name(), "Insufficient cpu/memory")
@@ -164,7 +167,11 @@ impl Filter for VolumeBindingFilter {
         "VolumeBinding"
     }
     fn filter(&self, pod: &Value, info: &NodeInfo, snap: &Snapshot) -> Verdict {
-        let Some(volumes) = pod.pointer("/spec/volumes").and_then(|v| v.as_array()) else {
+        let Some(volumes) = pod
+            .get("spec")
+            .and_then(|s| s.get("volumes"))
+            .and_then(Value::as_array)
+        else {
             return Verdict::Pass;
         };
         let me = node_name(&info.node);
@@ -291,5 +298,48 @@ mod tests {
         }
         assert!(passed_a, "labeled node must pass all filters");
         assert!(!passed_b, "unlabeled node must be rejected by NodeAffinity");
+    }
+
+    #[test]
+    fn cordon_rejects_mismatched_toleration_value_or_effect() {
+        let node = json!({"metadata": {"name": "a"}, "spec": {"unschedulable": true}});
+        let snap = snap_of(std::slice::from_ref(&node), &[]);
+        let info = info_of(&node, &snap);
+
+        // Wrong Equal value must NOT tolerate empty-value unschedulable taint.
+        let bad_val = json!({"spec": {"tolerations": [
+            {"key": UNSCHEDULABLE_TAINT_KEY, "operator": "Equal", "value": "wrong"}
+        ]}});
+        assert!(!matches!(
+            NodeUnschedulableFilter.filter(&bad_val, &info, &snap),
+            Verdict::Pass
+        ));
+
+        // PreferNoSchedule / NoExecute effect must NOT tolerate NoSchedule cordon taint.
+        let bad_effect = json!({"spec": {"tolerations": [
+            {"key": UNSCHEDULABLE_TAINT_KEY, "operator": "Exists", "effect": "PreferNoSchedule"}
+        ]}});
+        assert!(!matches!(
+            NodeUnschedulableFilter.filter(&bad_effect, &info, &snap),
+            Verdict::Pass
+        ));
+
+        // Wildcard Exists with wrong effect must also reject.
+        let bad_wild = json!({"spec": {"tolerations": [
+            {"operator": "Exists", "effect": "NoExecute"}
+        ]}});
+        assert!(!matches!(
+            NodeUnschedulableFilter.filter(&bad_wild, &info, &snap),
+            Verdict::Pass
+        ));
+
+        // Explicit NoSchedule Exists passes.
+        let good = json!({"spec": {"tolerations": [
+            {"key": UNSCHEDULABLE_TAINT_KEY, "operator": "Exists", "effect": "NoSchedule"}
+        ]}});
+        assert!(matches!(
+            NodeUnschedulableFilter.filter(&good, &info, &snap),
+            Verdict::Pass
+        ));
     }
 }

@@ -11,6 +11,7 @@
 //! `engine busy` notice, never a session.
 
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
@@ -19,17 +20,13 @@ use nsrun::{Child, Output};
 
 use crate::exec;
 use crate::logs::LogWriter;
-use crate::server::SHUTDOWN;
+use crate::poll_wait;
+use crate::server::{StdinTie, SHUTDOWN};
 use crate::wire::{write_polled, FrameBuffer, PeerInput};
 
 /// Handshake budget: a peer that connects must say something by now.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Container event slice; also the busy-poll period.
-const EVENT_SLICE: Duration = Duration::from_millis(200);
-/// Slice while an exec is in flight so its output interleaves promptly.
-const EXEC_ACTIVE_SLICE: Duration = Duration::from_millis(20);
-/// Idle poll of the accept-free session loop (no container, no exec).
-const IDLE_POLL: Duration = Duration::from_millis(20);
+
 /// Pending peers answered per slice (a burst, then back to the container).
 const BUSY_BURST: usize = 8;
 /// SIGKILL budget before an unreaped container is left to `Drop`.
@@ -58,33 +55,47 @@ pub(crate) struct SessionCtx {
 /// (Q49); normal engines pass `None`. Returns [`Outcome::Exit`] when the
 /// peer asked for shutdown, a sandbox stopped, or a shutdown signal
 /// arrived mid-container.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn handle(
-    mut stream: UnixStream,
+    stream: UnixStream,
     listener: &UnixListener,
     ctx: &SessionCtx,
     pause: &mut Option<Child>,
 ) -> io::Result<Outcome> {
+    handle_with_tie(stream, listener, ctx, pause, &mut None)
+}
+
+pub(crate) fn handle_with_tie(
+    mut stream: UnixStream,
+    listener: &UnixListener,
+    ctx: &SessionCtx,
+    pause: &mut Option<Child>,
+    tie: &mut Option<StdinTie>,
+) -> io::Result<Outcome> {
     stream.set_nonblocking(true)?;
     let mut fb = FrameBuffer::new();
     let mut greeted = false;
+    let mut handshake_deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
     loop {
-        let deadline = greeted.then(|| Instant::now() + HANDSHAKE_TIMEOUT);
+        if nsrun::shutdown_requested(&SHUTDOWN) || tie.as_mut().is_some_and(StdinTie::closed) {
+            return Ok(Outcome::Exit);
+        }
+        if pause.is_some() {
+            if let Some(out) = pause_idle(pause) {
+                return Ok(out);
+            }
+        }
+        let deadline = if greeted { None } else { handshake_deadline };
         // Wait for one frame (or EOF), bounded by the handshake deadline
         // only until the peer has proven it speaks.
-        let input = poll_bounded(&mut fb, &mut stream, deadline)?;
+        let input = poll_bounded(&mut fb, &mut stream, deadline, pause.as_ref(), tie)?;
         let frame = match input {
             PeerInput::Eof => return Ok(Outcome::Continue),
-            PeerInput::Idle => {
-                if pause.is_some() {
-                    if let Some(out) = pause_idle(pause) {
-                        return Ok(out);
-                    }
-                }
-                continue;
-            }
+            PeerInput::Idle => continue,
             PeerInput::Frame(f) => f,
         };
         greeted = true;
+        handshake_deadline = None;
         if frame.kind == FrameKind::Stdin {
             send_error(&mut stream, "stdin frames are refused (Q50)")?;
             continue;
@@ -135,7 +146,7 @@ pub fn handle(
                     continue;
                 }
                 apply_defaults(&mut spec, ctx);
-                match run_one(&mut stream, spec, listener, &mut fb)? {
+                match run_one(&mut stream, spec, listener, &mut fb, tie)? {
                     Outcome::Continue => {}
                     Outcome::Exit => return Ok(Outcome::Exit),
                 }
@@ -151,24 +162,37 @@ fn poll_bounded(
     fb: &mut FrameBuffer,
     stream: &mut UnixStream,
     deadline: Option<Instant>,
+    pause: Option<&Child>,
+    tie: &mut Option<StdinTie>,
 ) -> io::Result<PeerInput> {
-    loop {
-        match fb.poll(stream)? {
-            PeerInput::Idle => {
-                let Some(dl) = deadline else {
-                    std::thread::sleep(IDLE_POLL);
-                    continue;
-                };
-                if Instant::now() >= dl {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "peer never sent a request",
-                    ));
-                }
-                std::thread::sleep(IDLE_POLL);
+    match fb.poll(stream)? {
+        PeerInput::Idle => {
+            if nsrun::shutdown_requested(&SHUTDOWN) || tie.as_mut().is_some_and(StdinTie::closed) {
+                return Ok(PeerInput::Idle);
             }
-            other => return Ok(other),
+            let wait = match deadline {
+                Some(dl) => {
+                    let left = dl.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "peer never sent a request",
+                        ));
+                    }
+                    left.min(poll_wait::IDLE_SAFETY_TIMEOUT)
+                }
+                None => poll_wait::IDLE_SAFETY_TIMEOUT,
+            };
+            let _ = poll_wait::wait_readable(
+                &[stream.as_raw_fd()],
+                tie.as_ref().map(StdinTie::raw_fd),
+                pause,
+                None,
+                wait,
+            )?;
+            Ok(PeerInput::Idle)
         }
+        other => Ok(other),
     }
 }
 
@@ -192,7 +216,7 @@ fn apply_defaults(spec: &mut ContainerSpec, ctx: &SessionCtx) {
 /// pause still ends the engine promptly.
 fn pause_idle(pause: &mut Option<Child>) -> Option<Outcome> {
     let child = pause.as_mut()?;
-    match child.next_event(IDLE_POLL) {
+    match child.next_event(Duration::ZERO) {
         Ok(Some(Output::Exited(_))) => {
             child.cleanup();
             *pause = None;
@@ -311,8 +335,10 @@ fn run_one(
     spec: ContainerSpec,
     listener: &UnixListener,
     fb: &mut FrameBuffer,
+    tie: &mut Option<StdinTie>,
 ) -> io::Result<Outcome> {
     let id = spec.id.clone();
+    let stream_stdio = spec.stream_stdio;
     // T4.13 M4 (Q53): execs inherit the container's merged env + security
     // identity (uid/gid/caps/no_new_privs/cgroup).
     let mut log = match spec
@@ -360,13 +386,14 @@ fn run_one(
     let mut live_exec: Option<(String, nsrun::ExecProc)> = None;
     let mut exec_seq: u64 = 0;
     loop {
-        if nsrun::shutdown_requested(&SHUTDOWN) {
+        if nsrun::shutdown_requested(&SHUTDOWN) || tie.as_mut().is_some_and(StdinTie::closed) {
             finish_exec(stream, &mut live_exec);
             stop(&mut child);
             let _ = log.as_mut().map(|l| l.finish());
             notify(stream, "engine shutting down; container killed");
             return Ok(Outcome::Exit);
         }
+        let mut progressed = false;
         // Client first: signals and execs must not wait behind output.
         match fb.poll(stream)? {
             PeerInput::Eof => {
@@ -378,6 +405,7 @@ fn run_one(
                 return Ok(Outcome::Continue);
             }
             PeerInput::Frame(frame) => {
+                progressed = true;
                 if let Some(Outcome::Exit) = peer_request(
                     stream,
                     frame,
@@ -396,22 +424,24 @@ fn run_one(
         if let Some((exec_id, proc)) = live_exec.as_mut() {
             if let exec::Progress::Done = exec::pump(exec_id, proc, stream)? {
                 live_exec = None;
+                progressed = true;
             }
         }
-        let slice = if live_exec.is_some() {
-            EXEC_ACTIVE_SLICE
-        } else {
-            EVENT_SLICE
-        };
-        match child.next_event(slice) {
+        match child.next_event(Duration::ZERO) {
             Ok(Some(Output::Stdout(bytes))) => {
-                write_output(stream, FrameKind::Stdout, &bytes)?;
-                // Socket write first (a failure there aborts), then the
-                // best-effort log capture (C9: never fatal).
+                progressed = true;
+                if stream_stdio {
+                    write_output(stream, FrameKind::Stdout, &bytes)?;
+                }
+                // Socket write first when streaming (a failure there aborts),
+                // then best-effort log capture (C9: never fatal).
                 log_chunk(&mut log, &id, false, &bytes);
             }
             Ok(Some(Output::Stderr(bytes))) => {
-                write_output(stream, FrameKind::Stderr, &bytes)?;
+                progressed = true;
+                if stream_stdio {
+                    write_output(stream, FrameKind::Stderr, &bytes)?;
+                }
                 log_chunk(&mut log, &id, true, &bytes);
             }
             Ok(Some(Output::Exited(code))) => {
@@ -429,6 +459,16 @@ fn run_one(
                 let _ = log.as_mut().map(|l| l.finish());
                 return Ok(Outcome::Continue);
             }
+        }
+        if !progressed {
+            let budget = poll_wait::run_wait_budget(&child, live_exec.as_ref().map(|(_, p)| p));
+            let _ = poll_wait::wait_readable(
+                &[stream.as_raw_fd(), listener.as_raw_fd()],
+                tie.as_ref().map(StdinTie::raw_fd),
+                Some(&child),
+                live_exec.as_ref().map(|(_, p)| p),
+                budget,
+            )?;
         }
     }
 }
@@ -533,8 +573,8 @@ fn peer_request(
 /// Replays output collected while waiting for the exec pid report.
 fn replay_exec_output(stream: &mut UnixStream, out: Output) -> io::Result<()> {
     match out {
-        Output::Stdout(b) => write_output(stream, FrameKind::Stdout, &b),
-        Output::Stderr(b) => write_output(stream, FrameKind::Stderr, &b),
+        Output::Stdout(b) => write_output(stream, FrameKind::ExecStdout, &b),
+        Output::Stderr(b) => write_output(stream, FrameKind::ExecStderr, &b),
         Output::Exited(_) => Ok(()), // the pump reaps it properly
     }
 }
@@ -606,154 +646,5 @@ fn wire_write(stream: &mut UnixStream, kind: FrameKind, payload: &[u8]) -> io::R
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-
-    /// A private listener path per test; `std::env::temp_dir` is `/tmp`.
-    fn listening() -> (UnixListener, UnixStream, PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "engine-session-{}-{}.sock",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let listener = UnixListener::bind(&path).expect("bind");
-        let client = UnixStream::connect(&path).expect("connect");
-        (listener, client, path)
-    }
-
-    fn ctx() -> SessionCtx {
-        SessionCtx {
-            netns_default: None,
-            log_default: None,
-            mounts_default: Vec::new(),
-        }
-    }
-
-    /// Test-side reader: the engine frames identically to engine-proto's
-    /// canonical `read_frame` (u32 LE length + kind byte + payload).
-    fn recv_event(stream: &mut UnixStream) -> Event {
-        let frame = engine_proto::read_frame(stream)
-            .expect("read frame")
-            .expect("a frame, not EOF");
-        decode_json(&frame.payload).expect("event json")
-    }
-
-    #[test]
-    fn busy_reply_answers_a_pending_peer_then_closes_it() {
-        let (listener, mut client, path) = listening();
-        listener.set_nonblocking(true).expect("nonblocking");
-        reply_busy(&listener);
-        match recv_event(&mut client) {
-            Event::Error { message } => {
-                assert_eq!(message, "engine busy: one container at a time")
-            }
-            other => panic!("expected busy error, got {other:?}"),
-        }
-        // The peer is dropped, not parked: the next read is a clean EOF.
-        assert!(engine_proto::read_frame(&mut client)
-            .expect("eof read")
-            .is_none());
-        drop(client);
-        let _ = std::fs::remove_file(path);
-    }
-
-    /// A sink whose every write fails, standing in for a full disk (C9).
-    struct FailingSink;
-
-    impl LogSink for FailingSink {
-        fn chunk(&mut self, _: bool, _: &[u8]) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "simulated ENOSPC",
-            ))
-        }
-
-        fn finish(&mut self) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "simulated ENOSPC",
-            ))
-        }
-    }
-
-    #[test]
-    fn a_log_write_error_stops_capture_instead_of_the_session() {
-        let mut log = Some(FailingSink);
-        // C9: the failing write must fall through -- no Result to `?`, no
-        // panic -- and the session keeps running.
-        log_chunk(&mut log, "c1", false, b"hello\n");
-        assert!(log.is_none(), "capture must stop after the first failure");
-        // Idempotent: every later chunk is a no-op, so the operator gets one
-        // warning per container instead of one per output chunk.
-        log_chunk(&mut log, "c1", true, b"more\n");
-        assert!(log.is_none());
-    }
-
-    #[test]
-    fn a_log_finish_error_stops_capture_instead_of_the_session() {
-        let mut log = Some(FailingSink);
-        log_finish(&mut log, "c1");
-        assert!(
-            log.is_none(),
-            "a failed exit flush must not abort the session"
-        );
-        log_finish(&mut log, "c1");
-    }
-
-    #[test]
-    fn capture_survives_a_healthy_writer() {
-        // The degrade must be edge-triggered: a writer that works is kept.
-        let dir = std::env::temp_dir().join(format!("engine-session-log-{}", std::process::id()));
-        let path = dir.join("c.log");
-        let _ = std::fs::remove_file(&path);
-        let mut log = Some(LogWriter::open(&path).expect("open log"));
-        log_chunk(&mut log, "c1", false, b"line\n");
-        assert!(log.is_some(), "a working writer is never dropped");
-        log_finish(&mut log, "c1");
-        assert!(log.is_some());
-        let text = std::fs::read_to_string(&path).expect("log text");
-        assert!(text.ends_with(" stdout F line\n"), "got {text:?}");
-        drop(log);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// The real failure mode from the field: the log file is on a full
-    /// filesystem. `/dev/full` answers every write with ENOSPC.
-    #[test]
-    fn a_full_disk_degrades_log_capture_instead_of_aborting() {
-        const FULL: &str = "/dev/full";
-        if !std::path::Path::new(FULL).exists() {
-            eprintln!("skipping: {FULL} is not present on this system");
-            return;
-        }
-        let mut log = Some(LogWriter::open(std::path::Path::new(FULL)).expect("open /dev/full"));
-        log_chunk(&mut log, "c-full", false, b"hello\n");
-        assert!(
-            log.is_none(),
-            "ENOSPC must stop capture, never the container"
-        );
-        // The writer is gone, so nothing is retried against the full disk.
-        log_chunk(&mut log, "c-full", true, b"more\n");
-        log_finish(&mut log, "c-full");
-    }
-
-    #[test]
-    fn an_empty_handshake_is_a_clean_continue() {
-        let (listener, client, path) = listening();
-        let (server_side, _) = listener.accept().expect("accept");
-        // Half-close: the engine sees EOF instead of a wedged read timeout.
-        client
-            .shutdown(std::net::Shutdown::Write)
-            .expect("shutdown");
-        assert_eq!(
-            handle(server_side, &listener, &ctx(), &mut None).expect("session"),
-            Outcome::Continue
-        );
-        drop(client);
-        let _ = std::fs::remove_file(path);
-    }
-}
+#[path = "session_tests.rs"]
+mod tests;

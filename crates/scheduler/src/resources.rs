@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
-use crate::plugin::NodeInfo;
+use crate::plugin::{NodeInfo, Snapshot};
 
 /// Quantity parsing is re-exported from `common` since T4.9 — one SSOT
 /// shared with the kubelet's runtime-side mapping (the doc and tests below
@@ -35,16 +35,21 @@ pub fn escape_pointer_token(token: &str) -> String {
 /// Total request of one resource across a pod's containers (+ init
 /// containers — v1 approximation: upstream sums max(running, init); init
 /// containers run before regular ones, so summing both is the safe bound).
-pub fn pod_request(pod: &Value, resource: &str) -> f64 {
-    let key = escape_pointer_token(resource);
-    let containers = ["/spec/containers", "/spec/initContainers"];
+/// Zero-allocation direct map lookup for `pod` resource request (`cpu`,
+/// `memory`, `nvidia.com/gpu`, etc. — no RFC 6901 pointer escaping needed).
+pub(crate) fn fast_pod_request(pod: &Value, resource: &str) -> f64 {
+    let Some(spec) = pod.get("spec") else {
+        return 0.0;
+    };
     let mut total = 0.0;
-    for path in containers {
-        if let Some(list) = pod.pointer(path).and_then(|v| v.as_array()) {
+    for field in ["containers", "initContainers"] {
+        if let Some(list) = spec.get(field).and_then(Value::as_array) {
             for c in list {
                 if let Some(q) = c
-                    .pointer(&format!("/resources/requests/{key}"))
-                    .and_then(|v| v.as_str())
+                    .get("resources")
+                    .and_then(|r| r.get("requests"))
+                    .and_then(|r| r.get(resource))
+                    .and_then(Value::as_str)
                     .and_then(parse_quantity)
                 {
                     total += q;
@@ -53,9 +58,11 @@ pub fn pod_request(pod: &Value, resource: &str) -> f64 {
         }
     }
     if total == 0.0 {
-        if let Some(q) = pod
-            .pointer(&format!("/spec/resources/requests/{key}"))
-            .and_then(|v| v.as_str())
+        if let Some(q) = spec
+            .get("resources")
+            .and_then(|r| r.get("requests"))
+            .and_then(|r| r.get(resource))
+            .and_then(Value::as_str)
             .and_then(parse_quantity)
         {
             total += q;
@@ -64,18 +71,26 @@ pub fn pod_request(pod: &Value, resource: &str) -> f64 {
     total
 }
 
+/// Zero-allocation direct map lookup for `/status/<section>/<resource>`.
+pub(crate) fn fast_node_quantity_opt(node: &Value, section: &str, resource: &str) -> Option<f64> {
+    node.get("status")
+        .and_then(|s| s.get(section))
+        .and_then(|m| m.get(resource))
+        .and_then(Value::as_str)
+        .and_then(parse_quantity)
+}
+
+pub fn pod_request(pod: &Value, resource: &str) -> f64 {
+    fast_pod_request(pod, resource)
+}
+
 /// Allocatable of one resource; falls back to `status.capacity`; a node with
 /// neither is a **logical node**: unbounded (Q23, logged once per name).
 pub fn node_allocatable(node: &Value, resource: &str) -> f64 {
-    let key = escape_pointer_token(resource);
-    for path in ["/status/allocatable", "/status/capacity"] {
-        if let Some(q) = node
-            .pointer(&format!("{path}/{key}"))
-            .and_then(|v| v.as_str())
-            .and_then(parse_quantity)
-        {
-            return q;
-        }
+    if let Some(q) = fast_node_quantity_opt(node, "allocatable", resource)
+        .or_else(|| fast_node_quantity_opt(node, "capacity", resource))
+    {
+        return q;
     }
     log_logical_node(node);
     f64::INFINITY
@@ -83,7 +98,11 @@ pub fn node_allocatable(node: &Value, resource: &str) -> f64 {
 
 /// Sum of requests already placed on a node (assigned pods only).
 pub fn node_requested(info: &NodeInfo, resource: &str) -> f64 {
-    let pod_sum: f64 = info.pods.iter().map(|p| pod_request(p, resource)).sum();
+    let pod_sum: f64 = info
+        .pods
+        .iter()
+        .map(|p| fast_pod_request(p, resource))
+        .sum();
     if common::gpu::is_gpu_resource(resource) {
         let llm_sum: f64 = info
             .llms
@@ -92,7 +111,11 @@ pub fn node_requested(info: &NodeInfo, resource: &str) -> f64 {
             .sum();
         pod_sum + llm_sum
     } else {
-        let llm_sum: f64 = info.llms.iter().map(|l| pod_request(l, resource)).sum();
+        let llm_sum: f64 = info
+            .llms
+            .iter()
+            .map(|l| fast_pod_request(l, resource))
+            .sum();
         pod_sum + llm_sum
     }
 }
@@ -102,10 +125,29 @@ pub fn fits(pod: &Value, info: &NodeInfo) -> bool {
     for resource in ["cpu", "memory"] {
         let alloc = node_allocatable(&info.node, resource);
         if !alloc.is_infinite()
-            && pod_request(pod, resource) > alloc - node_requested(info, resource) + f64::EPSILON
+            && fast_pod_request(pod, resource)
+                > alloc - node_requested(info, resource) + f64::EPSILON
         {
             return false;
         }
+    }
+    true
+}
+
+/// O(1) version of [`fits`] reading precomputed [`NodeStats`] from `snap`.
+pub fn fits_with_snap(pod: &Value, info: &NodeInfo, snap: &Snapshot) -> bool {
+    let Some(stats) = snap.node_stats(info) else {
+        return fits(pod, info);
+    };
+    if !stats.cpu_alloc.is_infinite()
+        && fast_pod_request(pod, "cpu") > stats.cpu_alloc - stats.cpu_req + f64::EPSILON
+    {
+        return false;
+    }
+    if !stats.mem_alloc.is_infinite()
+        && fast_pod_request(pod, "memory") > stats.mem_alloc - stats.mem_req + f64::EPSILON
+    {
+        return false;
     }
     true
 }
@@ -114,17 +156,9 @@ pub fn fits(pod: &Value, info: &NodeInfo) -> bool {
 /// resource has `0` of it (T7.2, Q61 — GPU capacity exists only where the
 /// kubelet's GPU plane published it; a logical node has no GPUs).
 pub fn node_allocatable_strict(node: &Value, resource: &str) -> f64 {
-    let key = escape_pointer_token(resource);
-    for path in ["/status/allocatable", "/status/capacity"] {
-        if let Some(q) = node
-            .pointer(&format!("{path}/{key}"))
-            .and_then(|v| v.as_str())
-            .and_then(parse_quantity)
-        {
-            return q;
-        }
-    }
-    0.0
+    fast_node_quantity_opt(node, "allocatable", resource)
+        .or_else(|| fast_node_quantity_opt(node, "capacity", resource))
+        .unwrap_or(0.0)
 }
 
 /// Effective GPU `(total_capacity, effective_used)` on one node (TODO 02-5).
@@ -133,17 +167,8 @@ pub fn node_allocatable_strict(node: &Value, resource: &str) -> f64 {
 /// prevents double-subtraction on multi-GPU nodes while honoring both freshly
 /// bound workloads before heartbeat and tearing-down ledger holds (GPU4).
 pub fn node_gpu_capacity_and_used(info: &NodeInfo, resource: &str) -> (f64, f64) {
-    let key = escape_pointer_token(resource);
-    let cap = info
-        .node
-        .pointer(&format!("/status/capacity/{key}"))
-        .and_then(Value::as_str)
-        .and_then(parse_quantity);
-    let alloc = info
-        .node
-        .pointer(&format!("/status/allocatable/{key}"))
-        .and_then(Value::as_str)
-        .and_then(parse_quantity);
+    let cap = fast_node_quantity_opt(&info.node, "capacity", resource);
+    let alloc = fast_node_quantity_opt(&info.node, "allocatable", resource);
     let total = match (cap, alloc) {
         (Some(c), _) => c,
         (None, Some(a)) => a,
@@ -155,6 +180,18 @@ pub fn node_gpu_capacity_and_used(info: &NodeInfo, resource: &str) -> (f64, f64)
         _ => 0.0,
     };
     (total, used_by_objects.max(used_by_ledger))
+}
+
+/// O(1) GPU `(total_capacity, effective_used)` reading precomputed `NodeStats`.
+pub fn node_gpu_capacity_and_used_with_snap(
+    info: &NodeInfo,
+    snap: &Snapshot,
+    resource: &str,
+) -> (f64, f64) {
+    match snap.node_stats(info) {
+        Some(stats) => stats.gpu_cap_and_used(resource),
+        None => node_gpu_capacity_and_used(info, resource),
+    }
 }
 
 /// The GPU whole-device fit verdict (T7.2, Q61): `None` fits; otherwise a
@@ -188,7 +225,7 @@ pub fn gpu_fit_reason(pod: &Value, info: &NodeInfo) -> Option<String> {
     None
 }
 
-fn log_logical_node(node: &Value) {
+pub(crate) fn log_logical_node(node: &Value) {
     static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let name = node
         .pointer("/metadata/name")

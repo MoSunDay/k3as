@@ -3,8 +3,8 @@
 //! The Node list is the source of truth: one owned pod per **matching**
 //! node, pinned via `spec.nodeName`. Placement predicate (v1 subset):
 //! `spec.template.spec.nodeSelector` (a plain map: every entry present in
-//! the node's labels -- an absent/empty map matches every node) plus the
-//! FIRST nodeAffinity `nodeSelectorTerms[0].matchExpressions` term
+//! the node's labels -- an absent/empty map matches every node) plus ALL
+//! nodeAffinity `nodeSelectorTerms[].matchExpressions` terms (OR across terms,
 //! (In/NotIn/Exists/DoesNotExist via [`crate::object::selector_matches`]
 //! over a synthesized `{"matchExpressions": [...]}` selector);
 //! terminating nodes never match. Reactions: pods on deleted/non-matching
@@ -73,10 +73,12 @@ pub async fn reconcile(client: &Arc<dyn Client>, ds: &Value) -> Result<(), Contr
         .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
         .collect();
     let (victims, claimed) = placement_victims(&owned, &matching_nodes, short);
+    let mut mutated = false;
     for victim in victims {
         client
             .delete(&Key::new("", "pods", ns, victim.as_str()))
             .await?;
+        mutated = true;
         tracing::debug!(ds = ds_name, pod = %victim, "deleted daemonset pod");
     }
 
@@ -87,19 +89,26 @@ pub async fn reconcile(client: &Arc<dyn Client>, ds: &Value) -> Result<(), Contr
             .create(&Key::new("", "pods", ns, pod_name.as_str()), pod)
             .await
         {
-            Ok(_) => tracing::debug!(ds = ds_name, node = %node_name, "created daemonset pod"),
+            Ok(_) => {
+                mutated = true;
+                tracing::debug!(ds = ds_name, node = %node_name, "created daemonset pod");
+            }
             // Suffix collision: the natural requeue creates the rest.
             Err(e) if e.is_already_exists() => {}
             Err(e) => return Err(e),
         }
     }
 
-    let owned: Vec<Value> = client
-        .list(&prefix)
-        .await?
-        .into_iter()
-        .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
-        .collect();
+    let owned: Vec<Value> = if mutated {
+        client
+            .list(&prefix)
+            .await?
+            .into_iter()
+            .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
+            .collect()
+    } else {
+        owned
+    };
     let placed: Vec<&Value> = owned
         .iter()
         .filter(|p| on_matching_node(p, &matching_nodes))
@@ -145,30 +154,78 @@ fn node_matches(node: &Value, template: &Value) -> bool {
     if is_terminating(node) {
         return false; // deleting node: never a placement target
     }
-    if let Some(sel) = template
-        .pointer("/spec/nodeSelector")
-        .filter(|v| v.as_object().map(|m| !m.is_empty()).unwrap_or(false))
+    let spec = template.get("spec");
+    if let Some(sel) = spec
+        .and_then(|s| s.get("nodeSelector"))
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
     {
         if !selector_matches(node, sel) {
             return false;
         }
     }
-    if let Some(exprs) = template
-        .pointer(concat!(
-            "/spec/affinity/nodeAffinity/",
-            "requiredDuringSchedulingIgnoredDuringExecution/",
-            "nodeSelectorTerms/0/matchExpressions",
-        ))
+    if let Some(terms) = spec
+        .and_then(|s| s.get("affinity"))
+        .and_then(|a| a.get("nodeAffinity"))
+        .and_then(|na| na.get("requiredDuringSchedulingIgnoredDuringExecution"))
+        .and_then(|req| req.get("nodeSelectorTerms"))
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
     {
-        // selector_matches evaluates matchExpressions over metadata.labels.
-        let synth = json!({"matchExpressions": exprs});
-        if !selector_matches(node, &synth) {
+        let labels = node
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(Value::as_object);
+        // K8s OR semantics across nodeSelectorTerms; AND within each term.
+        let matched = terms.iter().any(|term| {
+            let Some(exprs) = term.get("matchExpressions").and_then(Value::as_array) else {
+                return true;
+            };
+            exprs.iter().all(|expr| node_expr_matches(labels, expr))
+        });
+        if !matched {
             return false;
         }
     }
     true
+}
+
+/// Evaluate one K8s `NodeSelectorRequirement` (`In`/`NotIn`/`Exists`/
+/// `DoesNotExist`/`Gt`/`Lt`) against a node's labels.
+fn node_expr_matches(labels: Option<&Map<String, Value>>, expr: &Value) -> bool {
+    let Some(key) = expr.get("key").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(op) = expr.get("operator").and_then(Value::as_str) else {
+        return false;
+    };
+    let actual = labels.and_then(|m| m.get(key)).and_then(Value::as_str);
+    let values = expr.get("values").and_then(Value::as_array);
+    match op {
+        "In" => actual
+            .is_some_and(|a| values.is_some_and(|vs| vs.iter().any(|v| v.as_str() == Some(a)))),
+        "NotIn" => actual
+            .is_none_or(|a| !values.is_some_and(|vs| vs.iter().any(|v| v.as_str() == Some(a)))),
+        "Exists" => actual.is_some(),
+        "DoesNotExist" => actual.is_none(),
+        "Gt" | "Lt" => {
+            let Some(lhs) = actual.and_then(|s| s.parse::<i64>().ok()) else {
+                return false;
+            };
+            let Some(rhs) = values
+                .and_then(|vs| vs.first())
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+            else {
+                return false;
+            };
+            if op == "Gt" {
+                lhs > rhs
+            } else {
+                lhs < rhs
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Pure placement decision (unit-tested): owned pods are examined in name
@@ -319,22 +376,23 @@ mod tests {
     }
 
     #[test]
-    fn terminating_nodes_never_match_and_only_first_term_honored() {
+    fn terminating_nodes_never_match_and_second_term_rescues_node() {
         let mut n = make_node(json!({"agent": "init-pro"}));
         n["metadata"]["deletionTimestamp"] = json!("2026-08-14T00:00:00Z");
         assert!(!node_matches(
             &n,
             &template_with(json!({"agent": "init-pro"}))
         ));
-        // Only the FIRST nodeSelectorTerm is honored (v1 subset): a second,
-        // satisfiable term does not rescue the node.
+        // K8s OR semantics across nodeSelectorTerms: a satisfiable second term
+        // rescues the node while a node matching neither term is rejected.
         let both = json!({"spec": {"affinity": {"nodeAffinity": {
             "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
                 {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["x"]}]},
                 {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["a"]}]},
             ]},
         }}}});
-        assert!(!node_matches(&make_node(json!({"zone": "a"})), &both));
+        assert!(node_matches(&make_node(json!({"zone": "a"})), &both));
+        assert!(!node_matches(&make_node(json!({"zone": "z"})), &both));
     }
 
     fn owned_pod(pod_name: &str, node: Option<&str>, hash: Option<&str>) -> Value {
@@ -432,5 +490,26 @@ mod tests {
         let bare = json!({"metadata": {"labels": {"app": "d"}}, "spec": {}});
         let pod = pod_body(&bare, "default", "ds", "u1", "n1", "abcd1234ef");
         assert!(pod["metadata"].get("annotations").is_none());
+    }
+
+    #[test]
+    fn node_affinity_honors_multiple_terms_or_and_gt_lt() {
+        let node = make_node(json!({"zone": "b", "gpus": "8"}));
+        let multi_term = json!({"spec": {"affinity": {"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [
+                    {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["a"]}]},
+                    {"matchExpressions": [
+                        {"key": "zone", "operator": "In", "values": ["b"]},
+                        {"key": "gpus", "operator": "Gt", "values": ["4"]},
+                        {"key": "gpus", "operator": "Lt", "values": ["16"]},
+                    ]},
+                ],
+            },
+        }}}});
+        assert!(node_matches(&node, &multi_term));
+
+        let small_node = make_node(json!({"zone": "b", "gpus": "2"}));
+        assert!(!node_matches(&small_node, &multi_term));
     }
 }

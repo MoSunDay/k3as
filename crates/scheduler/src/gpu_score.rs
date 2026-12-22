@@ -41,12 +41,13 @@ impl Score for GpuTopologyScore {
     fn weight(&self) -> i64 {
         2
     }
-    fn score(&self, pod: &Value, info: &NodeInfo, _snap: &Snapshot) -> i64 {
+    fn score(&self, pod: &Value, info: &NodeInfo, snap: &Snapshot) -> i64 {
         let req = extract_gpu_requirements(pod);
         if !req.is_gpu_workload() {
             return 0;
         }
-        let (alloc, used) = resources::node_gpu_capacity_and_used(info, &req.resource);
+        let (alloc, used) =
+            resources::node_gpu_capacity_and_used_with_snap(info, snap, &req.resource);
         if alloc <= 0.0 {
             return 0;
         }

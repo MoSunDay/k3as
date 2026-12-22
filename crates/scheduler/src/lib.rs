@@ -35,6 +35,7 @@ pub mod plugin;
 pub mod resources;
 pub mod runner;
 pub mod scores;
+mod snapshot_index;
 
 pub use cycle::{schedule_one, Outcome};
 pub use extender::{ExtenderConfig, ExtenderSet};

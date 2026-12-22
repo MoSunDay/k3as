@@ -133,18 +133,67 @@ pub fn parse_hop_response(raw: &[u8]) -> Result<KubeletReply, String> {
     })
 }
 
-/// Total wire length once a Content-Length-framed response is complete;
-/// `None` keeps the read loop waiting for EOF (chunked / length-less).
+/// Total wire length once a framed response (`204`/`304`/`1xx`,
+/// `Content-Length`, or complete `Transfer-Encoding: chunked`) is complete;
+/// `None` keeps the read loop waiting for more bytes or EOF.
 fn framed_response_len(raw: &[u8]) -> Option<usize> {
-    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let headers = std::str::from_utf8(&raw[..hdr_end]).ok()?;
-    let n = headers.split("\r\n").skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().ok())?
-    })?;
-    Some(hdr_end + n)
+    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let hdr_end = pos + 4;
+    let headers = std::str::from_utf8(&raw[..pos]).ok()?;
+    let mut lines = headers.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if (100..200).contains(&status) || status == 204 || status == 304 {
+        return Some(hdr_end);
+    }
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = value.trim();
+        if n.eq_ignore_ascii_case("content-length") {
+            content_length = v.parse::<usize>().ok();
+        } else if n.eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+    if chunked {
+        return chunked_end(&raw[hdr_end..]).map(|end| hdr_end + end);
+    }
+    content_length.and_then(|n| hdr_end.checked_add(n))
+}
+
+fn chunked_end(body: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    loop {
+        let rel = body.get(pos..)?.windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(body.get(pos..pos + rel)?).ok()?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).ok()?;
+        pos += rel + 2;
+        if size == 0 {
+            if body.get(pos..pos + 2) == Some(b"\r\n") {
+                return Some(pos + 2);
+            }
+            let end = body.get(pos..)?.windows(4).position(|w| w == b"\r\n\r\n")?;
+            return Some(pos + end + 4);
+        }
+        let next = pos.checked_add(size)?.checked_add(2)?;
+        if body.len() < next {
+            return None;
+        }
+        pos = next;
+    }
 }
 
 /// Decode chunked framing `<hex>[;ext]\r\n<data>\r\n`... `0\r\n` + trailers

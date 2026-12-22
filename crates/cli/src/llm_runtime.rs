@@ -76,7 +76,8 @@ pub(crate) async fn spawn_server_llm_router(
     store: Arc<dyn storage::StorageBackend>,
     shutdown: Shutdown,
 ) -> std::io::Result<JoinHandle<()>> {
-    let (rx, watch_task) = router::supervise_llm_storage(store, shutdown.clone());
+    let (rx, watch_task) =
+        router::supervise_llm_storage_with_host_peers(store, true, shutdown.clone());
     let plugins = router::RouterPluginsSpec::LlmFullStack(router::LlmPluginStackConfig::from_env());
     let gw = router::spawn_llm_gateway(listen, rx, plugins, shutdown).await?;
     Ok(tokio::spawn(async move {
@@ -97,8 +98,12 @@ pub(crate) async fn spawn_agent_llm_router(
     let Some(addr) = listen else {
         return Ok(());
     };
-    let (rx, watch_task) =
-        router::supervise_llm_http(url.to_string(), token.clone(), shutdown.clone());
+    let (rx, watch_task) = router::supervise_llm_http_with_host_peers(
+        url.to_string(),
+        token.clone(),
+        true,
+        shutdown.clone(),
+    );
     let plugins = router::RouterPluginsSpec::LlmFullStack(router::LlmPluginStackConfig::from_env());
     let gw = router::spawn_llm_gateway(addr, rx, plugins, shutdown).await?;
     let task = tokio::spawn(async move {

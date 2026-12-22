@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 /// How long the socket take to appear after spawn (bind is immediate
 /// after the pause child, so this only guards a wedged binary).
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
-const SOCKET_POLL: Duration = Duration::from_millis(50);
-/// Reap poll period (`reap` / `kill_and_reap`).
-const REAP_POLL: Duration = Duration::from_millis(20);
+const SOCKET_POLL_MIN: Duration = Duration::from_millis(1);
+const SOCKET_POLL_MAX: Duration = Duration::from_millis(25);
+/// Reap poll backoff bounds (`reap` / `kill_and_reap`).
+const REAP_POLL_MIN: Duration = Duration::from_millis(1);
+const REAP_POLL_MAX: Duration = Duration::from_millis(20);
 /// D: how long an ABANDONED child (boot failure) gets between the SIGKILL
 /// and "left to init" ([`settle`]).
 const ABANDON_GRACE: Duration = Duration::from_secs(5);
@@ -114,14 +116,17 @@ pub(crate) async fn wait_socket(socket: &Path) -> io::Result<()> {
 /// [`wait_socket`] with an explicit budget (the unit-test seam).
 async fn wait_socket_within(socket: &Path, wait: Duration) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + wait;
+    let mut step = SOCKET_POLL_MIN;
     while !socket.exists() {
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("engine never bound {}", socket.display()),
             ));
         }
-        tokio::time::sleep(SOCKET_POLL).await;
+        tokio::time::sleep(step.min(deadline - now)).await;
+        step = (step * 2).min(SOCKET_POLL_MAX);
     }
     Ok(())
 }
@@ -130,14 +135,17 @@ async fn wait_socket_within(socket: &Path, wait: Duration) -> io::Result<()> {
 /// `Ok(false)` = still alive at the deadline.
 fn wait_bounded(child: &mut Child, grace: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + grace;
+    let mut step = REAP_POLL_MIN;
     loop {
         if child.try_wait()?.is_some() {
             return Ok(true);
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(false);
         }
-        std::thread::sleep(REAP_POLL);
+        std::thread::sleep(step.min(deadline - now));
+        step = (step * 2).min(REAP_POLL_MAX);
     }
 }
 

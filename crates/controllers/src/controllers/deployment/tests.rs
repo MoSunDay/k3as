@@ -357,3 +357,40 @@ async fn vi_rolling_update_canary_shape_never_engages_the_hold() {
     assert_eq!(rs_spec(&client, &rs_name_of(&template_v2())).await, 1);
     assert_eq!(rs_spec(&client, &rs_name_of(&template_v1())).await, 1);
 }
+
+#[tokio::test]
+async fn match_expressions_only_deployment_stamps_pod_template_hash_in_rs_selector() {
+    let client = setup().await;
+    let tmpl = template_v1();
+    let dep = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": "expr-dep", "namespace": "default", "uid": "u-expr", "generation": 1 },
+        "spec": {
+            "replicas": 1,
+            "selector": {
+                "matchExpressions": [{ "key": "app", "operator": "In", "values": ["demo"] }]
+            },
+            "template": tmpl
+        }
+    });
+    let key = Key::new("apps", "deployments", "default", "expr-dep");
+    let dep = client.create(&key, dep).await.unwrap();
+    reconcile(&client, &dep, T0).await.unwrap();
+    let rss = client
+        .list(&KeyPrefix::new(
+            "apps",
+            "replicasets",
+            Some("default".to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rss.len(), 1);
+    let hash = rss[0]
+        .pointer("/spec/selector/matchLabels/pod-template-hash")
+        .and_then(Value::as_str);
+    assert!(
+        hash.is_some_and(|h| !h.is_empty()),
+        "matchExpressions-only Deployment must still stamp pod-template-hash into RS selector"
+    );
+}

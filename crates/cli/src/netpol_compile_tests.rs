@@ -282,3 +282,147 @@ fn namespace_selector_peer() {
         ]
     );
 }
+
+/// Round-4 (09-2) benchmark: 500 pods (250 local on n1) across 10 namespaces
+/// and 50 NetworkPolicies with podSelector, namespaceSelector, and ipBlock
+/// rules. Compares O(N_local * P * R * N_cluster) per-pod recomputation vs
+/// per-namespace policy precompilation + label inverted indexing.
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture"]
+fn bench_netpol_compile_500_pods_50_policies() {
+    use std::time::Instant;
+
+    let mut pod_items = Vec::with_capacity(500);
+    for i in 0..500usize {
+        let ns = format!("ns-{}", i % 10);
+        let node = if i % 2 == 0 { "n1" } else { "n2" };
+        let tier = match i % 3 {
+            0 => "web",
+            1 => "api",
+            _ => "db",
+        };
+        pod_items.push(json!({
+            "metadata": {
+                "name": format!("pod-{i:04}"),
+                "namespace": ns,
+                "uid": format!("{i:012x}-0000-0000-0000-000000000000"),
+                "labels": {
+                    "app": format!("svc-{}", i % 5),
+                    "tier": tier,
+                    "env": "prod"
+                }
+            },
+            "spec": { "nodeName": node },
+            "status": { "podIP": format!("10.42.{}.{}", i / 250, (i % 250) + 1) }
+        }));
+    }
+    let pods_val = pods(pod_items);
+
+    let ns_items: Vec<Value> = (0..10usize)
+        .map(|i| {
+            json!({
+                "metadata": {
+                    "name": format!("ns-{i}"),
+                    "labels": { "team": format!("team-{}", i % 3), "tier": if i % 2 == 0 { "gold" } else { "silver" } }
+                }
+            })
+        })
+        .collect();
+    let nss_val = nss(json!({ "items": ns_items }));
+
+    let mut pol_items = Vec::with_capacity(50);
+    for ns_idx in 0..10usize {
+        let ns = format!("ns-{ns_idx}");
+        for k in 0..5usize {
+            let selector = if k == 0 {
+                json!({})
+            } else {
+                json!({ "matchLabels": { "app": format!("svc-{k}") } })
+            };
+            pol_items.push(json!({
+                "metadata": { "name": format!("pol-{ns_idx}-{k}"), "namespace": ns },
+                "spec": {
+                    "podSelector": selector,
+                    "policyTypes": ["Ingress", "Egress"],
+                    "ingress": [
+                        {
+                            "from": [
+                                { "podSelector": { "matchLabels": { "tier": "web" } } },
+                                { "namespaceSelector": { "matchLabels": { "tier": "gold" } },
+                                  "podSelector": { "matchLabels": { "tier": "api" } } }
+                            ],
+                            "ports": [
+                                { "protocol": "TCP", "port": 8080 },
+                                { "protocol": "TCP", "port": 8443 }
+                            ]
+                        }
+                    ],
+                    "egress": [
+                        {
+                            "to": [
+                                { "podSelector": { "matchLabels": { "tier": "db" } } },
+                                { "ipBlock": { "cidr": "10.96.0.0/16", "except": ["10.96.1.0/24"] } }
+                            ],
+                            "ports": [{ "protocol": "TCP", "port": 5432 }]
+                        }
+                    ]
+                }
+            }));
+        }
+    }
+    let pols_val = policies(Value::Array(pol_items));
+
+    let sample = compile_netpol(&pods_val, &pols_val, &nss_val, "n1");
+    let chain_count = sample.chains.len();
+    let total_rules: usize = sample.chains.values().map(|v| v.len()).sum();
+
+    let iters = 10usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let prog = compile_netpol(&pods_val, &pols_val, &nss_val, "n1");
+        assert_eq!(prog.chains.len(), chain_count);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "BENCH_JSON: {{\"bench\":\"netpol_compile_500_50\",\"iters\":{iters},\"chains\":{chain_count},\"total_rules\":{total_rules},\"elapsed_ms\":{elapsed_ms:.3}}}"
+    );
+}
+
+/// Bug B37: `endPort` port ranges compile to `--dport <port>:<endPort>`,
+/// `endPort == port` simplifies to `--dport <port>`, and invalid `endPort`
+/// (`< port`, `> 65535`, or non-integer) is skipped fail-closed. Also verifies
+/// missing `metadata.namespace` defaults to `"default"`.
+#[test]
+fn end_port_ranges_and_fail_closed_invalid_end_port() {
+    let mut web = pod("web", WEB_UID, "10.42.0.5", "n1", json!({"app": "web"}));
+    web["metadata"].as_object_mut().unwrap().remove("namespace");
+    let prog = compile_netpol(
+        &pods(vec![web]),
+        &policies(json!([{
+            "metadata": {"name": "ranges"},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": "web"}},
+                "ingress": [{
+                    "ports": [
+                        {"protocol": "TCP", "port": 8000, "endPort": 8010},
+                        {"protocol": "UDP", "port": 5300, "endPort": 5300},
+                        {"protocol": "TCP", "port": 9000, "endPort": 8999},
+                        {"protocol": "TCP", "port": 9100, "endPort": 70000},
+                        {"protocol": "TCP", "port": 9200, "endPort": "bad"}
+                    ]
+                }]
+            }
+        }])),
+        &nss(json!({"items": [{"metadata": {"name": "default"}}]})),
+        "n1",
+    );
+    assert_eq!(
+        rules_of(&prog, WEB_CHAIN_I),
+        vec![
+            "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT".to_string(),
+            "-p tcp --dport 8000:8010 -j ACCEPT".to_string(),
+            "-p udp --dport 5300 -j ACCEPT".to_string(),
+            "-j REJECT".to_string(),
+        ]
+    );
+}

@@ -336,6 +336,7 @@ pub fn sandbox_spec(inputs: &SandboxInputs) -> ContainerSpec {
         host_root: false,
         pause: false,
         log_path: None,
+        stream_stdio: true,
         no_new_privs: true,
         caps: 0,
         cgroup_name: Some(cgroup_name(&inputs.attempt_id)),

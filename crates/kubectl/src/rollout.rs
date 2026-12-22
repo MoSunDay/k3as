@@ -10,11 +10,13 @@
 //!   changes, and maps the final state to an [`Outcome`].
 
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::http::HttpClient;
+use crate::http_watch::{WatchItem, WatchOpen, WatchOpenError};
 
 /// Poll cadence for the Q21 poll-GET loop.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -89,6 +91,16 @@ pub(crate) fn evaluate(dep: &Value) -> Eval {
         };
     }
 
+    if dep["spec"]["paused"].as_bool() == Some(true) {
+        return Eval {
+            done: false,
+            message: format!(
+                "Waiting for deployment \"{name}\" rollout to finish: deployment is paused"
+            ),
+            hard_error: false,
+        };
+    }
+
     if updated == spec_replicas
         && replicas == spec_replicas
         && available == spec_replicas
@@ -122,6 +134,40 @@ pub(crate) fn evaluate(dep: &Value) -> Eval {
 /// `timeout` elapses. Waiting messages go to stdout as they change; the
 /// final success line is printed to stdout, terminal errors are returned in
 /// the [`Outcome`] for the caller to route to stderr.
+/// Emit progress text if changed and return a terminal [`Outcome`] when the
+/// rollout completed or failed.
+fn apply_eval(body: &Value, last_message: &mut Option<String>) -> Option<Outcome> {
+    let eval = evaluate(body);
+    if !eval.done && last_message.as_deref() != Some(eval.message.as_str()) {
+        println!("{}", eval.message);
+        let _ = std::io::stdout().flush();
+        *last_message = Some(eval.message.clone());
+    }
+    if eval.hard_error {
+        return Some(Outcome::Failure(format!("error: {}", eval.message)));
+    }
+    if eval.done {
+        println!("{}", eval.message);
+        let _ = std::io::stdout().flush();
+        return Some(Outcome::Success(eval.message));
+    }
+    None
+}
+
+fn percent_encode_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Watch (with automatic fallback to 250ms GET polling for servers without watch
+/// support) until the rollout finishes, the deadline trips, or `timeout` elapses.
 pub(crate) async fn rollout_status(
     http: &HttpClient,
     ns: &str,
@@ -134,25 +180,32 @@ pub(crate) async fn rollout_status(
         .filter(|t| *t > Duration::ZERO)
         .map(|t| Instant::now() + t);
     let mut last_message: Option<String> = None;
+    let mut watch_supported = true;
 
     loop {
-        match http.get_json(&path).await {
+        let get_res = match deadline {
+            Some(d) => {
+                if Instant::now() >= d {
+                    return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                }
+                match tokio::time::timeout_at(d, http.get_json(&path)).await {
+                    Ok(r) => r,
+                    Err(_) => return Outcome::Timeout(TIMEOUT_MSG.to_string()),
+                }
+            }
+            None => http.get_json(&path).await,
+        };
+
+        let resource_version = match get_res {
             Ok((status, body)) => match status {
                 200 => {
-                    let eval = evaluate(&body);
-                    if !eval.done && last_message.as_deref() != Some(eval.message.as_str()) {
-                        println!("{}", eval.message);
-                        let _ = std::io::stdout().flush();
-                        last_message = Some(eval.message.clone());
+                    if let Some(outcome) = apply_eval(&body, &mut last_message) {
+                        return outcome;
                     }
-                    if eval.hard_error {
-                        return Outcome::Failure(format!("error: {}", eval.message));
-                    }
-                    if eval.done {
-                        println!("{}", eval.message);
-                        let _ = std::io::stdout().flush();
-                        return Outcome::Success(eval.message);
-                    }
+                    body["metadata"]["resourceVersion"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                 }
                 404 => {
                     return Outcome::Failure(format!(
@@ -161,12 +214,92 @@ pub(crate) async fn rollout_status(
                 }
                 code => return Outcome::Failure(server_error(code, &body)),
             },
-            Err(e) => return Outcome::Failure(connection_message(http, &e)),
-        }
+            Err(e) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                }
+                return Outcome::Failure(connection_message(http, &e));
+            }
+        };
 
         if single_attempt {
             return Outcome::Timeout(TIMEOUT_MSG.to_string());
         }
+
+        if watch_supported {
+            if let Some(rv) = resource_version {
+                let watch_secs = match deadline {
+                    Some(d) => {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                        }
+                        rem.as_secs().clamp(1, 300)
+                    }
+                    None => 300,
+                };
+                let watch_path = format!(
+                    "/apis/apps/v1/namespaces/{ns}/deployments?watch=1&fieldSelector=metadata.name%3D{}&resourceVersion={}&timeoutSeconds={watch_secs}",
+                    percent_encode_param(name),
+                    percent_encode_param(&rv),
+                );
+                match http.open_watch(&watch_path, deadline).await {
+                    Ok(WatchOpen::Stream(mut stream)) => loop {
+                        match stream.next_item(deadline).await {
+                            Ok(WatchItem::Event { event_type, object }) => {
+                                if event_type == "DELETED" {
+                                    return Outcome::Failure(format!(
+                                        "Error from server (NotFound): deployments \"{name}\" not found"
+                                    ));
+                                }
+                                if event_type == "ERROR" {
+                                    break;
+                                }
+                                if let Some(outcome) = apply_eval(&object, &mut last_message) {
+                                    return outcome;
+                                }
+                            }
+                            Ok(WatchItem::NonWatch) => {
+                                watch_supported = false;
+                                break;
+                            }
+                            Ok(WatchItem::Eof) => break,
+                            Ok(WatchItem::TimedOut) => {
+                                return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                            }
+                            Err(e) => {
+                                if deadline.is_some_and(|d| Instant::now() >= d) {
+                                    return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                                }
+                                return Outcome::Failure(connection_message(http, &e));
+                            }
+                        }
+                    },
+                    Ok(WatchOpen::Status(410, _)) => continue,
+                    Ok(WatchOpen::Status(404 | 405 | 501, _)) => {
+                        watch_supported = false;
+                    }
+                    Ok(WatchOpen::Status(code, body)) => {
+                        return Outcome::Failure(server_error(code, &body));
+                    }
+                    Err(WatchOpenError::TimedOut) => {
+                        return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                    }
+                    Err(WatchOpenError::Transport(e)) => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Outcome::Timeout(TIMEOUT_MSG.to_string());
+                        }
+                        return Outcome::Failure(connection_message(http, &e));
+                    }
+                }
+                if watch_supported {
+                    continue;
+                }
+            } else {
+                watch_supported = false;
+            }
+        }
+
         match deadline {
             Some(d) => {
                 let now = Instant::now();
@@ -336,6 +469,22 @@ mod tests {
         assert_eq!(
             e.message,
             "Waiting for deployment spec update to be observed"
+        );
+    }
+
+    #[test]
+    fn evaluate_paused_deployment_reports_paused() {
+        let mut dep = deployment(
+            "web",
+            3,
+            serde_json::json!({"observedGeneration": 1, "replicas": 3, "updatedReplicas": 1, "availableReplicas": 1}),
+        );
+        dep["spec"]["paused"] = serde_json::json!(true);
+        let e = evaluate(&dep);
+        assert!(!e.done && !e.hard_error);
+        assert_eq!(
+            e.message,
+            "Waiting for deployment \"web\" rollout to finish: deployment is paused"
         );
     }
 }

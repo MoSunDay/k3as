@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::agent_exec::status::{last_confirmed_body, patch_if_changed_when, PatchOutcome};
 use crate::agent_exec::{dedupe_id, fail_cond, patch_if_changed, run_attempt, Written};
@@ -48,10 +48,15 @@ use crate::agent_objects as objs;
 use crate::agent_sandbox::sweep_stale_attempt_dirs;
 use crate::agent_sandbox_plan::retry_delay;
 use crate::http::HttpJson;
-use crate::watch_backoff::{log_watch_pause, watch_pause};
 
 #[path = "agents_slot.rs"] // T7.7 review: token-fenced per-attempt kill-slot lease
 mod slot;
+
+#[path = "agents_watch.rs"] // event-driven LIST + WATCH loop with Notify wakeup
+mod agent_watch;
+
+#[cfg(test)]
+use agent_watch::watch_cycle;
 
 #[cfg(test)] // the token-fence identity and the raw release path are test seams
 pub(crate) use slot::release_slot;
@@ -244,6 +249,7 @@ pub fn spawn_agent_runner(
     let desired: Desired = Arc::new(Mutex::new(BTreeMap::new()));
     let killers: Killers = Arc::new(Mutex::new(BTreeMap::new()));
     let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
+    let wake = Arc::new(Notify::new());
     // H4 (C14): boot sweep BEFORE the loops start, so no attempt of this
     // boot can race it (bounded: only `<data>/agent-sandbox/<id>` trees
     // whose engine socket is gone; the data dir is small at boot).
@@ -253,186 +259,30 @@ pub fn spawn_agent_runner(
             "agent runner: removed stale sandbox attempt dirs (C14)");
     }
     vec![
-        tokio::spawn(watch_task(
+        tokio::spawn(agent_watch::watch_task(
             client.clone(),
             cfg.node_name.clone(),
             desired.clone(),
             killers.clone(),
+            wake.clone(),
             shutdown.clone(),
         )),
-        tokio::spawn(run_task(
+        tokio::spawn(run_task_with_wake(
             client,
             Arc::new(cfg),
             desired,
             killers,
             written,
+            wake,
             shutdown,
         )),
     ]
 }
 
-/// Task 1: LIST + watch the agent collection (client-side nodeName filter).
-/// D (K10): the re-LIST pause backs off along the shared curve
-/// ([`watch_pause`]: 500 ms doubling to 5 min, reset by a cycle that ran
-/// over a minute) instead of a flat 500 ms -- an apiserver that is down
-/// costs one request per pause, not two per second.
-async fn watch_task(
-    client: Arc<HttpJson>,
-    node_name: String,
-    desired: Desired,
-    killers: Killers,
-    shutdown: infra::Shutdown,
-) {
-    let mut failures = 0u32;
-    loop {
-        if shutdown.is_triggered() {
-            return;
-        }
-        let started = Instant::now();
-        let ended = match watch_cycle(&client, &node_name, &desired, &killers, &shutdown).await {
-            Ok(()) => None,
-            Err(_) if shutdown.is_triggered() => return,
-            Err(e) => Some(e),
-        };
-        let (streak, pause) = watch_pause(failures, started.elapsed());
-        failures = streak;
-        if let Some(e) = ended {
-            log_watch_pause("agent runner: watch", &e, failures, pause);
-        }
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(pause) => {}
-        }
-    }
-}
-
-async fn watch_cycle(
-    client: &HttpJson,
-    node_name: &str,
-    desired: &Desired,
-    killers: &Killers,
-    shutdown: &infra::Shutdown,
-) -> Result<(), String> {
-    let (code, list) = client
-        .get_json(AGENTS_PATH)
-        .await
-        .map_err(|e| e.to_string())?;
-    if code != 200 {
-        return Err(format!("agent LIST returned {code}"));
-    }
-    let mut map = BTreeMap::new();
-    for item in list
-        .pointer("/items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if objs::agent_node(item).as_deref() != Some(node_name) {
-            continue;
-        }
-        if let Some(view) = objs::agent_view(item) {
-            let key = view.key.clone();
-            map.insert(
-                key,
-                AgentRecord {
-                    view,
-                    raw: item.clone(),
-                },
-            );
-        }
-    }
-    // A DELETE missed during a watch gap still kills an in-flight execution.
-    let live: BTreeSet<String> = map.keys().cloned().collect();
-    let stale: Vec<String> = killers
-        .lock()
-        .await
-        .keys()
-        .filter(|k| !live.contains(*k))
-        .cloned()
-        .collect();
-    for key in stale {
-        cancel_slot(killers, &key, None, false).await;
-    }
-    // A same-name object re-created under another uid is "live", so the
-    // stale sweep above keeps its key -- signal the OLD instance's attempt
-    // explicitly (Q37 review). Its slot stays leased until its teardown
-    // is over, and only then does the new instance's attempt start (the
-    // no-overlap lease, `agents_slot.rs`).
-    for (key, record) in &map {
-        // L4: the relisted body is the reset's own write only when it says
-        // so (`Pending`/`Restarted`); a Running record leaves the marker.
-        let reset_echo = objs::is_reset_echo(&record.raw);
-        cancel_slot(killers, key, Some(&record.view.uid), reset_echo).await;
-    }
-    *desired.lock().await = map;
-    let rv = list
-        .pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("0");
-    let mut conn = client
-        .watch(&format!("{AGENTS_PATH}?watch=1&resourceVersion={rv}"))
-        .await
-        .map_err(|e| e.to_string())?;
-    loop {
-        let line = tokio::select! {
-            _ = shutdown.cancelled() => return Err("shutdown".into()),
-            line = conn.next_line() => line,
-        };
-        let Some(line) = line else {
-            return Err("watch stream ended".into());
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let typ = ev.pointer("/type").and_then(Value::as_str).unwrap_or("");
-        let obj = ev.pointer("/object").cloned().unwrap_or(Value::Null);
-        let Some(key) = objs::agent_key(&obj) else {
-            continue;
-        };
-        // DELETED is node-independent (a delete must never be swallowed by
-        // the binding filter): forget the desired entry and kill the
-        // attempt NOW (Q37; the relist path above stays the backstop).
-        if typ == "DELETED" {
-            desired.lock().await.remove(&key);
-            cancel_slot(killers, &key, None, false).await;
-            continue;
-        }
-        // Bound elsewhere / unbound by a MODIFIED (or ADDED for another
-        // node): this event must not ENTER the desired map (Q37: an
-        // unfiltered insert let a foreign node execute a bound agent in
-        // the e2e). When the entry was OURS, the stale desired record is
-        // dropped and its attempt cancelled at once instead of waiting
-        // for the next relist (Q37 review; the relist path above stays
-        // the backstop). NOTE: this check runs BEFORE the insert, never
-        // after an early `continue` -- otherwise the unbind is never seen.
-        if objs::agent_node(&obj).as_deref() != Some(node_name) {
-            let was_ours = desired.lock().await.remove(&key).is_some();
-            if was_ours {
-                tracing::debug!(agent = %key, "agent unbound from this node: cancelling the attempt");
-                cancel_slot(killers, &key, None, false).await;
-            }
-            continue;
-        }
-        if let Some(view) = objs::agent_view(&obj) {
-            // Re-create delivered as MODIFIED (DELETE missed): only the OLD
-            // instance's slot is cancelled; the new record replaces it.
-            // L4: the same instance's echo clears a reset marker only when
-            // it IS the reset's own `Pending`/`Restarted` write.
-            cancel_slot(killers, &key, Some(&view.uid), objs::is_reset_echo(&obj)).await;
-            desired
-                .lock()
-                .await
-                .insert(key, AgentRecord { view, raw: obj });
-        }
-    }
-}
-
 /// Task 2: scan the desired map, drive every Pending Agent through one
 /// execution attempt (unbounded concurrency: one OS process per Agent,
 /// disjoint workspaces, Q37).
+#[cfg(test)]
 async fn run_task(
     client: Arc<HttpJson>,
     cfg: Arc<AgentRunnerConfig>,
@@ -441,12 +291,34 @@ async fn run_task(
     written: Written,
     shutdown: infra::Shutdown,
 ) {
+    run_task_with_wake(
+        client,
+        cfg,
+        desired,
+        killers,
+        written,
+        Arc::new(Notify::new()),
+        shutdown,
+    )
+    .await;
+}
+
+async fn run_task_with_wake(
+    client: Arc<HttpJson>,
+    cfg: Arc<AgentRunnerConfig>,
+    desired: Desired,
+    killers: Killers,
+    written: Written,
+    wake: Arc<Notify>,
+    shutdown: infra::Shutdown,
+) {
     let missing_reported: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let backoff: Backoff = Arc::new(Mutex::new(BTreeMap::new()));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(RUN_PERIOD) => {}
+            _ = wake.notified() => {}
         }
         let snapshot: Vec<AgentRecord> = desired.lock().await.values().cloned().collect();
         prune_backoff(&backoff, &snapshot).await;
@@ -507,12 +379,13 @@ async fn run_task(
                 drop(slot);
                 continue;
             }
-            tokio::spawn(execute_one(
+            tokio::spawn(execute_one_with_wake(
                 client.clone(),
                 cfg.clone(),
                 slot,
                 backoff.clone(),
                 written.clone(),
+                wake.clone(),
                 record.clone(),
                 rx,
             ));
@@ -731,12 +604,37 @@ async fn report_missing_runner(
 /// terminal write, so the key stays leased until here -- a cancelled
 /// attempt that was signalled mid-flight keeps the replacement (same-uid
 /// rebind or a new instance) from starting until this point.
+#[cfg(test)]
 async fn execute_one(
     client: Arc<HttpJson>,
     cfg: Arc<AgentRunnerConfig>,
     slot: SlotGuard,
     backoff: Backoff,
     written: Written,
+    record: AgentRecord,
+    keep_going: watch::Receiver<bool>,
+) {
+    execute_one_with_wake(
+        client,
+        cfg,
+        slot,
+        backoff,
+        written,
+        Arc::new(Notify::new()),
+        record,
+        keep_going,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_with_wake(
+    client: Arc<HttpJson>,
+    cfg: Arc<AgentRunnerConfig>,
+    slot: SlotGuard,
+    backoff: Backoff,
+    written: Written,
+    wake: Arc<Notify>,
     record: AgentRecord,
     mut keep_going: watch::Receiver<bool>,
 ) {
@@ -770,6 +668,9 @@ async fn execute_one(
         }
     }
     drop(slot);
+    // Wake the scan loop immediately so any replacement waiting on the slot
+    // lease starts without waiting out RUN_PERIOD (500 ms).
+    wake.notify_one();
 }
 
 #[cfg(test)] // H2/H3 (C14) loop-guard cases split out (file size limit)

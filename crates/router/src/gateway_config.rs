@@ -11,6 +11,7 @@
 //! [`UpstreamRef`] (validate() rejects duplicates/empties), stable across
 //! reconciles, and readable in openrusty access logs.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use openrusty_core::config::{
@@ -161,25 +162,98 @@ fn route_host(rule: &crate::route::RouteRule) -> Option<String> {
     }
 }
 
-/// The upstream an Exact path falls back to for the `/x/…` extension space:
-/// the longest host-less rule matching `p + "/"`, else the default backend.
-fn exact_fallback(table: &RouteTable, path: &str) -> Option<UpstreamRef> {
-    let probe = format!("{}/", path.trim_end_matches('/'));
-    let mut best: Option<(usize, &UpstreamRef)> = None;
-    for rule in table.rules() {
-        if !matches!(rule.host, HostMatcher::Any) {
-            continue;
-        }
-        let matcher = &rule.path;
-        if matcher.matches(&probe) {
-            let len = matcher.len();
-            if best.map(|(best_len, _)| len >= best_len).unwrap_or(true) {
-                best = Some((len, &rule.upstream));
-            }
+/// O(path-depth) index over host-less rules for `Exact` path extension fallback
+/// (B50b: eliminates `O(R^2)` full-table scans while preserving exact tie-break
+/// semantics of the linear longest-match scan).
+struct ExactFallbackIndex<'a> {
+    root_prefix: Option<(usize, usize, &'a UpstreamRef)>,
+    prefix_map: HashMap<&'a str, (usize, usize, &'a UpstreamRef)>,
+    exact_map: HashMap<&'a str, (usize, usize, &'a UpstreamRef)>,
+    default: Option<&'a UpstreamRef>,
+}
+
+impl<'a> ExactFallbackIndex<'a> {
+    fn consider(
+        best: &mut Option<(usize, usize, &'a UpstreamRef)>,
+        cand: (usize, usize, &'a UpstreamRef),
+    ) {
+        let better = match *best {
+            None => true,
+            Some((bl, bi, _)) => cand.0 > bl || (cand.0 == bl && cand.1 > bi),
+        };
+        if better {
+            *best = Some(cand);
         }
     }
-    best.map(|(_, up)| up.clone())
-        .or_else(|| table.default_upstream().cloned())
+
+    fn build(table: &'a RouteTable) -> Self {
+        let mut root_prefix = None;
+        let mut prefix_map: HashMap<&'a str, (usize, usize, &'a UpstreamRef)> = HashMap::new();
+        let mut exact_map: HashMap<&'a str, (usize, usize, &'a UpstreamRef)> = HashMap::new();
+        for (idx, rule) in table.rules().iter().enumerate() {
+            if !matches!(rule.host, HostMatcher::Any) {
+                continue;
+            }
+            match &rule.path {
+                PathMatcher::Exact(ep) => {
+                    exact_map.insert(ep.as_str(), (ep.len(), idx, &rule.upstream));
+                }
+                PathMatcher::Prefix(pp) => {
+                    let trimmed = pp.trim_end_matches('/');
+                    let cand = (pp.len(), idx, &rule.upstream);
+                    if trimmed.is_empty() {
+                        Self::consider(&mut root_prefix, cand);
+                    } else {
+                        let entry = prefix_map.entry(trimmed);
+                        match entry {
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(cand);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut o) => {
+                                let prev = *o.get();
+                                if cand.0 >= prev.0 {
+                                    o.insert(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            root_prefix,
+            prefix_map,
+            exact_map,
+            default: table.default_upstream(),
+        }
+    }
+
+    /// The upstream an Exact path falls back to for the `/x/…` extension space:
+    /// the longest host-less rule matching `p + "/"`, else the default backend.
+    fn lookup(&self, path: &str) -> Option<&'a UpstreamRef> {
+        let base = path.trim_end_matches('/');
+        let mut best = self.root_prefix;
+        if !self.prefix_map.is_empty() && !base.is_empty() {
+            let bytes = base.as_bytes();
+            for i in 1..bytes.len() {
+                if bytes[i] == b'/' {
+                    if let Some(&cand) = self.prefix_map.get(&base[..i]) {
+                        Self::consider(&mut best, cand);
+                    }
+                }
+            }
+            if let Some(&cand) = self.prefix_map.get(base) {
+                Self::consider(&mut best, cand);
+            }
+        }
+        if !self.exact_map.is_empty() {
+            let probe = format!("{base}/");
+            if let Some(&cand) = self.exact_map.get(probe.as_str()) {
+                Self::consider(&mut best, cand);
+            }
+        }
+        best.map(|(_, _, up)| up).or(self.default)
+    }
 }
 
 /// Ingress gateway config from a compiled [`RouteTable`].
@@ -195,26 +269,43 @@ fn exact_fallback(table: &RouteTable, path: &str) -> Option<UpstreamRef> {
 ///   `/xyz`-style extensions (openrusty prefixes have no separator boundary);
 /// - empty-peer upstreams are omitted entirely — the gate 503s them;
 /// - the default backend becomes the host-less `"/"` catch-all.
-pub(crate) fn ingress_config(
+fn ensure_upstream<'a>(
+    cfg: &mut Config,
+    resolved: &mut HashMap<&'a UpstreamRef, Option<String>>,
+    peers_of: &dyn Fn(&UpstreamRef) -> Vec<SocketAddr>,
+    up: &'a UpstreamRef,
+) -> Option<String> {
+    // Resolve each unique UpstreamRef once per fold (B50b: O(U) vs O(R*U)).
+    if let Some(cached) = resolved.get(up) {
+        return cached.clone();
+    }
+    let peers = peers_of(up);
+    let name = if peers.is_empty() {
+        None
+    } else {
+        let name = upstream_name(up);
+        cfg.upstreams
+            .push(upstream_entry(name.clone(), crate::split::uniform(peers)));
+        Some(name)
+    };
+    resolved.insert(up, name.clone());
+    name
+}
+
+fn build_ingress_config(
     listen: SocketAddr,
     table: &RouteTable,
     peers_of: &dyn Fn(&UpstreamRef) -> Vec<SocketAddr>,
+    plugins: openrusty_core::config::PluginsConfig,
 ) -> Config {
-    let mut cfg = base_config(listen);
-    let mut emitted: Vec<String> = Vec::new();
-    let mut ensure_upstream = |cfg: &mut Config, up: &UpstreamRef| -> Option<String> {
-        let peers = peers_of(up);
-        if peers.is_empty() {
-            return None;
-        }
-        let name = upstream_name(up);
-        if !emitted.contains(&name) {
-            cfg.upstreams
-                .push(upstream_entry(name.clone(), crate::split::uniform(peers)));
-            emitted.push(name.clone());
-        }
-        Some(name)
-    };
+    let mut cfg = base_config_with_plugins(listen, plugins);
+    cfg.routes.reserve(table.len() + 1);
+    let mut resolved: HashMap<&UpstreamRef, Option<String>> = HashMap::new();
+    let has_exact = table
+        .rules()
+        .iter()
+        .any(|r| matches!(r.path, PathMatcher::Exact(_)));
+    let fallback_index = has_exact.then(|| ExactFallbackIndex::build(table));
     let push = |cfg: &mut Config,
                 host: Option<String>,
                 prefix: String,
@@ -239,7 +330,7 @@ pub(crate) fn ingress_config(
             continue;
         }
         let host = route_host(rule);
-        let Some(name) = ensure_upstream(&mut cfg, &rule.upstream) else {
+        let Some(name) = ensure_upstream(&mut cfg, &mut resolved, peers_of, &rule.upstream) else {
             continue; // no live peers -> gate 503s this subtree
         };
         let tms = rule.policy.timeout_ms;
@@ -250,24 +341,34 @@ pub(crate) fn ingress_config(
         match &rule.path {
             PathMatcher::Exact(p) => {
                 push(&mut cfg, host.clone(), p.clone(), name, tms);
-                if let Some(fallback) = exact_fallback(table, p) {
-                    if let Some(fb_name) = ensure_upstream(&mut cfg, &fallback) {
-                        push(&mut cfg, host.clone(), format!("{}/", p), fb_name, 0);
+                if let Some(fallback) = fallback_index.as_ref().and_then(|idx| idx.lookup(p)) {
+                    if let Some(fb_name) =
+                        ensure_upstream(&mut cfg, &mut resolved, peers_of, fallback)
+                    {
+                        push(&mut cfg, host, format!("{p}/"), fb_name, 0);
                     }
                 }
             }
-            PathMatcher::Prefix(p) => push(&mut cfg, host.clone(), p.clone(), name, tms),
+            PathMatcher::Prefix(p) => push(&mut cfg, host, p.clone(), name, tms),
         }
     }
 
     // Default backend -> host-less "/" catch-all (openrusty's host-less
     // class is only consulted after host-specific classes).
     if let Some(default) = table.default_upstream() {
-        if let Some(name) = ensure_upstream(&mut cfg, default) {
+        if let Some(name) = ensure_upstream(&mut cfg, &mut resolved, peers_of, default) {
             push(&mut cfg, None, "/".to_string(), name, 0);
         }
     }
+    cfg
+}
 
+pub(crate) fn ingress_config(
+    listen: SocketAddr,
+    table: &RouteTable,
+    peers_of: &dyn Fn(&UpstreamRef) -> Vec<SocketAddr>,
+) -> Config {
+    let cfg = build_ingress_config(listen, table, peers_of, plugins_noop());
     if let Err(e) = validate(&cfg) {
         tracing::warn!(target: "init-pro", error = %e, "generated ingress config failed validation");
     }
@@ -282,8 +383,8 @@ pub fn ingress_config_with_plugins(
     peers_of: &dyn Fn(&UpstreamRef) -> Vec<SocketAddr>,
     plugins: &RouterPluginsSpec,
 ) -> Result<Config, String> {
-    let mut cfg = ingress_config(listen, table, peers_of);
-    cfg.plugins = build_plugins_config(plugins)?;
+    let plugins_cfg = build_plugins_config(plugins)?;
+    let cfg = build_ingress_config(listen, table, peers_of, plugins_cfg);
     validate(&cfg).map_err(|e| format!("invalid router config: {e}"))?;
     Ok(cfg)
 }
@@ -518,5 +619,144 @@ mod tests {
         validate(&cfg).expect("weighted config valid");
         let ws: Vec<u32> = cfg.upstreams[0].peers.iter().map(|p| p.weight).collect();
         assert_eq!(ws, vec![45, 10]);
+    }
+
+    #[test]
+    fn exact_fallback_index_matches_linear_scan_identically() {
+        let mut t = RouteTable::new();
+        t.push(rule(
+            HostMatcher::Any,
+            PathMatcher::new("Prefix", "/"),
+            "root",
+        ));
+        t.push(rule(
+            HostMatcher::Any,
+            PathMatcher::new("Prefix", "/api"),
+            "api",
+        ));
+        t.push(rule(
+            HostMatcher::Any,
+            PathMatcher::new("Prefix", "/api/v1"),
+            "v1",
+        ));
+        t.push(rule(
+            HostMatcher::Any,
+            PathMatcher::new("Prefix", "/api/v1/"),
+            "v1-slash",
+        ));
+        t.push(rule(
+            HostMatcher::Any,
+            PathMatcher::new("Exact", "/api/v1/x/"),
+            "exact-slash",
+        ));
+        t.push(rule(
+            HostMatcher::Exact("h.io".into()),
+            PathMatcher::new("Prefix", "/api/v1/x"),
+            "host-only",
+        ));
+        let t = t.with_default(UpstreamRef::port("def", 80)).finalise();
+
+        let linear = |path: &str| -> Option<UpstreamRef> {
+            let probe = format!("{}/", path.trim_end_matches('/'));
+            let mut best: Option<(usize, &UpstreamRef)> = None;
+            for r in t.rules() {
+                if !matches!(r.host, HostMatcher::Any) {
+                    continue;
+                }
+                if r.path.matches(&probe) {
+                    let len = r.path.len();
+                    if best.map(|(bl, _)| len >= bl).unwrap_or(true) {
+                        best = Some((len, &r.upstream));
+                    }
+                }
+            }
+            best.map(|(_, u)| u.clone())
+                .or_else(|| t.default_upstream().cloned())
+        };
+
+        let idx = ExactFallbackIndex::build(&t);
+        for probe_path in [
+            "/",
+            "/other",
+            "/api",
+            "/api/v1",
+            "/api/v1/x",
+            "/api/v1/x/",
+            "/api/v1/y",
+        ] {
+            assert_eq!(
+                idx.lookup(probe_path).cloned(),
+                linear(probe_path),
+                "mismatch for {probe_path}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_exact_fallback_2000_rules() {
+        let mut t = RouteTable::new();
+        for i in 0..1000usize {
+            t.push(rule(
+                HostMatcher::Any,
+                PathMatcher::new(
+                    "Prefix",
+                    &format!("/api/v1/grp-{:02}/sub-{:03}", i % 50, i % 200),
+                ),
+                &format!("svc-{:03}", i % 200),
+            ));
+            t.push(rule(
+                HostMatcher::Exact(format!("app-{:02}.k3as.local", i % 40)),
+                PathMatcher::new("Exact", &format!("/api/v1/grp-{:02}/item-{i:04}", i % 50)),
+                &format!("svc-{:03}", i % 200),
+            ));
+        }
+        let t = t.with_default(UpstreamRef::port("svc-000", 80)).finalise();
+        let exact_paths: Vec<String> = t
+            .rules()
+            .iter()
+            .filter_map(|r| match &r.path {
+                PathMatcher::Exact(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let mut legacy_hits = 0usize;
+        for p in &exact_paths {
+            let probe = format!("{}/", p.trim_end_matches('/'));
+            let mut best: Option<(usize, &UpstreamRef)> = None;
+            for r in t.rules() {
+                if !matches!(r.host, HostMatcher::Any) {
+                    continue;
+                }
+                if r.path.matches(&probe) {
+                    let len = r.path.len();
+                    if best.map(|(bl, _)| len >= bl).unwrap_or(true) {
+                        best = Some((len, &r.upstream));
+                    }
+                }
+            }
+            if best.is_some() || t.default_upstream().is_some() {
+                legacy_hits += 1;
+            }
+        }
+        let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let idx = ExactFallbackIndex::build(&t);
+        let mut fast_hits = 0usize;
+        for p in &exact_paths {
+            if idx.lookup(p).is_some() {
+                fast_hits += 1;
+            }
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(legacy_hits, fast_hits);
+        let speedup = legacy_ms / fast_ms.max(0.001);
+        println!(
+            "BENCH_JSON: {{\"bench\":\"router_exact_fallback_2000\",\"exact_paths\":{},\"before_ms\":{legacy_ms:.3},\"after_ms\":{fast_ms:.3},\"speedup\":{speedup:.1}}}",
+            exact_paths.len()
+        );
     }
 }

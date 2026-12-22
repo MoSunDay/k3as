@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::runner_wake::{apply_event, should_fast_followup, wait_next_trigger};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::cri_backend::CriBackend;
@@ -85,6 +86,7 @@ pub fn spawn_with_gpu(
     };
     let desired: Arc<Mutex<BTreeMap<String, PodView>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let desired_synced = Arc::new(AtomicBool::new(false));
+    let sync_wake = Arc::new(Notify::new());
 
     tracing::info!(
         target: "init-pro",
@@ -98,6 +100,7 @@ pub fn spawn_with_gpu(
             cfg.node_name.clone(),
             desired.clone(),
             desired_synced.clone(),
+            sync_wake.clone(),
             shutdown.clone(),
         )),
         tokio::spawn(sync_task(
@@ -106,6 +109,7 @@ pub fn spawn_with_gpu(
             cfg.clone(),
             desired,
             desired_synced,
+            sync_wake,
             gpu.clone(),
             shutdown.clone(),
         )),
@@ -182,6 +186,7 @@ async fn watch_task(
     node_name: String,
     desired: Desired,
     synced: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     shutdown: infra::Shutdown,
 ) {
     let mut failures = 0u32;
@@ -190,11 +195,12 @@ async fn watch_task(
             return;
         }
         let started = Instant::now();
-        let ended = match watch_cycle(&client, &node_name, &desired, &synced, &shutdown).await {
-            Ok(()) => None,
-            Err(_) if shutdown.is_triggered() => return,
-            Err(e) => Some(e),
-        };
+        let ended =
+            match watch_cycle(&client, &node_name, &desired, &synced, &wake, &shutdown).await {
+                Ok(()) => None,
+                Err(_) if shutdown.is_triggered() => return,
+                Err(e) => Some(e),
+            };
         let (streak, pause) = watch_pause(failures, started.elapsed());
         failures = streak;
         if let Some(e) = ended {
@@ -212,6 +218,7 @@ async fn watch_cycle(
     node_name: &str,
     desired: &Desired,
     synced: &AtomicBool,
+    wake: &Notify,
     shutdown: &infra::Shutdown,
 ) -> Result<(), String> {
     // Relist: replace the desired map wholesale, then follow live events.
@@ -239,6 +246,7 @@ async fn watch_cycle(
     }
     *desired.lock().await = map;
     synced.store(true, Ordering::Release);
+    wake.notify_one();
     let rv = list
         .pointer("/metadata/resourceVersion")
         .and_then(Value::as_str)
@@ -267,49 +275,21 @@ async fn watch_cycle(
             .unwrap_or("")
             .to_string();
         let obj = ev.pointer("/object").cloned().unwrap_or(Value::Null);
-        apply_event(&typ, &obj, node_name, &mut *desired.lock().await);
-    }
-}
-
-/// Fold one watch event into the desired map (pure map mutation). A hard
-/// DELETE leaves a `deleted=true` tombstone so the sync cycle can tear down
-/// CRI state before pruning it; soft deletes arrive via `deletionTimestamp`.
-fn apply_event(typ: &str, obj: &Value, node_name: &str, map: &mut BTreeMap<String, PodView>) {
-    let Some(key) = objects::pod_key(obj) else {
-        return;
-    };
-    let ours = objects::pod_node(obj).as_deref() == Some(node_name);
-    if typ == "DELETED" {
-        if !ours {
-            map.remove(&key);
-            return;
+        if apply_event(&typ, &obj, node_name, &mut *desired.lock().await) {
+            wake.notify_one();
         }
-        if let Some(mut view) = objects::pod_view(obj) {
-            view.deleted = true;
-            map.insert(key, view);
-        }
-        return;
-    }
-    if typ != "ADDED" && typ != "MODIFIED" {
-        return;
-    }
-    let Some(view) = objects::pod_view(obj) else {
-        return;
-    };
-    if ours {
-        map.insert(key, view);
-    } else {
-        map.remove(&key);
     }
 }
 
 /// Task 2: every sync period — snapshot, plan, execute, report statuses.
+#[allow(clippy::too_many_arguments)]
 async fn sync_task(
     client: Arc<HttpJson>,
     cri: Arc<dyn CriBackend>,
     cfg: KubeletConfig,
     desired: Desired,
     desired_synced: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     gpu: crate::gpu::GpuHandle,
     shutdown: infra::Shutdown,
 ) {
@@ -330,46 +310,37 @@ async fn sync_task(
     // Its wait is bounded by the sync period: a slow probe never costs the
     // loop more than one extra period.
     let mut dispatcher = ProbeDispatcher::with_budget(cfg.sync_period);
+    let mut fast_followup = false;
+    let mut fast_chain = 0u32;
     loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
-                // T4.1 follow-up (Sprint 28): tear every sandbox down before
-                // this task exits, so the agent can stop containerd without
-                // orphaning shims. Bounded; the supervisor fires only after
-                // the caller joins THIS task, so the order is structural.
-                let n = crate::sync::drain_sandboxes(
-                    cri.as_ref(),
-                    crate::sync::SANDBOX_DRAIN_BUDGET,
-                )
-                .await;
-                tracing::info!(
-                    target: "init-pro",
-                    node = %cfg.node_name,
-                    sandboxes = n,
-                    "kubelet drained (sandbox teardown done)"
-                );
-                return;
-            }
-            _ = tick.tick() => {}
+        if !wait_next_trigger(&mut tick, &wake, &shutdown, fast_followup, &mut fast_chain).await {
+            let n =
+                crate::sync::drain_sandboxes(cri.as_ref(), crate::sync::SANDBOX_DRAIN_BUDGET).await;
+            tracing::info!(
+                target: "init-pro",
+                node = %cfg.node_name,
+                sandboxes = n,
+                "kubelet drained (sandbox teardown done)"
+            );
+            return;
         }
         if !desired_synced.load(Ordering::Acquire) {
+            fast_followup = false;
             continue;
         }
-        // C2: a cycle may be parked on a slow apiserver/CRI/registry call,
-        // and the caller's shutdown join must not wait for it -- race the
-        // cycle against the token, then fall through to the teardown arm
-        // above (which re-checks `cancelled`, so it always runs).
-        tokio::select! {
+        // C2: race the sync pass against shutdown; fall through to teardown.
+        fast_followup = tokio::select! {
             _ = shutdown.cancelled() => {
                 tracing::warn!(
                     target: "init-pro",
                     node = %cfg.node_name,
                     "kubelet: sync cycle abandoned on shutdown"
                 );
+                false
             }
-            _ = sync_once(
+            more = sync_once(
                 &client,
-                cri.as_ref(),
+                &cri,
                 &cfg,
                 &desired,
                 &gpu,
@@ -380,15 +351,15 @@ async fn sync_task(
                 &mut last_host_events,
                 &mut last_action_events,
                 &mut last_probe_events,
-            ) => {}
-        }
+            ) => more
+        };
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn sync_once(
     client: &HttpJson,
-    cri: &dyn CriBackend,
+    cri: &Arc<dyn CriBackend>,
     cfg: &KubeletConfig,
     desired: &Desired,
     gpu: &crate::gpu::GpuHandle,
@@ -399,12 +370,12 @@ async fn sync_once(
     last_host_events: &mut BTreeMap<String, String>,
     last_action_events: &mut BTreeMap<String, String>,
     last_probe_events: &mut BTreeMap<String, String>,
-) {
-    let snap = match snapshot(cri).await {
+) -> bool {
+    let snap = match snapshot(cri.as_ref()).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(target: "init-pro", error = %e, "kubelet: CRI snapshot failed");
-            return;
+            return false;
         }
     };
     let wanted = desired.lock().await.clone();
@@ -415,13 +386,9 @@ async fn sync_once(
     // (readiness gate). Sandboxes without an IP are skipped and their
     // probe status stays Unknown.
     let now = unix_now();
-    // Exec probes ride the SAME staged-crictl seam the kubelet's local
-    // exec route uses (server.rs, Q31) — `for_paths` is a pure path
-    // lookup, cheap to redo per cycle; None without a staged crictl
-    // (then exec probes simply fail, never crash the pass).
-    let exec_ctl =
-        runtime::CriCtl::for_paths(&runtime::AgentRuntimePaths::for_data_dir(&cfg.data_dir));
-    probe_pass(&wanted, &snap, probes, dispatcher, now, exec_ctl.as_ref()).await;
+    // Exec probes run through the active `CriBackend::exec_container` seam
+    // so builtin engine and containerd/crictl behave identically.
+    probe_pass(&wanted, &snap, probes, dispatcher, now, Some(cri)).await;
     let keep: BTreeSet<String> = wanted.keys().cloned().collect();
     probes.prune(&keep);
     // Volume pass (Sprint 20 S2, T4.2 Scope B): materialize emptyDir dirs
@@ -459,7 +426,7 @@ async fn sync_once(
         let mut map = desired.lock().await;
         map.retain(|k, v| !v.deleted || actions.iter().any(|a| a.pod_key() == Some(k.as_str())));
     }
-    let outcomes = execute(cri, actions).await;
+    let outcomes = execute(cri.as_ref(), actions).await;
     // Review P2: a replacement that landed retires the replaced container's
     // probe state now (the next pass notes the new incarnation only once it
     // is RUNNING; until then the old liveness Failure must be gone).
@@ -568,7 +535,8 @@ async fn sync_once(
     // C3 (bug sweep): disk-pressure-aware image GC. One statvfs per cycle
     // while the image root has space; a pressured root sweeps the CAS
     // (its walks run on the blocking pool -- D).
-    crate::image_gc::pass(cri, &wanted).await;
+    crate::image_gc::pass(cri.as_ref(), &wanted).await;
+    should_fast_followup(&outcomes)
 }
 
 /// Drive due probes (httpGet / tcpSocket / exec — T4.8) for RUNNING
@@ -605,7 +573,7 @@ pub(crate) async fn probe_pass(
     probes: &mut PodProbeState,
     dispatcher: &mut ProbeDispatcher,
     now: u64,
-    exec_ctl: Option<&runtime::CriCtl>,
+    exec_cri: Option<&Arc<dyn CriBackend>>,
 ) {
     // Results that landed since the previous pass, then probes that have
     // been silent past their timeout -- both before anything new goes out,
@@ -715,7 +683,7 @@ pub(crate) async fn probe_pass(
             );
             break; // the rest stay due; the oldest of them go first next pass
         }
-        dispatcher.dispatch(probe.key, probe.attempt, &probe.spec, &probe.host, exec_ctl);
+        dispatcher.dispatch(probe.key, probe.attempt, &probe.spec, &probe.host, exec_cri);
     }
     dispatcher.settle(probes, now).await;
 }

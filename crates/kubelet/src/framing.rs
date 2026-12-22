@@ -13,6 +13,13 @@ pub fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Parse status line + headers: `(code, content_length, chunked)`.
 pub fn parse_head(head: &[u8]) -> Result<(u16, Option<u64>, bool), FError> {
+    let (code, len, chunked, _) = parse_head_keepalive(head)?;
+    Ok((code, len, chunked))
+}
+
+/// Parse status line + headers plus whether the peer requested connection close:
+/// `(code, content_length, chunked, connection_close)`.
+pub fn parse_head_keepalive(head: &[u8]) -> Result<(u16, Option<u64>, bool, bool), FError> {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.lines();
     let status = lines
@@ -28,8 +35,11 @@ pub fn parse_head(head: &[u8]) -> Result<(u16, Option<u64>, bool), FError> {
     if !version.starts_with("HTTP/") {
         return Err(FError::BadResponse(format!("bad HTTP version {version:?}")));
     }
+    let is_http10 = version == "HTTP/1.0";
     let mut content_length = None;
     let mut chunked = false;
+    let mut saw_close = false;
+    let mut saw_keepalive = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -37,17 +47,86 @@ pub fn parse_head(head: &[u8]) -> Result<(u16, Option<u64>, bool), FError> {
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_length = value.trim().parse::<u64>().ok(),
             "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+            "connection" => {
+                for tok in value.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        saw_keepalive = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
-    Ok((code, content_length, chunked))
+    let conn_close = saw_close || (is_http10 && !saw_keepalive);
+    Ok((code, content_length, chunked, conn_close))
+}
+
+/// True for HTTP status codes whose response MUST carry a zero-length body
+/// per RFC 9112 §6.3 (`1xx`, `204 No Content`, `304 Not Modified`).
+pub fn status_has_no_body(code: u16) -> bool {
+    (100..200).contains(&code) || code == 204 || code == 304
+}
+
+/// Inspect an incremental chunked body buffer and return `Ok(Some(end_offset))`
+/// once the terminal `0\r\n[trailers]\r\n` framing has fully arrived.
+/// Returns `Ok(None)` when more bytes are still needed, or `Err` on malformed framing.
+pub fn chunked_complete_end(body: &[u8]) -> Result<Option<usize>, FError> {
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = find_subsequence(&body[pos..], b"\r\n") else {
+            return Ok(None);
+        };
+        let line_end = pos + rel_end;
+        let token = String::from_utf8_lossy(&body[pos..line_end]);
+        let hex = token.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| FError::BadResponse(format!("chunked body: bad size {token:?}")))?;
+        pos = line_end + 2;
+        if size == 0 {
+            // Optional trailer lines terminated by an empty CRLF line.
+            loop {
+                let Some(t_rel) = find_subsequence(&body[pos..], b"\r\n") else {
+                    return Ok(None);
+                };
+                pos += t_rel + 2;
+                if t_rel == 0 {
+                    return Ok(Some(pos));
+                }
+            }
+        }
+        let Some(data_end) = pos.checked_add(size) else {
+            return Err(FError::BadResponse(
+                "chunked body: size overflow".to_string(),
+            ));
+        };
+        let Some(after_crlf) = data_end.checked_add(2) else {
+            return Err(FError::BadResponse(
+                "chunked body: size overflow".to_string(),
+            ));
+        };
+        if after_crlf > body.len() {
+            return Ok(None);
+        }
+        if &body[data_end..after_crlf] != b"\r\n" {
+            return Err(FError::BadResponse(
+                "chunked body: missing CRLF".to_string(),
+            ));
+        }
+        pos = after_crlf;
+    }
 }
 
 /// `(body_start, content_length)` once headers are complete; `None` length
 /// means chunked or read-to-EOF (wait for the server close).
 pub fn response_shape(raw: &[u8]) -> Option<(usize, Option<u64>)> {
     let boundary = find_subsequence(raw, b"\r\n\r\n")? + 4;
-    let (_code, len, chunked) = parse_head(&raw[..boundary]).ok()?;
+    let (code, len, chunked) = parse_head(&raw[..boundary]).ok()?;
+    if status_has_no_body(code) {
+        return Some((boundary, Some(0)));
+    }
     Some((boundary, if chunked { None } else { len }))
 }
 
