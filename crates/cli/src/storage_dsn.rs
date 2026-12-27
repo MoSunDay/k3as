@@ -14,9 +14,11 @@ use infra::Shutdown;
 pub(crate) enum Dsn {
     /// Unset or empty: the zero-dependency embedded default (**Q17**).
     Embedded,
-    /// `rdb://<path>`: the RocksDB (rdb `store` engine) backend
-    /// (`RdbStorage`, **Q33**).
+    /// `rdb://<path>`: standalone ORkv-backed `rdb` datastore (`RdbStorage`, **Q33**).
     Rdb(PathBuf),
+    /// `rdb-cluster://auto` (`None` -> `<data-dir>/rdb`) or `rdb-cluster://<path>`:
+    /// `RdbStorage` mounted directly on the node'''s `OrkvNativeCluster` shared `Store`.
+    RdbCluster(Option<PathBuf>),
     /// Anything else (including bare `sqlite://`): fatal, unsupported.
     Unsupported(String),
 }
@@ -30,6 +32,11 @@ pub(crate) fn classify_dsn(dsn: Option<&str>) -> Dsn {
             "" => Dsn::Unsupported(s.to_string()),
             path => Dsn::Rdb(PathBuf::from(path)),
         },
+        Some(s) if s.starts_with("rdb-cluster://") => match &s["rdb-cluster://".len()..] {
+            "" => Dsn::Unsupported(s.to_string()),
+            "auto" => Dsn::RdbCluster(None),
+            path => Dsn::RdbCluster(Some(PathBuf::from(path))),
+        },
         Some(s) => Dsn::Unsupported(s.to_string()),
     }
 }
@@ -39,8 +46,14 @@ pub(crate) fn classify_dsn(dsn: Option<&str>) -> Dsn {
 /// rdb is an explicit opt-in, never a silent behavior change;
 /// `rdb://<path>` opens the RocksDB backend (**Q33**); other schemes are
 /// fatal (etcd-gRPC is deferred to T3.4).
-pub(crate) async fn open_store(
+/// Open the storage backend selected by `--datastore-endpoint`, optionally
+/// mounting `rdb-cluster://` atop the server'''s live `OrkvNativeCluster` store
+/// (falls back to opening `<data-dir>/rdb` or the explicit path when no
+/// pre-opened cluster store handle is supplied).
+pub(crate) async fn open_store_with_shared(
     dsn: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+    shared_cluster_store: Option<Arc<storage::RawRdbStore>>,
 ) -> std::io::Result<Arc<dyn storage::StorageBackend>> {
     match classify_dsn(dsn) {
         Dsn::Embedded => Ok(Arc::new(storage::EmbeddedStorage::new())),
@@ -49,16 +62,39 @@ pub(crate) async fn open_store(
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             tracing::info!(target: "init-pro", path = %path.display(),
-                "rdb datastore (rocksdb) — T2.3/Q33");
+                "rdb datastore (ORkv engine) — T2.3/Q33");
+            Ok(Arc::new(store))
+        }
+        Dsn::RdbCluster(explicit_path) => {
+            if let Some(raw) = shared_cluster_store {
+                let store = storage::RdbStorage::from_shared_store(raw)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                tracing::info!(target: "init-pro",
+                    "rdb-cluster datastore attached to live OrkvNativeCluster store");
+                return Ok(Arc::new(store));
+            }
+            let path = explicit_path
+                .or_else(|| data_dir.map(|d| d.join("rdb")))
+                .ok_or_else(|| {
+                    std::io::Error::other(
+                        "--datastore-endpoint rdb-cluster://auto requires a data-dir or live cluster store",
+                    )
+                })?;
+            let store = storage::RdbStorage::open(&path)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            tracing::info!(target: "init-pro", path = %path.display(),
+                "rdb-cluster datastore opened directly on ORkv store");
             Ok(Arc::new(store))
         }
         Dsn::Unsupported(s) => {
-            let msg = if s == "rdb://" {
-                "--datastore-endpoint rdb:// requires a file path".to_string()
+            let msg = if s == "rdb://" || s == "rdb-cluster://" {
+                format!("--datastore-endpoint {s} requires a path (or `rdb-cluster://auto`)")
             } else {
                 format!(
                     "unsupported --datastore-endpoint scheme (got {s:?}); \
-                     supported: rdb://<path> (T2.3); empty = embedded default"
+                     supported: rdb://<path>, rdb-cluster://auto|<path>; empty = embedded default"
                 )
             };
             Err(std::io::Error::other(msg))
@@ -74,7 +110,7 @@ const COMPACTION_INTERVAL: Duration = Duration::from_secs(300);
 /// Pure gate (B3): only `rdb://` accumulates `log/<rev>` history on disk --
 /// the embedded store already keeps a bounded in-memory ring.
 pub(crate) fn compaction_enabled(dsn: &Dsn) -> bool {
-    matches!(dsn, Dsn::Rdb(_))
+    matches!(dsn, Dsn::Rdb(_) | Dsn::RdbCluster(_))
 }
 
 /// Spawn the periodic history compaction (B3) for the selected DSN: `None`
@@ -145,6 +181,23 @@ mod tests {
             classify_dsn(Some("rdb://rel.rdb")),
             Dsn::Rdb(PathBuf::from("rel.rdb"))
         );
+    }
+
+    #[test]
+    fn classify_dsn_rdb_cluster_forms() {
+        assert_eq!(
+            classify_dsn(Some("rdb-cluster://auto")),
+            Dsn::RdbCluster(None)
+        );
+        assert_eq!(
+            classify_dsn(Some("rdb-cluster:///var/lib/k3as/rdb")),
+            Dsn::RdbCluster(Some(PathBuf::from("/var/lib/k3as/rdb")))
+        );
+        assert_eq!(
+            classify_dsn(Some("rdb-cluster://")),
+            Dsn::Unsupported("rdb-cluster://".to_string())
+        );
+        assert!(compaction_enabled(&Dsn::RdbCluster(None)));
     }
 
     #[test]

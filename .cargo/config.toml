@@ -1,0 +1,5 @@
+# Required by embedded rdb (`full` feature): enables tokio Builder::disable_lifo_slot
+# workaround against the tokio multi-thread LIFO-slot wakeup stall.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]
+rustdocflags = ["--cfg", "tokio_unstable"]

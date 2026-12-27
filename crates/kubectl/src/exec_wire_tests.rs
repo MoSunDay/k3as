@@ -18,6 +18,7 @@ fn invocation(port: u16, ns: &str, name: &str, container: Option<&str>) -> ExecI
         server: format!("http://127.0.0.1:{port}"),
         server_explicit: true,
         namespace: ns.to_string(),
+        kubeconfig: None,
         name: name.to_string(),
         container: container.map(str::to_string),
         command: vec!["ls".to_string(), "/".to_string()],

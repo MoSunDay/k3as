@@ -48,3 +48,6 @@ pub use entry::{Revision, StoredEntry, WatchEvent};
 pub use error::StorageError;
 pub use key::{Key, KeyPrefix};
 pub use rdb_backend::{compact_retaining, compaction_plan, RdbStorage, DEFAULT_RETAIN};
+
+/// Underlying ORkv-backed rdb store handle for shared cluster mounting.
+pub type RawRdbStore = rdb::store::Store;

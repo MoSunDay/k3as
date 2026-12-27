@@ -62,6 +62,7 @@ pub fn run_agent(
     // opts out; the node then serves hops over the direct dial only).
     tunnel_enabled: bool,
     llm_router_listen: Option<std::net::SocketAddr>,
+    rdb_flags: crate::cmd::RdbFlags,
 ) -> ExitCode {
     // T7.2 (Q61): fail fast on a bad --gpu-inventory value — the GPU
     // plane's ledger/publication contract must never boot half-parsed.
@@ -101,6 +102,7 @@ pub fn run_agent(
         netpol_enabled,
         tunnel_enabled,
         llm_router_listen,
+        Some(rdb_flags),
     )
 }
 
@@ -114,9 +116,6 @@ pub fn run_agent(
 /// harness's shim grace window so the two bounds agree.
 const SANDBOX_GONE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// T6.3 (Q40): cap the registry's graceful HTTP drain so an interrupted blob upload cannot wedge shutdown.
-const REGISTRY_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// S53 / T4.4 (Q64) review P1-⑤: teardown is the NP4 zero-residue drain, but a wedged keeper must not hang agent exit — abort + WARN (mirrors REGISTRY_DRAIN_TIMEOUT).
 const NETPOL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// C8 (long-run bug sweep): flanneld's drain runs the iptables teardown
@@ -128,11 +127,6 @@ const FLANNEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// not hang agent exit. Longer than the others: a full sandbox list is
 /// stopped here. Same posture: abort + WARN.
 const KUBELET_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// B12 (long-run bug sweep): the NFS data plane (Q36) joins unbounded today --
-/// an NFS client holding a handle open past the listener close must not hang
-/// server exit. Same budget and posture as the registry drain: abort + WARN.
-const ANYHOME_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Poll the CRI sandbox list until it is empty (bounded by `max`). An empty
 /// list means every shim of this run is gone, so stopping containerd cannot
 /// orphan one. Two consecutive list errors are tolerated (the daemon may
@@ -196,6 +190,7 @@ pub(crate) fn run_supervised(
     // server passes `false` — it dials nodes directly or not at all).
     tunnel_enabled: bool,
     llm_router_listen: Option<std::net::SocketAddr>,
+    rdb_agent_flags: Option<crate::cmd::RdbFlags>,
 ) -> ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -238,6 +233,7 @@ pub(crate) fn run_supervised(
         // after flanneld — its teardown (zero-residue iptables, NP4) must
         // complete before the process exits.
         let mut netpol_drain: Option<tokio::task::JoinHandle<()>> = None;
+        let mut rdb_agent_drain: Option<tokio::task::JoinHandle<()>> = None;
         // T4.5 (Q65): the reverse relay tunnel dialer. Drained after the
         // netpol keeper — it holds only one outbound long-poll, so its
         // exit is instant once the shutdown token interrupts the poll.
@@ -535,6 +531,23 @@ pub(crate) fn run_supervised(
                         "reverse relay tunnel off (--disable-proxy-tunnel, T4.5)"
                     );
                 }
+                if let Some(rdb_cfg) = rdb_agent_flags {
+                    let node_ip_str = kubelet_addr
+                        .as_ref()
+                        .map(|(ip, _)| ip.clone())
+                        .unwrap_or_else(|| "127.0.0.1".to_string());
+                    rdb_agent_drain = crate::rdb_agent::spawn_agent_rdb(
+                        crate::rdb_agent::AgentRdbSpec {
+                            data_dir: cfg.data_dir.clone(),
+                            api_url: url.clone(),
+                            node_name: node.clone(),
+                            node_ip: node_ip_str,
+                            token: server_token.clone(),
+                            flags: rdb_cfg,
+                        },
+                        shutdown.clone(),
+                    );
+                }
             }
         }
         // T1.3a (Q47): the server plane spawns in
@@ -560,28 +573,7 @@ pub(crate) fn run_supervised(
         // (Q40): embedded image registry, drained right after anyhome.
         // B10 (long-run bug sweep): the controller manager is SIGNALED at
         // the very start of the drain (below) and only JOINED at the end.
-        let (
-            server_join,
-            controllers_drain,
-            scheduler_drain,
-            service_plane_drain,
-            anyhome_drain,
-            registry_drain,
-            compaction_drain,
-            llm_router_drain,
-        ) = match server_plane {
-            Some(p) => (
-                p.server_join,
-                p.controllers,
-                p.scheduler,
-                p.service_plane,
-                p.anyhome,
-                p.registry,
-                p.compaction,
-                p.llm_router,
-            ),
-            None => (None, None, None, None, None, None, None, None),
-        };
+
 
         tracing::info!(
             target: "init-pro",
@@ -602,9 +594,7 @@ pub(crate) fn run_supervised(
         // teardown. A push still cut by the registry's bounded drain
         // surfaces as a transport error, which the Build retries on the
         // next pass (status.pushRetries, B10).
-        if let Some((_, cm_stop)) = controllers_drain.as_ref() {
-            cm_stop.trigger();
-        }
+        crate::runtime_server::signal_controllers(&server_plane);
         // T4.2: drain the kubelet loops BEFORE the runtime — this join now
         // WAITS for the sync task's shutdown teardown (T4.1 follow-up,
         // Sprint 28: stopp+rmp of every sandbox, bounded), so CRI work is
@@ -684,88 +674,16 @@ pub(crate) fn run_supervised(
             let _ = h.await;
             tracing::info!(target: "init-pro", role, "tunnel dialer drained");
         }
-        // T-anyhome (Q36): drain the NFS data plane here too (data plane,
-        // before the API surface) so no workspace IO survives the drain.
-        if let Some(mut h) = anyhome_drain {
-            match tokio::time::timeout(ANYHOME_DRAIN_TIMEOUT, &mut h).await {
-                Ok(_) => tracing::info!(target: "init-pro", role, "anyhome drained"),
+        if let Some(mut h) = rdb_agent_drain {
+            match tokio::time::timeout(Duration::from_secs(10), &mut h).await {
+                Ok(_) => tracing::info!(target: "init-pro", role, "agent RDB cluster node drained"),
                 Err(_) => {
                     h.abort();
-                    tracing::warn!(
-                        target: "init-pro",
-                        role,
-                        "anyhome drain timed out; NFS plane aborted"
-                    );
+                    tracing::warn!(target: "init-pro", role, "agent RDB drain timed out; task aborted");
                 }
             }
         }
-        // T6.3 (Q40): drain the image registry alongside the NFS data plane
-        // (data plane, before the API surface) so no blob IO survives it.
-        if let Some(mut h) = registry_drain {
-            match tokio::time::timeout(REGISTRY_DRAIN_TIMEOUT, &mut h).await {
-                Ok(_) => tracing::info!(target: "init-pro", role, "registry drained"),
-                Err(_) => {
-                    h.abort();
-                    tracing::warn!(
-                        target: "init-pro",
-                        role,
-                        "registry drain timed out; listener aborted"
-                    );
-                }
-            }
-        }
-        // Sprint 18 / S4 (Q28): drain the Router service plane AFTER the
-        // agent runtime and BEFORE the API surface — nodePort listeners stop
-        // serving, then the ClusterIP VIP listeners (T4.3 Scope C, Q44 —
-        // their lo aliases are removed with the plane), then the reflectors
-        // join on the shared shutdown token.
-        if let Some((plane, clusterip, reflectors)) = service_plane_drain {
-            plane.drain().await;
-            clusterip.drain().await;
-            for h in reflectors {
-                let _ = h.await;
-            }
-            tracing::info!(target: "init-pro", role, "service plane drained");
-        }
-        if let Some(h) = llm_router_drain {
-            let _ = h.await;
-        }
-        // B11: the API surface's own outcome rides out of the join -- a
-        // bind failure, a died serve loop or a panicked task exits
-        // non-zero AFTER the full drain (a supervisor restarts on it); a
-        // graceful shutdown answers Ok.
-        let api_exit = match server_join {
-            Some(jh) => match jh.await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(join) => Some(std::io::Error::other(join.to_string())),
-            },
-            None => None,
-        };
-        // T3.1a: after the API surface has drained, join the controller
-        // tasks (leadership elector + supervisor; the supervisor aborts the
-        // worker/informer set). The stop itself fired before the data-plane
-        // drains (B10). `let _ =` tolerates aborted tasks.
-        if let Some((cm_handles, _)) = controllers_drain {
-            for h in cm_handles {
-                let _ = h.await;
-            }
-            tracing::info!(target: "init-pro", role, "controller manager drained");
-        }
-        // T3.2: drain the scheduler after the controllers (it only observes
-        // pods/nodes; controllers may still bind ReplicaSet-owned pods).
-        if let Some((sched_handles, sched_stop)) = scheduler_drain {
-            sched_stop.trigger();
-            for h in sched_handles {
-                let _ = h.await;
-            }
-            tracing::info!(target: "init-pro", role, "scheduler drained");
-        }
-        // B3: the compaction timer shares the shutdown token; join it after
-        // the controllers so no pass races the store teardown.
-        if let Some(h) = compaction_drain {
-            let _ = h.await;
-        }
+        let api_exit = crate::runtime_server::drain_server_plane(role, server_plane).await;
         tracing::info!(target: "init-pro", role, "init-pro {role}: draining complete");
         match api_exit {
             Some(e) => Err(e),

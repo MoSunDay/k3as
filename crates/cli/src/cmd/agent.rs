@@ -12,6 +12,9 @@ pub struct AgentCmd {
     #[command(flatten)]
     pub shared: WiredShared,
 
+    #[command(flatten)]
+    pub rdb: crate::cmd::RdbFlags,
+
     /// Node name to register (k3s `--node-name` parity); defaults to the hostname.
     #[arg(long = "node-name")]
     pub node_name: Option<String>,

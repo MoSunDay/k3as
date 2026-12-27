@@ -1,8 +1,8 @@
 diff --git a/crates/openrusty-core/src/config.rs b/crates/openrusty-core/src/config.rs
-index 7809317..2bc72f4 100644
+index dd13ae4..f834f98 100644
 --- a/crates/openrusty-core/src/config.rs
 +++ b/crates/openrusty-core/src/config.rs
-@@ -318,7 +318,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
+@@ -428,7 +428,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
          if up.name.is_empty() {
              return Err(bad("upstream with empty name"));
          }
@@ -11,7 +11,7 @@ index 7809317..2bc72f4 100644
              return Err(bad(&format!("duplicate upstream name: {}", up.name)));
          }
          if up.peers.is_empty() && up.endpoints.is_empty() {
-@@ -382,7 +382,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
+@@ -495,7 +495,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
                  return Err(bad(&format!("route #{i} host must not be empty")));
              }
          }
@@ -20,511 +20,63 @@ index 7809317..2bc72f4 100644
              return Err(bad(&format!(
                  "route #{i} references unknown upstream: {}",
                  route.upstream
-diff --git a/crates/openrusty-proxy/Cargo.toml b/crates/openrusty-proxy/Cargo.toml
-index ea7057b..bf61757 100644
---- a/crates/openrusty-proxy/Cargo.toml
-+++ b/crates/openrusty-proxy/Cargo.toml
-@@ -15,5 +15,10 @@ futures = { workspace = true }
- tracing = { workspace = true }
- thiserror = { workspace = true }
- socket2 = { workspace = true }
-+rustls = { workspace = true }
-+rustls-pemfile = { workspace = true }
-+rustls-pki-types = { workspace = true }
-+tokio-rustls = { workspace = true }
-+tower = { workspace = true }
+diff --git a/crates/openrusty-core/src/config/tests.rs b/crates/openrusty-core/src/config/tests.rs
+index 6cdd73c..7ae7f58 100644
+--- a/crates/openrusty-core/src/config/tests.rs
++++ b/crates/openrusty-core/src/config/tests.rs
+@@ -67,10 +67,9 @@ fn route_host_is_optional_and_defaults_to_none() {
+     assert_eq!(with_host.routes[0].host.as_deref(), Some("Example.COM"));
  
- [dev-dependencies]
-diff --git a/crates/openrusty-proxy/src/balancer.rs b/crates/openrusty-proxy/src/balancer.rs
-index 8be92d7..4e09809 100644
---- a/crates/openrusty-proxy/src/balancer.rs
-+++ b/crates/openrusty-proxy/src/balancer.rs
-@@ -66,6 +66,27 @@ pub fn ip_hash_pick(client_ip: &str, healthy: &[usize]) -> Option<usize> {
-     Some(healthy[(hash % healthy.len() as u64) as usize])
+     // An empty host can never match; reject it at validation time.
+-    let blank: Config = toml::from_str(
+-        &GOOD.replace("path_prefix = \"/\"", "host = \"  \"\npath_prefix = \"/\""),
+-    )
+-    .unwrap();
++    let blank: Config =
++        toml::from_str(&GOOD.replace("path_prefix = \"/\"", "host = \"  \"\npath_prefix = \"/\""))
++            .unwrap();
+     assert!(validate(&blank).is_err());
  }
  
-+/// nginx-style least_conn pick over the healthy subset.
-+///
-+/// Chooses the peer whose in-flight-to-weight ratio is smallest, compared
-+/// with integer cross-multiplication (`in_flight[i] * weight[b] <
-+/// in_flight[b] * weight[i]`) to stay float-free. Ties break to the
-+/// lowest index for determinism. `healthy` holds indices into the
-+/// parallel `in_flight`/`weights` arrays.
-+pub fn least_conn_pick(in_flight: &[usize], weights: &[u32], healthy: &[usize]) -> Option<usize> {
-+    let mut best = *healthy.first()?;
-+    for &i in healthy.iter().skip(1) {
-+        // in_flight[i]/weights[i] < in_flight[best]/weights[best], with
-+        // u128 cross-products so no realistic counter can overflow.
-+        let lhs = in_flight[i] as u128 * u128::from(weights[best]);
-+        let rhs = in_flight[best] as u128 * u128::from(weights[i]);
-+        if lhs < rhs {
-+            best = i;
-+        }
-+    }
-+    Some(best)
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-@@ -151,4 +172,46 @@ mod tests {
-     fn ip_hash_empty_is_none() {
-         assert_eq!(ip_hash_pick("203.0.113.9", &[]), None);
-     }
-+
-+    #[test]
-+    fn least_conn_empty_is_none() {
-+        assert_eq!(least_conn_pick(&[0, 0, 0], &[1, 1, 1], &[]), None);
-+    }
-+
-+    #[test]
-+    fn least_conn_idle_ties_break_to_lowest_index() {
-+        let healthy = vec![0, 1, 2];
-+        for _ in 0..100 {
-+            assert_eq!(
-+                least_conn_pick(&[0, 0, 0], &[1, 1, 1], &healthy),
-+                Some(0),
-+                "all-zero in-flight with equal weights must stay on index 0"
-+            );
-+        }
-+    }
-+
-+    #[test]
-+    fn least_conn_avoids_busy_peers() {
-+        // Peer 1 carries load, peer 0 is idle: every pick must be 0.
-+        assert_eq!(least_conn_pick(&[0, 3, 0], &[1, 1, 1], &[0, 1, 2]), Some(0));
-+        // Only the busy subset: the least-loaded of {1, 2} is 2.
-+        assert_eq!(least_conn_pick(&[0, 3, 1], &[1, 1, 1], &[1, 2]), Some(2));
-+    }
-+
-+    #[test]
-+    fn least_conn_weight_tilt() {
-+        // weights [1,2]: in-flight [1,2] -> ratios 1/1 vs 2/2 -> tie -> 0.
-+        assert_eq!(least_conn_pick(&[1, 2], &[1, 2], &[0, 1]), Some(0));
-+        // in-flight [2,3] -> 2/1 vs 3/2 -> peer 1 is relatively freer.
-+        assert_eq!(least_conn_pick(&[2, 3], &[1, 2], &[0, 1]), Some(1));
-+    }
-+
-+    #[test]
-+    fn least_conn_is_deterministic() {
-+        let healthy = vec![0, 1, 2];
-+        let first = least_conn_pick(&[4, 2, 2], &[3, 1, 2], &healthy);
-+        for _ in 0..1000 {
-+            assert_eq!(least_conn_pick(&[4, 2, 2], &[3, 1, 2], &healthy), first);
-+        }
-+    }
- }
-diff --git a/crates/openrusty-proxy/src/client.rs b/crates/openrusty-proxy/src/client.rs
-index c5cf48b..780a9c7 100644
---- a/crates/openrusty-proxy/src/client.rs
-+++ b/crates/openrusty-proxy/src/client.rs
-@@ -1,8 +1,11 @@
- //! Pooled, keep-alive HTTP/1 clients, one per upstream peer address.
- //!
- //! Building a hyper client allocates a connection pool, so clients are
--//! cached per `SocketAddr` and shared (they are cheaply `Clone`able).
--//! The first `get` for an address fixes that client's connect timeout and
-+//! cached per key and shared (they are cheaply `Clone`able). Plain-TCP
-+//! clients are keyed by `SocketAddr`; TLS clients by `(SocketAddr,
-+//! TlsClientKey)`, so a peer address can carry both a plaintext and a TLS
-+//! client simultaneously and a TLS-material change forces a fresh pool.
-+//! The first `get` for a key fixes that client's connect timeout and
- //! idle keep-alive timeout; the pool's background timer expires idle
- //! connections so they cannot leak.
- 
-@@ -16,21 +19,36 @@ use hyper_util::client::legacy::connect::HttpConnector;
- use hyper_util::client::legacy::Client;
- use hyper_util::rt::{TokioExecutor, TokioTimer};
- 
-+use crate::tls::{HttpsClient, HttpsConnector, UpstreamTls};
-+
- /// Outgoing request body type used by the pooled clients.
- pub type HttpBody = Full<bytes::Bytes>;
- 
- /// A pooled hyper HTTP/1 client bound to the plain-TCP connector.
- pub type HttpClient = Client<HttpConnector, HttpBody>;
- 
--/// Cache of one [`HttpClient`] per peer address.
-+/// Identity of one pooled client. `Http` keys the plain-TCP clients by
-+/// peer address; `Https` keys TLS clients by address plus TLS material
-+/// identity, so identical TLS configs reuse the warm pool across reloads
-+/// and changed material does not.
-+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-+pub enum PoolKey {
-+    Http(SocketAddr),
-+    Https(SocketAddr, crate::tls::TlsClientKey),
-+}
-+
-+/// Cache of one client per [`PoolKey`] (plain and TLS kept separately:
-+/// the two client types differ).
- pub struct ClientPool {
--    clients: Mutex<HashMap<SocketAddr, HttpClient>>,
-+    http: Mutex<HashMap<SocketAddr, HttpClient>>,
-+    https: Mutex<HashMap<(SocketAddr, crate::tls::TlsClientKey), HttpsClient>>,
+@@ -98,10 +97,9 @@ fn route_exact_parses_and_validates() {
+ /// An exact route still needs an absolute `path_prefix`.
+ #[test]
+ fn rejects_exact_route_without_leading_slash() {
+-    let cfg: Config = toml::from_str(
+-        &GOOD.replace("path_prefix = \"/\"", "exact = true\npath_prefix = \"api\""),
+-    )
+-    .unwrap();
++    let cfg: Config =
++        toml::from_str(&GOOD.replace("path_prefix = \"/\"", "exact = true\npath_prefix = \"api\""))
++            .unwrap();
+     assert!(validate(&cfg).is_err());
  }
  
- /// Create an empty pool.
- pub fn new_pool() -> ClientPool {
-     ClientPool {
--        clients: Mutex::new(HashMap::new()),
-+        http: Mutex::new(HashMap::new()),
-+        https: Mutex::new(HashMap::new()),
-     }
+@@ -180,8 +178,7 @@ fn accepts_endpoint_only_upstream() {
+     );
+     validate(&cfg).unwrap();
+ 
+-    let cfg: Config =
+-        toml::from_str(&GOOD.replace(peers_block, "endpoints = [\" \"]")).unwrap();
++    let cfg: Config = toml::from_str(&GOOD.replace(peers_block, "endpoints = [\" \"]")).unwrap();
+     let err = validate(&cfg).unwrap_err();
+     assert!(err.to_string().contains("endpoint #0"), "{err}");
+ }
+@@ -189,8 +186,7 @@ fn accepts_endpoint_only_upstream() {
+ #[test]
+ fn rejects_bad_log_level() {
+     let cfg: Config =
+-        toml::from_str("[server]\nlisten = \"127.0.0.1:8080\"\nlog_level = \"loud\"\n")
+-            .unwrap();
++        toml::from_str("[server]\nlisten = \"127.0.0.1:8080\"\nlog_level = \"loud\"\n").unwrap();
+     assert!(validate(&cfg).is_err());
  }
  
-@@ -40,7 +58,7 @@ impl Default for ClientPool {
-     }
- }
- 
--/// Get (or create) the client for `addr`.
-+/// Get (or create) the plain-TCP client for `addr`.
- ///
- /// The returned handle shares the pool's connection cache, so keep-alive
- /// connections survive across requests. `connect_timeout` and
-@@ -58,7 +76,7 @@ pub fn get(
-     connect_timeout: Duration,
-     pool_idle_timeout: Duration,
- ) -> HttpClient {
--    let mut clients = pool.clients.lock().unwrap();
-+    let mut clients = pool.http.lock().unwrap_or_else(|e| e.into_inner());
-     if let Some(existing) = clients.get(&addr) {
-         return existing.clone();
-     }
-@@ -67,17 +85,55 @@ pub fn get(
-     client
- }
- 
--/// Evict the pooled clients of addresses that are no longer configured.
-+/// Get (or create) the TLS client for `addr` under the TLS material in
-+/// `tls`. Same pooling semantics as [`get`]; the key is
-+/// `(addr, tls.key)` so two different trust anchors or identities on one
-+/// address keep separate pools, and an unchanged key survives reloads.
-+pub fn get_tls(
-+    pool: &ClientPool,
-+    addr: SocketAddr,
-+    tls: &UpstreamTls,
-+    connect_timeout: Duration,
-+    pool_idle_timeout: Duration,
-+) -> HttpsClient {
-+    let key = (addr, tls.key.clone());
-+    let mut clients = pool.https.lock().unwrap_or_else(|e| e.into_inner());
-+    if let Some(existing) = clients.get(&key) {
-+        return existing.clone();
-+    }
-+    let client = build_tls_client(addr, tls, connect_timeout, pool_idle_timeout);
-+    clients.insert(key, client.clone());
-+    client
-+}
-+
-+/// Evict the pooled clients that are no longer configured.
- ///
- /// Called by the reload path (`apply_runtime`): a client left behind for a
--/// removed peer would keep its keep-alive connections (and file
--/// descriptors) alive until the idle timer fires, and an address reuse by
--/// another process would otherwise silently reuse the stale client.
--pub fn evict_except(pool: &ClientPool, keep: &[SocketAddr]) {
--    pool.clients
-+/// removed peer (or removed TLS material) would keep its keep-alive
-+/// connections (and file descriptors) alive until the idle timer fires,
-+/// and an address reuse by another process would otherwise silently reuse
-+/// the stale client.
-+pub fn evict_except(pool: &ClientPool, keep: &[PoolKey]) {
-+    let keep_http: Vec<SocketAddr> = keep
-+        .iter()
-+        .filter_map(|k| match k {
-+            PoolKey::Http(addr) => Some(*addr),
-+            PoolKey::Https(..) => None,
-+        })
-+        .collect();
-+    pool.http
-         .lock()
--        .unwrap()
--        .retain(|addr, _| keep.contains(addr));
-+        .unwrap_or_else(|e| e.into_inner())
-+        .retain(|addr, _| keep_http.contains(addr));
-+    pool.https
-+        .lock()
-+        .unwrap_or_else(|e| e.into_inner())
-+        .retain(|(addr, tls_key), _| {
-+            keep.iter().any(|k| match k {
-+                PoolKey::Https(a, t) => a == addr && t == tls_key,
-+                PoolKey::Http(_) => false,
-+            })
-+        });
- }
- 
- /// Build one HTTP/1 client with a bounded connect and a bounded keep-alive
-@@ -93,9 +149,45 @@ fn build(connect_timeout: Duration, pool_idle_timeout: Duration) -> HttpClient {
-         .build(connector)
- }
- 
-+/// Build one HTTP/1-over-TLS client with the same pooling policy as
-+/// [`build`]; the connector dials the fixed peer `addr` and upgrades to
-+/// TLS with the material in `tls` (SNI from `tls.server_name`).
-+fn build_tls_client(
-+    addr: SocketAddr,
-+    tls: &UpstreamTls,
-+    connect_timeout: Duration,
-+    pool_idle_timeout: Duration,
-+) -> HttpsClient {
-+    let server_name = rustls_pki_types::ServerName::try_from(tls.server_name.clone())
-+        .expect("validated server name");
-+    let connector = HttpsConnector {
-+        addr,
-+        server_name,
-+        tls: std::sync::Arc::clone(&tls.config),
-+        connect_timeout,
-+    };
-+    Client::builder(TokioExecutor::new())
-+        .pool_timer(TokioTimer::new())
-+        .pool_idle_timeout(pool_idle_timeout)
-+        .build(connector)
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-+    use crate::tls::{build, TlsClientKey};
-+    use openrusty_core::config::UpstreamTlsConfig;
-+
-+    fn insecure_tls(name: &str) -> UpstreamTls {
-+        build(&UpstreamTlsConfig {
-+            server_name: name.to_string(),
-+            ca_cert: None,
-+            client_cert: None,
-+            client_key: None,
-+            insecure_skip_verify: true,
-+        })
-+        .unwrap()
-+    }
- 
-     #[test]
-     fn pool_returns_clients_for_distinct_peers() {
-@@ -109,11 +201,31 @@ mod tests {
-         let _ = get(&pool, a, connect_timeout, idle_timeout);
-         let _ = get(&pool, b, connect_timeout, idle_timeout);
-         // Two cached entries after touching two addresses.
--        assert_eq!(pool.clients.lock().unwrap().len(), 2);
-+        assert_eq!(pool.http.lock().unwrap().len(), 2);
-     }
- 
-     #[test]
--    fn evict_drops_removed_addrs_keeps_live_and_allows_new() {
-+    fn http_and_https_clients_on_same_addr_coexist() {
-+        let pool = new_pool();
-+        let a: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-+        let tls = insecure_tls("localhost");
-+        let ct = Duration::from_millis(250);
-+        let it = Duration::from_secs(30);
-+        let _ = get(&pool, a, ct, it);
-+        let _ = get_tls(&pool, a, &tls, ct, it);
-+        // Same address twice returns the same cached entry.
-+        let _ = get_tls(&pool, a, &tls, ct, it);
-+        assert_eq!(pool.http.lock().unwrap().len(), 1);
-+        assert_eq!(pool.https.lock().unwrap().len(), 1);
-+
-+        // A different TLS identity on the same address is a separate pool.
-+        let other = insecure_tls("other.local");
-+        let _ = get_tls(&pool, a, &other, ct, it);
-+        assert_eq!(pool.https.lock().unwrap().len(), 2);
-+    }
-+
-+    #[test]
-+    fn evict_drops_removed_keys_keeps_live_and_allows_new() {
-         let pool = new_pool();
-         let a: SocketAddr = "127.0.0.1:9001".parse().unwrap();
-         let b: SocketAddr = "127.0.0.1:9002".parse().unwrap();
-@@ -122,12 +234,12 @@ mod tests {
-         let it = Duration::from_secs(30);
-         let _ = get(&pool, a, ct, it);
-         let _ = get(&pool, b, ct, it);
--        assert_eq!(pool.clients.lock().unwrap().len(), 2);
-+        assert_eq!(pool.http.lock().unwrap().len(), 2);
- 
--        // Apply the new address set {a, c}: `b` is gone, `a` survives.
--        evict_except(&pool, &[a, c]);
-+        // Apply the new key set {Http(a), Http(c)}: `b` is gone, `a` lives.
-+        evict_except(&pool, &[PoolKey::Http(a), PoolKey::Http(c)]);
-         {
--            let clients = pool.clients.lock().unwrap();
-+            let clients = pool.http.lock().unwrap();
-             assert!(!clients.contains_key(&b), "removed addr must be evicted");
-             assert!(clients.contains_key(&a), "kept addr must survive");
-             assert_eq!(clients.len(), 1);
-@@ -136,8 +248,37 @@ mod tests {
-         let _ = get(&pool, a, ct, it);
-         // The new address works like any first `get`.
-         let _c_client = get(&pool, c, ct, it);
--        assert_eq!(pool.clients.lock().unwrap().len(), 2);
-+        assert_eq!(pool.http.lock().unwrap().len(), 2);
-         evict_except(&pool, &[]);
--        assert!(pool.clients.lock().unwrap().is_empty());
-+        assert!(pool.http.lock().unwrap().is_empty());
-+    }
-+
-+    #[test]
-+    fn evict_prunes_https_by_addr_and_tls_key() {
-+        let pool = new_pool();
-+        let a: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-+        let tls = insecure_tls("localhost");
-+        let ct = Duration::from_millis(250);
-+        let it = Duration::from_secs(30);
-+        let _ = get_tls(&pool, a, &tls, ct, it);
-+        let _ = get(&pool, a, ct, it);
-+
-+        // Same address but a different TLS key must NOT keep the old entry.
-+        let other_key = TlsClientKey::from_config(&UpstreamTlsConfig {
-+            server_name: "other.local".into(),
-+            ca_cert: None,
-+            client_cert: None,
-+            client_key: None,
-+            insecure_skip_verify: true,
-+        });
-+        evict_except(&pool, &[PoolKey::Https(a, other_key)]);
-+        assert!(pool.https.lock().unwrap().is_empty());
-+        // The plain client on the same address was dropped too (not kept).
-+        assert!(pool.http.lock().unwrap().is_empty());
-+
-+        // Keeping the exact key preserves the entry.
-+        let _ = get_tls(&pool, a, &tls, ct, it);
-+        evict_except(&pool, &[PoolKey::Https(a, tls.key.clone())]);
-+        assert_eq!(pool.https.lock().unwrap().len(), 1);
-     }
- }
 diff --git a/crates/openrusty-proxy/src/forward.rs b/crates/openrusty-proxy/src/forward.rs
-index 44dd983..76472c2 100644
+index 0785314..76472c2 100644
 --- a/crates/openrusty-proxy/src/forward.rs
 +++ b/crates/openrusty-proxy/src/forward.rs
-@@ -9,8 +9,9 @@ use bytes::Bytes;
- use http_body_util::Full;
- use hyper::header::{HeaderName, HeaderValue, HOST};
- 
--use crate::client::HttpClient;
--use crate::upstream::{is_hop_by_hop, Peer};
-+use crate::client::{get, get_tls, ClientPool, HttpClient};
-+use crate::tls::HttpsClient;
-+use crate::upstream::{is_hop_by_hop, Peer, Upstream};
- 
- /// `X-Forwarded-For` is not in http's standard header constants set.
- const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-@@ -143,18 +144,23 @@ pub fn merge_xff(headers: &[(String, String)], client_ip: &str) -> String {
-     parts.join(", ")
- }
- 
--/// Send `req` to `peer` through a pooled client.
-+/// Build the outbound request shared by the plain and TLS forward paths.
- ///
- /// Header policy: hop-by-hop headers and any `Host` header from the caller
--/// are dropped; `Host` is set to the peer address; `X-Forwarded-For` gets
--/// the client IP appended. Invalid header names/values are skipped rather
--/// than failing the whole request.
--pub async fn forward(
--    client: &HttpClient,
--    peer: &Peer,
-+/// are dropped; `Host` is set to `host` (nginx `proxy_pass` semantics: the
-+/// Host header does not change with the scheme, only the URI authority
-+/// does); `X-Forwarded-For` gets the client IP appended. Invalid header
-+/// names/values are skipped rather than failing the whole request.
-+/// `uri_authority` is the URI host (peer address for http, the TLS
-+/// server_name for https - the TLS connector ignores it, but the URI must
-+/// carry the right scheme for any future consumer).
-+fn build_outgoing(
-+    scheme: &str,
-+    uri_authority: &str,
-+    host: &str,
-     req: &ForwardRequest,
--) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
--    let uri = format!("http://{}{}", peer.addr, req.path_and_query);
-+) -> Result<hyper::Request<Full<Bytes>>, ForwardError> {
-+    let uri = format!("{scheme}://{uri_authority}{}", req.path_and_query);
-     let mut builder = hyper::Request::builder()
-         .method(req.method.clone())
-         .uri(uri);
-@@ -181,16 +187,79 @@ pub async fn forward(
-     if let Ok(xff) = HeaderValue::from_str(&merge_xff(&req.headers, &req.client_ip)) {
-         headers.append(X_FORWARDED_FOR, xff);
-     }
--    let host = HeaderValue::from_str(&peer.addr.to_string())
--        .map_err(|e| ForwardError::Send(e.to_string()))?;
-+    let host = HeaderValue::from_str(host).map_err(|e| ForwardError::Send(e.to_string()))?;
-     headers.insert(HOST, host);
- 
--    let outgoing = builder
-+    builder
-         .body(Full::new(req.body.clone()))
--        .map_err(|e| ForwardError::Send(e.to_string()))?;
-+        .map_err(|e| ForwardError::Send(e.to_string()))
-+}
-+
-+/// Send `req` to `peer` through a pooled plain-TCP client.
-+pub async fn forward(
-+    client: &HttpClient,
-+    peer: &Peer,
-+    req: &ForwardRequest,
-+) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
-+    let outgoing = build_outgoing("http", &peer.addr.to_string(), &peer.addr.to_string(), req)?;
-     client.request(outgoing).await.map_err(classify)
- }
- 
-+/// Send `req` to `peer` through a pooled TLS client.
-+///
-+/// Same header policy as [`forward`]; the URI authority becomes the TLS
-+/// `server_name` (so SNI and the URI agree) while the `Host` header keeps
-+/// the nginx `proxy_pass` behaviour of the peer address. TCP connect and
-+/// TLS handshake failures surface as [`ForwardError::Connect`]
-+/// (retryable), exactly like the plaintext path.
-+pub async fn forward_https(
-+    client: &HttpsClient,
-+    peer: &Peer,
-+    server_name: &str,
-+    req: &ForwardRequest,
-+) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
-+    let outgoing = build_outgoing("https", server_name, &peer.addr.to_string(), req)?;
-+    client.request(outgoing).await.map_err(classify)
-+}
-+
-+/// Forward one attempt to `peer` through the shared client pool, picking
-+/// the plaintext or the TLS client per the upstream's TLS plan. Both arms
-+/// resolve to the same result type, so callers keep one retry loop; the
-+/// pooled client is borrowed only inside this function, where its
-+/// temporary lives across the single `.await`.
-+pub async fn forward_peer(
-+    pool: &ClientPool,
-+    up: &Upstream,
-+    peer: &Peer,
-+    req: &ForwardRequest,
-+) -> Result<hyper::Response<hyper::body::Incoming>, ForwardError> {
-+    match &up.tls {
-+        Some(tls) => {
-+            forward_https(
-+                &get_tls(
-+                    pool,
-+                    peer.addr,
-+                    tls,
-+                    up.connect_timeout,
-+                    up.pool_idle_timeout,
-+                ),
-+                peer,
-+                &tls.server_name,
-+                req,
-+            )
-+            .await
-+        }
-+        None => {
-+            forward(
-+                &get(pool, peer.addr, up.connect_timeout, up.pool_idle_timeout),
-+                peer,
-+                req,
-+            )
-+            .await
-+        }
-+    }
-+}
-+
- /// Bidirectionally copy two upgraded streams until either side closes.
- ///
- /// A clean close, EOF, reset, or abort on either side ends the tunnel with
-@@ -215,6 +284,77 @@ where
+@@ -284,6 +284,77 @@ where
      }
  }
  
@@ -602,456 +154,78 @@ index 44dd983..76472c2 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -232,7 +372,10 @@ mod tests {
-     #[test]
-     fn idempotent_methods_are_the_safe_list() {
-         for m in ["GET", "HEAD", "OPTIONS", "TRACE"] {
--            assert!(is_idempotent(&hyper::Method::from_bytes(m.as_bytes()).unwrap()), "{m}");
-+            assert!(
-+                is_idempotent(&hyper::Method::from_bytes(m.as_bytes()).unwrap()),
-+                "{m}"
-+            );
-         }
-         for m in ["POST", "PUT", "PATCH", "DELETE", "FOO"] {
-             assert!(
-@@ -419,6 +562,65 @@ mod tests {
-         assert!(err.is_retryable());
-     }
- 
-+    #[tokio::test]
-+    async fn refused_tls_connection_maps_to_connect_error() {
-+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-+        let pool = crate::client::new_pool();
-+        let tls = crate::tls::build(&openrusty_core::config::UpstreamTlsConfig {
-+            server_name: "localhost".into(),
-+            ca_cert: None,
-+            client_cert: None,
-+            client_key: None,
-+            insecure_skip_verify: true,
-+        })
-+        .unwrap();
-+        let client = crate::client::get_tls(
-+            &pool,
-+            addr,
-+            &tls,
-+            std::time::Duration::from_millis(500),
-+            std::time::Duration::from_secs(30),
-+        );
-+        let peer = Peer { addr, weight: 1 };
-+
-+        let err = forward_https(&client, &peer, "localhost", &sample_request())
-+            .await
-+            .unwrap_err();
-+        assert!(matches!(err, ForwardError::Connect(_)), "got {err:?}");
-+        assert!(err.is_retryable());
-+    }
-+
-+    #[tokio::test]
-+    async fn tls_handshake_failure_maps_to_connect_error() {
-+        // A plaintext HTTP server: the TCP connect succeeds but the TLS
-+        // handshake can never complete, so the failure must still be a
-+        // retryable Connect error (the peer saw nothing usable).
-+        let addr = spawn_echo_server().await;
-+        let pool = crate::client::new_pool();
-+        let tls = crate::tls::build(&openrusty_core::config::UpstreamTlsConfig {
-+            server_name: "localhost".into(),
-+            ca_cert: None,
-+            client_cert: None,
-+            client_key: None,
-+            insecure_skip_verify: true,
-+        })
-+        .unwrap();
-+        let client = crate::client::get_tls(
-+            &pool,
-+            addr,
-+            &tls,
-+            std::time::Duration::from_millis(500),
-+            std::time::Duration::from_secs(30),
-+        );
-+        let peer = Peer { addr, weight: 1 };
-+
-+        let err = forward_https(&client, &peer, "localhost", &sample_request())
-+            .await
-+            .unwrap_err();
-+        assert!(matches!(err, ForwardError::Connect(_)), "got {err:?}");
-+        assert!(err.is_retryable());
-+    }
-+
-     #[tokio::test]
-     async fn tunnel_copies_both_ways_and_ends_on_close() {
-         let (client_side, server_side) = tokio::io::duplex(64);
 diff --git a/crates/openrusty-proxy/src/health.rs b/crates/openrusty-proxy/src/health.rs
-index e7f14e8..e25ba30 100644
+index e25ba30..03fbcf9 100644
 --- a/crates/openrusty-proxy/src/health.rs
 +++ b/crates/openrusty-proxy/src/health.rs
-@@ -6,7 +6,9 @@
- //! State is stored in a registry that outlives config snapshots, so peer
- //! health SURVIVES config reloads: re-registering an upstream remaps the
- //! per-peer counters and down state by ADDRESS, so peers keep their history
--//! across reordering, additions and removals.
-+//! across reordering, additions and removals. The per-peer in-flight
-+//! gauges that feed `least_conn` balancing live here too and share that
-+//! address-keyed, reload-surviving lifetime (see [`in_flights`]).
- //!
- //! Passive model per peer (nginx `max_fails` / `fail_timeout` style):
- //! - failures are counted inside a sliding window of `fail_window_s`;
-@@ -25,9 +27,10 @@
- 
- use std::collections::HashMap;
- use std::net::SocketAddr;
--use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
- use std::sync::{Arc, Mutex};
- 
-+use crate::upstream::Peer;
- use openrusty_core::config::HealthConfig;
- 
- /// Mutable failure accounting for one peer.
-@@ -50,14 +53,24 @@ pub struct PeerHealth {
-     /// [`record_probe`] so index-based call sites see it without signature
-     /// changes. Starts healthy (fail-open).
-     active_ok: AtomicBool,
-+    /// Requests currently in flight on this peer: the gauge `least_conn`
-+    /// balances over. Keyed with the address-keyed state, so it survives
-+    /// reload remaps (see [`register`]).
-+    in_flight: AtomicUsize,
- }
- 
- impl Clone for PeerHealth {
-     fn clone(&self) -> Self {
-         PeerHealth {
--            counters: Mutex::new(self.counters.lock().unwrap().clone()),
-+            counters: Mutex::new(
-+                self.counters
-+                    .lock()
-+                    .unwrap_or_else(|e| e.into_inner())
-+                    .clone(),
-+            ),
-             down_until_ms: AtomicU64::new(self.down_until_ms.load(Ordering::Relaxed)),
-             active_ok: AtomicBool::new(self.active_ok.load(Ordering::Relaxed)),
-+            in_flight: AtomicUsize::new(self.in_flight.load(Ordering::Relaxed)),
-         }
-     }
- }
-@@ -115,7 +128,7 @@ impl Default for HealthRegistry {
- /// the per-index slot so [`is_healthy`] keeps seeing it. An unknown
- /// upstream registers fresh, healthy slots.
- pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
--    let mut map = h.upstreams.lock().unwrap();
-+    let mut map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-     // Value-copy the previous per-address state; slots are behind an `Arc`
-     // shared with in-flight requests, so they cannot be moved out.
-     let previous: HashMap<SocketAddr, PeerHealth> = match map.get(upstream) {
-@@ -127,7 +140,7 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
-             .collect(),
-         None => HashMap::new(),
+@@ -434,7 +434,7 @@ pub fn dec_in_flight(h: &HealthRegistry, upstream: &str, addr: SocketAddr) {
      };
--    let active = h.active.lock().unwrap();
-+    let active = h.active.lock().unwrap_or_else(|e| e.into_inner());
-     let peers = addrs
-         .iter()
-         .map(|addr| {
-@@ -135,6 +148,7 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
-                 counters: Mutex::new(PeerCounters::default()),
-                 down_until_ms: AtomicU64::new(0),
-                 active_ok: AtomicBool::new(true),
-+                in_flight: AtomicUsize::new(0),
-             });
-             // Backfill the active-plane judgment for this address; unknown
-             // addresses are healthy (fail-open), matching `record_probe`.
-@@ -158,8 +172,10 @@ pub fn register(h: &HealthRegistry, upstream: &str, addrs: &[SocketAddr]) {
- 
- /// Shared handle to one registered peer, if present.
- fn lookup(h: &HealthRegistry, upstream: &str, idx: usize) -> Option<Arc<PeerSlots>> {
--    let map = h.upstreams.lock().unwrap();
--    map.get(upstream).filter(|slots| idx < slots.peers.len()).cloned()
-+    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-+    map.get(upstream)
-+        .filter(|slots| idx < slots.peers.len())
-+        .cloned()
- }
- 
- /// True when the peer is not currently marked down.
-@@ -184,7 +200,7 @@ pub fn healthy_indices(
-     peer_count: usize,
-     now_ms: u64,
- ) -> Vec<usize> {
--    let map = h.upstreams.lock().unwrap();
-+    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-     let Some(slots) = map.get(upstream) else {
-         return (0..peer_count).collect();
-     };
-@@ -248,7 +264,7 @@ pub fn record_failure(
-         return;
-     };
-     let peer = &peers.peers[idx];
--    let mut counters = peer.counters.lock().unwrap();
-+    let mut counters = peer.counters.lock().unwrap_or_else(|e| e.into_inner());
-     let window_ms = cfg.fail_window_s.saturating_mul(1000);
-     if now_ms.saturating_sub(counters.window_start_ms) > window_ms {
-         counters.fails = 0;
-@@ -270,7 +286,10 @@ pub fn record_success(h: &HealthRegistry, upstream: &str, idx: usize, now_ms: u6
-     let Some(peers) = lookup(h, upstream, idx) else {
-         return;
-     };
--    let mut counters = peers.peers[idx].counters.lock().unwrap();
-+    let mut counters = peers.peers[idx]
-+        .counters
-+        .lock()
-+        .unwrap_or_else(|e| e.into_inner());
-     counters.fails = 0;
-     counters.window_start_ms = now_ms;
- }
-@@ -324,7 +343,7 @@ pub fn record_probe(
-     let peer = h
-         .active
-         .lock()
--        .unwrap()
-+        .unwrap_or_else(|e| e.into_inner())
-         .entry(key)
-         .or_insert_with(|| {
-             Arc::new(ActivePeer {
-@@ -357,7 +376,7 @@ pub fn record_probe(
- pub fn is_active_healthy(h: &HealthRegistry, upstream: &str, addr: &str) -> bool {
-     h.active
-         .lock()
--        .unwrap()
-+        .unwrap_or_else(|e| e.into_inner())
-         .get(&(upstream.to_string(), addr.to_string()))
-         .is_none_or(|p| p.healthy.load(Ordering::Relaxed))
- }
-@@ -368,7 +387,7 @@ pub fn active_peers(h: &HealthRegistry) -> Vec<(String, String, bool)> {
-     let mut out: Vec<(String, String, bool)> = h
-         .active
-         .lock()
--        .unwrap()
-+        .unwrap_or_else(|e| e.into_inner())
-         .iter()
-         .map(|((upstream, addr), p)| {
-             (
-@@ -382,6 +401,60 @@ pub fn active_peers(h: &HealthRegistry) -> Vec<(String, String, bool)> {
-     out
- }
- 
-+/// Shared slot lookup by ADDRESS (not index): pick/release sites know the
-+/// address they dialed, and index-to-address mapping changes across
-+/// reloads. Returns the slot index inside `PeerSlots`.
-+fn addr_slot(slots: &PeerSlots, addr: SocketAddr) -> Option<usize> {
-+    slots.addrs.iter().position(|a| *a == addr)
-+}
-+
-+/// Acquire one in-flight slot on a peer (called when a peer is picked for
-+/// an attempt). No-op when the upstream or address is unknown.
-+pub fn inc_in_flight(h: &HealthRegistry, upstream: &str, addr: SocketAddr) {
-+    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-+    let Some(slots) = map.get(upstream) else {
-+        return;
-+    };
-+    let Some(pos) = addr_slot(slots, addr) else {
-+        return;
-+    };
-+    slots.peers[pos].in_flight.fetch_add(1, Ordering::Relaxed);
-+}
-+
-+/// Release one in-flight slot after an attempt finished, clamping at zero:
-+/// a stray release (e.g. racing a reload remap) must not underflow the
-+/// gauge into a huge count. No-op when the upstream/address is unknown.
-+pub fn dec_in_flight(h: &HealthRegistry, upstream: &str, addr: SocketAddr) {
-+    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-+    let Some(slots) = map.get(upstream) else {
-+        return;
-+    };
-+    let Some(pos) = addr_slot(slots, addr) else {
-+        return;
-+    };
-+    let _ = slots.peers[pos]
-+        .in_flight
-+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-+            Some(v.saturating_sub(1))
-+        });
-+}
-+
-+/// One in-flight gauge per peer in `peers` order (zeros for unknown
-+/// upstreams/addresses), the snapshot `least_conn` balances over.
-+pub fn in_flights(h: &HealthRegistry, upstream: &str, peers: &[Peer]) -> Vec<usize> {
-+    let map = h.upstreams.lock().unwrap_or_else(|e| e.into_inner());
-+    let Some(slots) = map.get(upstream) else {
-+        return vec![0; peers.len()];
-+    };
-+    peers
-+        .iter()
-+        .map(|p| {
-+            addr_slot(slots, p.addr)
-+                .map_or(0, |pos| slots.peers[pos].in_flight.load(Ordering::Relaxed))
-+        })
-+        .collect()
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-@@ -687,4 +760,33 @@ mod tests {
-         // A failure resets the success counter.
-         assert_eq!(evaluate_active(false, 0, 5, false, 2, 2), (false, 1, 0));
-     }
-+
-+    #[test]
-+    fn in_flight_gauges_keyed_by_address_survive_reload() {
-+        let h = new();
-+        let a = addr("127.0.0.1:9001");
-+        let b = addr("127.0.0.1:9002");
-+        register(&h, "u", &[a, b]);
-+        let peers = vec![Peer { addr: a, weight: 1 }, Peer { addr: b, weight: 1 }];
-+
-+        inc_in_flight(&h, "u", a);
-+        inc_in_flight(&h, "u", a);
-+        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
-+
-+        // Unknown upstream/addr read as zero; inc/dec on them are no-ops.
-+        assert_eq!(in_flights(&h, "nope", &peers), vec![0, 0]);
-+        inc_in_flight(&h, "nope", a);
-+        dec_in_flight(&h, "u", addr("127.0.0.1:9999"));
-+        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
-+
-+        // Reload remap (register clones per-address state) keeps the gauge.
-+        register(&h, "u", &[a, b]);
-+        assert_eq!(in_flights(&h, "u", &peers), vec![2, 0]);
-+
-+        // Release clamps at zero instead of underflowing.
-+        dec_in_flight(&h, "u", a);
-+        dec_in_flight(&h, "u", a);
-+        dec_in_flight(&h, "u", a);
-+        assert_eq!(in_flights(&h, "u", &peers), vec![0, 0]);
-+    }
+     let _ = slots.peers[pos]
+         .in_flight
+-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
++        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+             Some(v.saturating_sub(1))
+         });
  }
 diff --git a/crates/openrusty-proxy/src/lib.rs b/crates/openrusty-proxy/src/lib.rs
-index 4aecb9d..d362ed2 100644
+index 796be42..d362ed2 100644
 --- a/crates/openrusty-proxy/src/lib.rs
 +++ b/crates/openrusty-proxy/src/lib.rs
-@@ -8,7 +8,7 @@
- //! - [`health`] - passive health checking keyed by upstream name so peer
- //!   state survives config reloads.
- //! - [`balancer`] - pure peer selection (smooth weighted round-robin,
--//!   FNV-1a based ip_hash).
-+//!   FNV-1a based ip_hash, least_conn over in-flight gauges).
- //! - [`client`] - pooled keep-alive HTTP/1 clients, one per peer address.
- //! - [`forward`] - request forwarding with retryability classification and
- //!   bidirectional tunneling for upgraded connections.
-@@ -33,24 +33,28 @@ pub mod forward;
- pub mod health;
- pub mod loop_guard;
- pub mod orig_dst;
-+pub mod resolve;
-+pub mod tls;
- pub mod tunnel;
- pub mod upstream;
- 
--pub use balancer::{ip_hash_pick, swrr_next};
--pub use client::{evict_except, get, new_pool, ClientPool, HttpBody, HttpClient};
-+pub use balancer::{ip_hash_pick, least_conn_pick, swrr_next};
-+pub use client::{evict_except, get, get_tls, new_pool, ClientPool, HttpBody, HttpClient, PoolKey};
+@@ -43,7 +43,7 @@ pub use client::{evict_except, get, get_tls, new_pool, ClientPool, HttpBody, Htt
  pub use detect::{detect, Protocol};
  pub use forward::{
--    failure_kind, forward, is_idempotent, may_retry, merge_xff, tunnel, FailureKind, ForwardError,
--    ForwardRequest,
-+    failure_kind, forward, forward_https, forward_peer, is_idempotent, may_retry, merge_xff,
+     failure_kind, forward, forward_https, forward_peer, is_idempotent, may_retry, merge_xff,
+-    tunnel, FailureKind, ForwardError, ForwardRequest,
 +    tunnel, tunnel_with_idle_timeout, FailureKind, ForwardError, ForwardRequest,
  };
  pub use health::{
--    active_peers, evaluate_active, evaluate_failure, healthy_indices, is_active_healthy,
--    is_healthy, new, record_failure, record_probe, record_success, register, HealthRegistry,
-+    active_peers, dec_in_flight, evaluate_active, evaluate_failure, healthy_indices, in_flights,
-+    inc_in_flight, is_active_healthy, is_healthy, new, record_failure, record_probe,
-+    record_success, register, HealthRegistry,
- };
- pub use loop_guard::is_loopback;
- pub use orig_dst::original_dst;
- // `tunnel::tunnel` aliased in the flat surface: the name `tunnel` is taken
- // by `forward::tunnel`; the function stays reachable as `tunnel::tunnel`.
-+pub use tls::{build as build_tls, HttpsClient, TlsClientKey, UpstreamTls};
- pub use tunnel::tunnel as tcp_tunnel;
- pub use upstream::{
-     from_config, is_hop_by_hop, is_websocket_upgrade, strip_hop_by_hop, Peer, Upstream,
-diff --git a/crates/openrusty-proxy/src/upstream.rs b/crates/openrusty-proxy/src/upstream.rs
-index be6c111..a790faa 100644
---- a/crates/openrusty-proxy/src/upstream.rs
-+++ b/crates/openrusty-proxy/src/upstream.rs
-@@ -14,6 +14,8 @@ use std::time::Duration;
+     active_peers, dec_in_flight, evaluate_active, evaluate_failure, healthy_indices, in_flights,
+diff --git a/crates/openrusty-sdk/src/host.rs b/crates/openrusty-sdk/src/host.rs
+index 9cd68b6..8b122a6 100644
+--- a/crates/openrusty-sdk/src/host.rs
++++ b/crates/openrusty-sdk/src/host.rs
+@@ -224,7 +224,11 @@ fn encode_label_tlv(labels: &[(&str, &str)]) -> Vec<u8> {
+ /// Increment a custom Prometheus counter exported on OpenRusty `/metrics`.
+ pub fn metric_inc(name: &str, labels: &[(&str, &str)], delta: u64) -> bool {
+     let tlv = encode_label_tlv(labels);
+-    let lp = if tlv.is_empty() { 0 } else { tlv.as_ptr() as i32 };
++    let lp = if tlv.is_empty() {
++        0
++    } else {
++        tlv.as_ptr() as i32
++    };
+     unsafe {
+         ffi::metric_inc(
+             name.as_ptr() as i32,
+@@ -239,7 +243,11 @@ pub fn metric_inc(name: &str, labels: &[(&str, &str)], delta: u64) -> bool {
+ /// Observe one sample (milliseconds) into a custom Prometheus histogram on `/metrics`.
+ pub fn metric_observe(name: &str, labels: &[(&str, &str)], value: f64) -> bool {
+     let tlv = encode_label_tlv(labels);
+-    let lp = if tlv.is_empty() { 0 } else { tlv.as_ptr() as i32 };
++    let lp = if tlv.is_empty() {
++        0
++    } else {
++        tlv.as_ptr() as i32
++    };
+     unsafe {
+         ffi::metric_observe(
+             name.as_ptr() as i32,
+diff --git a/crates/openrusty-server/src/pipeline/mod.rs b/crates/openrusty-server/src/pipeline/mod.rs
+index 44d88e7..925ffc9 100644
+--- a/crates/openrusty-server/src/pipeline/mod.rs
++++ b/crates/openrusty-server/src/pipeline/mod.rs
+@@ -16,7 +16,6 @@ use std::net::SocketAddr;
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
  
- use openrusty_core::config::{BalancerKind, HealthConfig, UpstreamConfig};
+-
+ pub(crate) use crate::pipeline_peer::{pick_peer, PeerSlot, Pick};
  
-+use crate::tls::UpstreamTls;
-+
- /// One load-balancing target: an address plus a relative weight.
- #[derive(Debug, Clone, Copy, PartialEq, Eq)]
- pub struct Peer {
-@@ -43,12 +45,19 @@ pub struct Upstream {
-     pub pool_idle_timeout: Duration,
-     /// The balancing targets, in configuration order.
-     pub peers: Vec<Peer>,
-+    /// Outbound TLS material; `None` = plaintext HTTP peers.
-+    pub tls: Option<UpstreamTls>,
-     /// Passive health-check thresholds.
-     pub health: HealthConfig,
- }
- 
- /// Build an immutable [`Upstream`] snapshot from configuration.
--pub fn from_config(cfg: &UpstreamConfig) -> Upstream {
-+///
-+/// `tls` is the already-built TLS material for the upstream's
-+/// `[upstreams.tls]` section (the caller builds it fallibly beforehand,
-+/// keeping this constructor pure and infallible); pass `None` for a
-+/// plaintext upstream.
-+pub fn from_config(cfg: &UpstreamConfig, tls: Option<UpstreamTls>) -> Upstream {
-     Upstream {
-         name: cfg.name.clone(),
-         kind: cfg.balancer,
-@@ -64,6 +73,7 @@ pub fn from_config(cfg: &UpstreamConfig) -> Upstream {
-                 weight: p.weight,
-             })
-             .collect(),
-+        tls,
-         health: cfg.health.clone(),
-     }
- }
-@@ -153,13 +163,14 @@ mod tests {
-                     weight: 1,
-                 },
-             ],
-+            tls: None,
-             health: HealthConfig::default(),
-         }
-     }
- 
-     #[test]
-     fn from_config_maps_fields() {
--        let up = from_config(&up_cfg());
-+        let up = from_config(&up_cfg(), None);
-         assert_eq!(up.name, "llm");
-         assert_eq!(up.kind, BalancerKind::Swrr);
-         assert_eq!(up.retries, 2);
-@@ -176,7 +187,7 @@ mod tests {
-     fn retry_on_timeout_defaults_to_false() {
-         let mut cfg = up_cfg();
-         cfg.retry_on_timeout = false;
--        let up = from_config(&cfg);
-+        let up = from_config(&cfg, None);
-         assert!(!up.retry_on_timeout);
-     }
- 
+ /// Run the log phase exactly once for a short-circuited request, then
 diff --git a/crates/openrusty-server/src/ws.rs b/crates/openrusty-server/src/ws.rs
-index e52539b..5a64e6b 100644
+index 095669e..5a64e6b 100644
 --- a/crates/openrusty-server/src/ws.rs
 +++ b/crates/openrusty-server/src/ws.rs
-@@ -4,7 +4,7 @@
- //! bytes both ways. The log phase runs when the tunnel closes (or the
- //! handshake fails).
- 
--use crate::pipeline::{finish_log, pick_peer, text_response, Pick};
-+use crate::pipeline::{finish_log, pick_peer, text_response, PeerSlot, Pick};
- use crate::state::{AppState, UpstreamRt};
- use axum::body::Body;
- use axum::response::Response;
 @@ -20,6 +20,10 @@ use std::time::Duration;
  const CONNECTION_UPGRADE: &str = "upgrade";
  /// `Upgrade` value for the re-issued handshake.
@@ -1063,7 +237,7 @@ index e52539b..5a64e6b 100644
  
  /// Build the outbound handshake headers from the client request headers.
  ///
-@@ -42,15 +46,17 @@ pub(crate) fn handshake_headers(
+@@ -42,7 +46,12 @@ pub(crate) fn handshake_headers(
              !(name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("x-forwarded-for"))
          })
          .collect();
@@ -1077,150 +251,22 @@ index e52539b..5a64e6b 100644
      out.push((
          CONNECTION.as_str().to_string(),
          CONNECTION_UPGRADE.to_string(),
-     ));
--    out.push((
--        UPGRADE.as_str().to_string(),
--        UPGRADE_WEBSOCKET.to_string(),
--    ));
-+    out.push((UPGRADE.as_str().to_string(), UPGRADE_WEBSOCKET.to_string()));
-     out.push((
-         "x-forwarded-for".to_string(),
-         proxy::merge_xff(client_headers, client_ip),
-@@ -72,7 +78,7 @@ pub async fn proxy_websocket(
- ) -> Response {
-     // h2c connections have no HTTP/1-style upgrade extension.
-     if req.version() == hyper::Version::HTTP_2 {
--        finish_log(&mut session, 502);
-+        finish_log(&state, &mut session, 502);
-         return text_response(502, "502 websocket requires http/1.1\n");
-     }
-     // Extracted while req is still intact; resolves once we answer 101.
-@@ -105,27 +111,38 @@ pub async fn proxy_websocket(
-         let idx = match pick_peer(&state, &up_rt, &mut session) {
-             Pick::Peer(i) => i,
-             Pick::Deny(s) => {
--                finish_log(&mut session, s);
-+                finish_log(&state, &mut session, s);
-                 return text_response(s, format!("{s}\n"));
-             }
-             Pick::None => {
--                finish_log(&mut session, 502);
-+                finish_log(&state, &mut session, 502);
-                 return text_response(502, "502 no healthy upstream\n");
-             }
+@@ -170,10 +179,10 @@ pub async fn proxy_websocket(
+             )
+             .request(outbound),
          };
-         session.ctx().attempts += 1;
-         session.ctx().peer_index = Some(idx as u32);
-+        // RAII charge for this handshake attempt: pick_peer already
-+        // incremented the gauge; release() — or the drop that follows a
-+        // client cancel mid-handshake — decrements it exactly once.
-+        let slot = PeerSlot::arm(&state, &up_rt, idx);
-         let peer = up_rt.up.peers[idx];
- 
-+        // URI scheme/authority follow the upstream TLS plan (https with
-+        // the SNI name), while the `Host` header stays the peer address,
-+        // mirroring `proxy::forward_https` for the request path.
-+        let peer_addr = peer.addr.to_string();
-+        let (scheme, uri_authority) = match &up_rt.up.tls {
-+            Some(tls) => ("https", tls.server_name.as_str()),
-+            None => ("http", peer_addr.as_str()),
-+        };
-         let mut out = hyper::Request::builder()
-             .method(req.method().clone())
--            .uri(format!("http://{}{}", peer.addr, path_and_query));
-+            .uri(format!("{scheme}://{uri_authority}{path_and_query}"));
-         let Some(headers) = out.headers_mut() else {
--            finish_log(&mut session, 502);
-+            finish_log(&state, &mut session, 502);
-             return text_response(502, "502 bad request\n");
-         };
--        for (name, value) in
--            handshake_headers(&client_headers, &peer.addr.to_string(), &client_ip)
-+        for (name, value) in handshake_headers(&client_headers, &peer.addr.to_string(), &client_ip)
-         {
-             let (Ok(hn), Ok(hv)) = (
-                 HeaderName::from_bytes(name.as_bytes()),
-@@ -138,24 +155,40 @@ pub async fn proxy_websocket(
-         let outbound = match out.body(http_body_util::Full::new(bytes::Bytes::new())) {
-             Ok(r) => r,
-             Err(_) => {
--                finish_log(&mut session, 502);
-+                finish_log(&state, &mut session, 502);
-                 return text_response(502, "502 bad request\n");
-             }
-         };
- 
--        let client = proxy::get(
--            &state.pool,
--            peer.addr,
--            up_rt.up.connect_timeout,
--            up_rt.up.pool_idle_timeout,
--        );
--        let fut = client.request(outbound);
 -        let outcome = match timeout {
 -            Some(t) => tokio::time::timeout(t, fut).await.ok(),
 -            None => Some(fut.await),
-+        // The legacy-client `ResponseFuture` is not generic over the
-+        // connector, so both arms share one future type.
-+        let fut = match &up_rt.up.tls {
-+            Some(tls) => proxy::get_tls(
-+                &state.pool,
-+                peer.addr,
-+                tls,
-+                up_rt.up.connect_timeout,
-+                up_rt.up.pool_idle_timeout,
-+            )
-+            .request(outbound),
-+            None => proxy::get(
-+                &state.pool,
-+                peer.addr,
-+                up_rt.up.connect_timeout,
-+                up_rt.up.pool_idle_timeout,
-+            )
-+            .request(outbound),
-         };
+-        };
 +        let hs_timeout = timeout
 +            .map(|t| t.min(MAX_WS_HANDSHAKE_TIMEOUT))
 +            .unwrap_or(MAX_WS_HANDSHAKE_TIMEOUT);
 +        let outcome = tokio::time::timeout(hs_timeout, fut).await.ok();
          match outcome {
--            Some(Ok(r)) => break (r, idx),
-+            Some(Ok(r)) => {
-+                // Release the in-flight slot: the handshake is answered.
-+                slot.release();
-+                break (r, idx);
-+            }
-             Some(Err(e)) => {
-                 proxy::record_failure(
-                     &state.health,
-@@ -164,6 +197,8 @@ pub async fn proxy_websocket(
-                     &up_rt.up.health,
-                     now_ms(),
-                 );
-+                // Release the in-flight slot before trying the next peer.
-+                slot.release();
-                 session.ctx().mark_tried(peer.addr);
-                 tracing::warn!(
-                     upstream = %up_rt.up.name,
-@@ -180,6 +215,8 @@ pub async fn proxy_websocket(
-                     &up_rt.up.health,
-                     now_ms(),
-                 );
-+                // Release the in-flight slot before trying the next peer.
-+                slot.release();
-                 session.ctx().mark_tried(peer.addr);
-                 tracing::warn!(
-                     upstream = %up_rt.up.name,
-@@ -193,7 +230,7 @@ pub async fn proxy_websocket(
-         // A healthy peer answered with a definitive non-101 (bad client
-         // request, auth failure, ...). That is not a peer failure: no
-         // retry, pass the refusal through as a 502.
--        finish_log(&mut session, 502);
-+        finish_log(&state, &mut session, 502);
-         return text_response(
-             502,
-             format!("502 upstream refused upgrade ({})\n", out_resp.status()),
-@@ -206,7 +243,12 @@ pub async fn proxy_websocket(
+             Some(Ok(r)) => {
+                 // Release the in-flight slot: the handshake is answered.
+@@ -234,7 +243,12 @@ pub async fn proxy_websocket(
      if let Some(hm) = resp.headers_mut() {
          for (name, value) in out_resp.headers() {
              let n = name.as_str();
@@ -1234,41 +280,15 @@ index e52539b..5a64e6b 100644
                  continue;
              }
              let Ok(v) = value.to_str() else { continue };
-@@ -222,20 +264,25 @@ pub async fn proxy_websocket(
-     // Outbound upgrade future; resolves once the 101 is on the wire.
-     let out_upgraded = hyper::upgrade::on(&mut out_resp);
-     let Ok(resp) = resp.body(Body::empty()) else {
--        finish_log(&mut session, 502);
-+        finish_log(&state, &mut session, 502);
+@@ -254,6 +268,7 @@ pub async fn proxy_websocket(
          return text_response(502, "502 bad response\n");
      };
  
--    // Tunnel task: owns the session; log phase runs when it closes.
 +    let idle_timeout = timeout.unwrap_or(DEFAULT_WS_IDLE_TIMEOUT);
-+    // Tunnel task: owns the session; log phase runs when it closes. The
-+    // metrics handle is captured up front (the tunnel outlives the
-+    // handshake future) so the tunnel's log drain records the request's
-+    // per-phase stats exactly once.
-     let session = Arc::new(Mutex::new(session));
-     let log_session = session.clone();
-+    let log_metrics = state.metrics.clone();
-     tokio::spawn(async move {
-         let started = std::time::Instant::now();
-         let in_io = match on_upgrade.await {
-             Ok(io) => io,
-             Err(e) => {
-                 tracing::warn!(error = %e, "client websocket upgrade failed");
--                run_ws_log(&log_session);
-+                run_ws_log(&log_session, &log_metrics);
-                 return;
-             }
-         };
-@@ -243,19 +290,20 @@ pub async fn proxy_websocket(
-             Ok(io) => io,
-             Err(e) => {
-                 tracing::warn!(error = %e, "upstream websocket upgrade failed");
--                run_ws_log(&log_session);
-+                run_ws_log(&log_session, &log_metrics);
+     // Tunnel task: owns the session; log phase runs when it closes. The
+     // metrics handle is captured up front (the tunnel outlives the
+     // handshake future) so the tunnel's log drain records the request's
+@@ -279,9 +294,10 @@ pub async fn proxy_websocket(
                  return;
              }
          };
@@ -1280,100 +300,560 @@ index e52539b..5a64e6b 100644
          )
          .await;
          if let Err(e) = res {
-             tracing::warn!(error = %e, "websocket tunnel error");
-         }
--        run_ws_log(&log_session);
-+        run_ws_log(&log_session, &log_metrics);
-         tracing::info!(
-             ms = started.elapsed().as_millis() as u64,
-             "websocket closed"
-@@ -265,10 +313,16 @@ pub async fn proxy_websocket(
-     resp
+diff --git a/crates/openrusty-server/tests/llm_plugins_e2e.rs b/crates/openrusty-server/tests/llm_plugins_e2e.rs
+index ae46ef7..83c0278 100644
+--- a/crates/openrusty-server/tests/llm_plugins_e2e.rs
++++ b/crates/openrusty-server/tests/llm_plugins_e2e.rs
+@@ -89,7 +89,11 @@ async fn req_http(
+     let status = resp.status().as_u16();
+     let headers = resp.headers().clone();
+     let collected = resp.into_body().collect().await.unwrap().to_bytes();
+-    (status, headers, String::from_utf8_lossy(&collected).into_owned())
++    (
++        status,
++        headers,
++        String::from_utf8_lossy(&collected).into_owned(),
++    )
  }
  
--/// Run the log phase for a finished (or failed) WebSocket session.
--fn run_ws_log(session: &Mutex<RequestSession>) {
-+/// Run the log phase for a finished (or failed) WebSocket session and
-+/// record its per-phase stats: the success path never calls `finish_log`
-+/// (the session moved into the tunnel), so this is the single drain.
-+fn run_ws_log(session: &Mutex<RequestSession>, metrics: &crate::metrics::Metrics) {
-     if let Ok(mut s) = session.lock() {
-         s.run_phase(Phase::Log);
-+        let stats = s.take_phase_stats();
-+        if !stats.is_empty() {
-+            metrics.record_phases(stats);
+ #[tokio::test]
+@@ -185,23 +189,56 @@ timeout_ms = 30000
+     });
+ 
+     // 1. Auth gates: missing key -> 401, wrong key -> 401, model ACL violation -> 403
+-    let text_req = br#"{"model":"Qwen3.8-27B-FP8","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
++    let text_req =
++        br#"{"model":"Qwen3.8-27B-FP8","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
+     let (st, _, _) = req_http(gw, "POST", "/v1/chat/completions", None, text_req.clone()).await;
+     assert_eq!(st, 401);
+-    let (st, _, _) = req_http(gw, "POST", "/v1/chat/completions", Some("Bearer nope"), text_req.clone()).await;
++    let (st, _, _) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some("Bearer nope"),
++        text_req.clone(),
++    )
++    .await;
+     assert_eq!(st, 401);
+ 
+-    let forbidden_req = br#"{"model":"qwen3:32b","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
++    let forbidden_req =
++        br#"{"model":"qwen3:32b","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
+     let lim_auth = format!("Bearer {limited_key}");
+-    let (st, _, _) = req_http(gw, "POST", "/v1/chat/completions", Some(&lim_auth), forbidden_req).await;
++    let (st, _, _) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some(&lim_auth),
++        forbidden_req,
++    )
++    .await;
+     assert_eq!(st, 403);
+ 
+     // 2. RPM rate limit on limited_key (limit=2; req #1 already consumed 1 in access, req #2 succeeds, req #3 -> 429)
+-    let (st, _, _) = req_http(gw, "POST", "/v1/chat/completions", Some(&lim_auth), text_req.clone()).await;
++    let (st, _, _) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some(&lim_auth),
++        text_req.clone(),
++    )
++    .await;
+     assert_eq!(st, 200);
+-    let (st, hdrs, _) = req_http(gw, "POST", "/v1/chat/completions", Some(&lim_auth), text_req.clone()).await;
++    let (st, hdrs, _) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some(&lim_auth),
++        text_req.clone(),
++    )
++    .await;
+     assert_eq!(st, 429);
+-    assert_eq!(hdrs.get("retry-after").and_then(|v| v.to_str().ok()), Some("60"));
++    assert_eq!(
++        hdrs.get("retry-after").and_then(|v| v.to_str().ok()),
++        Some("60")
++    );
+ 
+     // 3. 6 MiB 4K multimodal payload x3 with same cache_salt -> 100% same peer (assigned -> hit -> hit)
+     let mut mm_body = Vec::with_capacity(6 * 1024 * 1024 + 512);
+@@ -213,25 +250,69 @@ timeout_ms = 30000
+         br#""}},{"type":"text","text":"pelican on bike"}]}],"cache_salt":"pelican-4k-salt"}"#,
+     );
+     let admin_auth = format!("Bearer {admin_key}");
+-    let (st1, h1, _) = req_http(gw, "POST", "/v1/chat/completions", Some(&admin_auth), mm_body.clone()).await;
++    let (st1, h1, _) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some(&admin_auth),
++        mm_body.clone(),
++    )
++    .await;
+     assert_eq!(st1, 200);
+-    assert_eq!(h1.get("x-openrusty-salt-status").and_then(|v| v.to_str().ok()), Some("assigned"));
+-    let peer1 = h1.get("x-openrusty-kv-peer").and_then(|v| v.to_str().ok()).unwrap().to_string();
++    assert_eq!(
++        h1.get("x-openrusty-salt-status")
++            .and_then(|v| v.to_str().ok()),
++        Some("assigned")
++    );
++    let peer1 = h1
++        .get("x-openrusty-kv-peer")
++        .and_then(|v| v.to_str().ok())
++        .unwrap()
++        .to_string();
+ 
+     for _ in 0..2 {
+-        let (st, h, _) = req_http(gw, "POST", "/v1/chat/completions", Some(&admin_auth), mm_body.clone()).await;
++        let (st, h, _) = req_http(
++            gw,
++            "POST",
++            "/v1/chat/completions",
++            Some(&admin_auth),
++            mm_body.clone(),
++        )
++        .await;
+         assert_eq!(st, 200);
+-        assert_eq!(h.get("x-openrusty-salt-status").and_then(|v| v.to_str().ok()), Some("hit"));
+-        assert_eq!(h.get("x-openrusty-kv-peer").and_then(|v| v.to_str().ok()), Some(peer1.as_str()));
++        assert_eq!(
++            h.get("x-openrusty-salt-status")
++                .and_then(|v| v.to_str().ok()),
++            Some("hit")
++        );
++        assert_eq!(
++            h.get("x-openrusty-kv-peer").and_then(|v| v.to_str().ok()),
++            Some(peer1.as_str())
++        );
+     }
+ 
+     // 4. SSE streaming request with usage chunk
+     let sse_req = br#"{"model":"Qwen3.8-27B-FP8","stream":true,"messages":[{"role":"user","content":"stream"}]}"#.to_vec();
+-    let (st_s, h_s, body_s) = req_http(gw, "POST", "/v1/chat/completions", Some(&admin_auth), sse_req).await;
++    let (st_s, h_s, body_s) = req_http(
++        gw,
++        "POST",
++        "/v1/chat/completions",
++        Some(&admin_auth),
++        sse_req,
++    )
++    .await;
+     assert_eq!(st_s, 200);
+     assert!(body_s.contains("riding a bike"));
+-    assert_eq!(h_s.get("x-openrusty-token-meter").and_then(|v| v.to_str().ok()), Some("active"));
+-    assert_eq!(h_s.get("x-openrusty-monitored").and_then(|v| v.to_str().ok()), Some("1"));
++    assert_eq!(
++        h_s.get("x-openrusty-token-meter")
++            .and_then(|v| v.to_str().ok()),
++        Some("active")
++    );
++    assert_eq!(
++        h_s.get("x-openrusty-monitored")
++            .and_then(|v| v.to_str().ok()),
++        Some("1")
++    );
+ 
+     // 5. Verify /openrusty/llm/usage rollup (1 text + 3 mm_4k = 4*8200 + 100 = 32900 prompt; 4*40 + 25 = 185 completion)
+     let (st_u, _, usage_body) = req_http(gw, "GET", "/openrusty/llm/usage", None, Vec::new()).await;
+@@ -265,7 +346,10 @@ timeout_ms = 30000
+         "openrusty_llm_ttft_ms_count",
+         "openrusty_llm_e2e_ms_count",
+     ] {
+-        assert!(prom.contains(family), "missing metric family {family} in:\n{prom}");
++        assert!(
++            prom.contains(family),
++            "missing metric family {family} in:\n{prom}"
++        );
+     }
+ 
+     srv.abort();
+diff --git a/crates/openrusty-server/tests/salt_multimodal_e2e.rs b/crates/openrusty-server/tests/salt_multimodal_e2e.rs
+index b335866..209ca2a 100644
+--- a/crates/openrusty-server/tests/salt_multimodal_e2e.rs
++++ b/crates/openrusty-server/tests/salt_multimodal_e2e.rs
+@@ -29,10 +29,7 @@ async fn spawn_tagged_peer(tag: &'static str) -> SocketAddr {
+     addr
+ }
+ 
+-async fn send_post(
+-    gateway: SocketAddr,
+-    body: Vec<u8>,
+-) -> (u16, String, String, String) {
++async fn send_post(gateway: SocketAddr, body: Vec<u8>) -> (u16, String, String, String) {
+     use http_body_util::{BodyExt, Full};
+     use hyper::Request;
+     use hyper_util::rt::TokioIo;
+@@ -89,10 +86,7 @@ async fn twelve_mib_4k_multimodal_payload_sticks_10_of_10_and_survives_reorder()
+         wasm_src.display()
+     );
+ 
+-    let tmp = std::env::temp_dir().join(format!(
+-        "openrusty-salt-mm-test-{}",
+-        std::process::id()
+-    ));
++    let tmp = std::env::temp_dir().join(format!("openrusty-salt-mm-test-{}", std::process::id()));
+     let _ = std::fs::remove_dir_all(&tmp);
+     let pdir = tmp.join("plugins");
+     std::fs::create_dir_all(&pdir).unwrap();
+diff --git a/crates/openrusty-wasm/src/dynamic.rs b/crates/openrusty-wasm/src/dynamic.rs
+index e65cbc0..b9a280b 100644
+--- a/crates/openrusty-wasm/src/dynamic.rs
++++ b/crates/openrusty-wasm/src/dynamic.rs
+@@ -335,6 +335,7 @@ impl DynamicRegistry {
+             name: name.to_string(),
+             module,
+             pre,
++            wasm_bytes: Arc::from(&[][..]),
+             state,
+             settings,
+             timeout: self.timeout,
+diff --git a/crates/openrusty-wasm/src/json_scan.rs b/crates/openrusty-wasm/src/json_scan.rs
+index 423cd0b..88f7fdb 100644
+--- a/crates/openrusty-wasm/src/json_scan.rs
++++ b/crates/openrusty-wasm/src/json_scan.rs
+@@ -276,10 +276,19 @@ mod tests {
+             "extra_body": {"cache_salt": "salt-nested-42"},
+             "cache_salt": "salt-top-99"
+         }"#;
+-        assert_eq!(extract_json_field(body, "model").as_deref(), Some("Qwen3.8-27B-FP8"));
++        assert_eq!(
++            extract_json_field(body, "model").as_deref(),
++            Some("Qwen3.8-27B-FP8")
++        );
+         assert_eq!(extract_json_field(body, "stream").as_deref(), Some("true"));
+-        assert_eq!(extract_json_field(body, "cache_salt").as_deref(), Some("salt-top-99"));
+-        assert_eq!(extract_json_field(body, "extra_body.cache_salt").as_deref(), Some("salt-nested-42"));
++        assert_eq!(
++            extract_json_field(body, "cache_salt").as_deref(),
++            Some("salt-top-99")
++        );
++        assert_eq!(
++            extract_json_field(body, "extra_body.cache_salt").as_deref(),
++            Some("salt-nested-42")
++        );
+         assert_eq!(count_multimodal_images(body), 1);
+     }
+ 
+@@ -304,6 +313,9 @@ mod tests {
+     #[test]
+     fn ignores_same_key_inside_nested_messages_array() {
+         let body = br#"{"messages":[{"role":"user","content":"{\"cache_salt\":\"fake\"}"}],"cache_salt":"real-salt"}"#;
+-        assert_eq!(extract_json_field(body, "cache_salt").as_deref(), Some("real-salt"));
++        assert_eq!(
++            extract_json_field(body, "cache_salt").as_deref(),
++            Some("real-salt")
++        );
+     }
+ }
+diff --git a/crates/openrusty-wasm/src/lib.rs b/crates/openrusty-wasm/src/lib.rs
+index b395e19..4aa4b71 100644
+--- a/crates/openrusty-wasm/src/lib.rs
++++ b/crates/openrusty-wasm/src/lib.rs
+@@ -9,10 +9,10 @@ pub mod epoch;
+ pub mod host_state;
+ pub mod instance;
+ pub mod json_scan;
+-mod linker_metrics;
+-pub mod plugin_metrics;
+ pub mod linker;
++mod linker_metrics;
+ pub mod mem;
++pub mod plugin_metrics;
+ pub mod registry;
+ pub mod runner;
+ pub mod session;
+diff --git a/crates/openrusty-wasm/src/linker_req.rs b/crates/openrusty-wasm/src/linker_req.rs
+index a482779..237d078 100644
+--- a/crates/openrusty-wasm/src/linker_req.rs
++++ b/crates/openrusty-wasm/src/linker_req.rs
+@@ -5,8 +5,8 @@
+ //! length (< 0); see docs/wasm-abi.md.
+ 
+ use crate::abi;
+-use crate::json_scan;
+ use crate::instance::{HostData, PeerView};
++use crate::json_scan;
+ use crate::mem;
+ use openrusty_core::ReqCtx;
+ use std::borrow::Cow;
+@@ -116,10 +116,16 @@ fn req_meta_payload<'a>(
+             .and_then(|i| peers.get(i as usize))
+             .map(|p| Cow::Borrowed(p.addr.as_bytes()))
+             .unwrap_or(Cow::Borrowed(&[][..])),
+-        "mm_image_count" => Cow::Owned(json_scan::count_multimodal_images(body).to_string().into_bytes()),
+-        k if let Some(path) = k.strip_prefix("body_json:") => json_scan::extract_json_field(body, path)
+-            .map(|v| Cow::Owned(v.into_bytes()))
+-            .unwrap_or(Cow::Borrowed(&[][..])),
++        "mm_image_count" => Cow::Owned(
++            json_scan::count_multimodal_images(body)
++                .to_string()
++                .into_bytes(),
++        ),
++        k if let Some(path) = k.strip_prefix("body_json:") => {
++            json_scan::extract_json_field(body, path)
++                .map(|v| Cow::Owned(v.into_bytes()))
++                .unwrap_or(Cow::Borrowed(&[][..]))
 +        }
+         "headers" => {
+             let items: Vec<String> = ctx
+                 .headers
+@@ -182,14 +188,26 @@ mod tests {
+     #[test]
+     fn known_keys_still_resolve() {
+         let c = ctx();
+-        assert_eq!(&*req_meta_payload(&c, &[], &[], 0, "method"), b"POST".as_slice());
+-        assert_eq!(&*req_meta_payload(&c, &[], &[], 0, "path"), b"/echo".as_slice());
+-        assert_eq!(&*req_meta_payload(&c, &[], &[], 0, "query"), b"task=t1".as_slice());
++        assert_eq!(
++            &*req_meta_payload(&c, &[], &[], 0, "method"),
++            b"POST".as_slice()
++        );
++        assert_eq!(
++            &*req_meta_payload(&c, &[], &[], 0, "path"),
++            b"/echo".as_slice()
++        );
++        assert_eq!(
++            &*req_meta_payload(&c, &[], &[], 0, "query"),
++            b"task=t1".as_slice()
++        );
+         assert_eq!(
+             &*req_meta_payload(&c, &[], &[], 0, "client_ip"),
+             b"127.0.0.1".as_slice()
+         );
+-        assert_eq!(&*req_meta_payload(&c, &[], &[], 0, "upstream"), b"vllm".as_slice());
++        assert_eq!(
++            &*req_meta_payload(&c, &[], &[], 0, "upstream"),
++            b"vllm".as_slice()
++        );
+         assert_eq!(
+             &*req_meta_payload(&c, &[], &[], 0, "header:x-task"),
+             b"t1".as_slice()
+@@ -235,11 +253,29 @@ mod tests {
+             healthy: true,
+         }];
+         let body = br#"{"model":"Qwen3.8-27B-FP8","messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,abc"}}]}],"cache_salt":"mm-salt-1"}"#;
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "body_json:cache_salt").as_ref(), b"mm-salt-1");
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "body_json:model").as_ref(), b"Qwen3.8-27B-FP8");
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "body_len").as_ref(), body.len().to_string().as_bytes());
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "resp_status").as_ref(), b"200");
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "peer_addr").as_ref(), b"192.168.31.224:9001");
+-        assert_eq!(req_meta_payload(&c, body, &peers, 200, "mm_image_count").as_ref(), b"1");
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "body_json:cache_salt").as_ref(),
++            b"mm-salt-1"
++        );
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "body_json:model").as_ref(),
++            b"Qwen3.8-27B-FP8"
++        );
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "body_len").as_ref(),
++            body.len().to_string().as_bytes()
++        );
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "resp_status").as_ref(),
++            b"200"
++        );
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "peer_addr").as_ref(),
++            b"192.168.31.224:9001"
++        );
++        assert_eq!(
++            req_meta_payload(&c, body, &peers, 200, "mm_image_count").as_ref(),
++            b"1"
++        );
      }
  }
+diff --git a/crates/openrusty-wasm/src/plugin_metrics.rs b/crates/openrusty-wasm/src/plugin_metrics.rs
+index 04d35ba..bccfac4 100644
+--- a/crates/openrusty-wasm/src/plugin_metrics.rs
++++ b/crates/openrusty-wasm/src/plugin_metrics.rs
+@@ -169,11 +169,7 @@ pub fn render_all_prometheus(stores: &[&PluginMetricStore]) -> String {
  
-@@ -331,9 +385,15 @@ mod tests {
-         let out = handshake_headers(&client, "10.0.0.9:9000", "203.0.113.7");
-         assert_eq!(find(&out, "Authorization"), Some("Bearer abc"));
-         assert_eq!(find(&out, "Cookie"), Some("sid=42"));
--        assert_eq!(find(&out, "Sec-WebSocket-Key"), Some("dGhlIHNhbXBsZSBub25jZQ=="));
-+        assert_eq!(
-+            find(&out, "Sec-WebSocket-Key"),
-+            Some("dGhlIHNhbXBsZSBub25jZQ==")
+     for store in stores {
+         for ((name, labels), val) in store.snapshot_counters() {
+-            let entry = counters
+-                .entry(name)
+-                .or_default()
+-                .entry(labels)
+-                .or_insert(0);
++            let entry = counters.entry(name).or_default().entry(labels).or_insert(0);
+             *entry = entry.saturating_add(val);
+         }
+         for ((name, labels), hd) in store.snapshot_histograms() {
+@@ -241,12 +237,18 @@ mod tests {
+         let store = PluginMetricStore::new();
+         assert!(store.inc_counter(
+             "openrusty_llm_tokens_total",
+-            vec![("model".into(), "Qwen3.8".into()), ("kind".into(), "prompt".into())],
++            vec![
++                ("model".into(), "Qwen3.8".into()),
++                ("kind".into(), "prompt".into())
++            ],
+             128
+         ));
+         assert!(store.inc_counter(
+             "openrusty_llm_tokens_total",
+-            vec![("kind".into(), "prompt".into()), ("model".into(), "Qwen3.8".into())],
++            vec![
++                ("kind".into(), "prompt".into()),
++                ("model".into(), "Qwen3.8".into())
++            ],
+             64
+         ));
+         assert!(store.observe_histogram(
+diff --git a/crates/openrusty-wasm/src/registry.rs b/crates/openrusty-wasm/src/registry.rs
+index 4a0cb46..49997a3 100644
+--- a/crates/openrusty-wasm/src/registry.rs
++++ b/crates/openrusty-wasm/src/registry.rs
+@@ -26,6 +26,10 @@ pub struct LoadedPlugin {
+     /// Import-resolved instantiation plan; per-request instantiation only
+     /// executes it (no per-request import resolution).
+     pub pre: InstancePre<HostData>,
++    /// Exact raw `.wasm` bytes compiled into `module` (empty for dynamic
++    /// cache entries); allows `reload()` to reuse `module`/`pre` when on-disk
++    /// plugin bytes are unchanged across upstream/route-only reloads.
++    pub wasm_bytes: Arc<[u8]>,
+     /// Shared state; survives reloads (keyed by name).
+     pub state: Arc<HostState>,
+     pub settings: Arc<HashMap<String, String>>,
+@@ -561,4 +565,45 @@ mod tests {
+             4 * 1024 * 1024 * 1024 - 64 * 1024
+         );
+     }
++
++    #[tokio::test]
++    async fn reload_reuses_compiled_module_for_identical_bytes_and_recompiles_on_change() {
++        let dir = TmpDir::new("wasm-cache");
++        dir.write("p.wasm", OK_WAT.as_bytes());
++        let mut cfg = test_cfg(dir.0.to_str().unwrap(), &["p"]);
++        let reg = PluginRegistry::bootstrap(&cfg).unwrap();
++        let snap1 = reg.snapshot();
++        assert_eq!(snap1.plugins.len(), 1);
++        let p1 = Arc::clone(&snap1.plugins[0]);
++
++        // Reload with updated settings but identical .wasm bytes -> reuses module/bytes Arc & state.
++        cfg.plugins
++            .settings
++            .entry("p".into())
++            .or_default()
++            .insert("k".into(), "v2".into());
++        let gen2 = reg.reload(&cfg).await.unwrap();
++        assert_eq!(gen2, 2);
++        let snap2 = reg.snapshot();
++        let p2 = Arc::clone(&snap2.plugins[0]);
++        assert!(
++            Arc::ptr_eq(&p1.wasm_bytes, &p2.wasm_bytes),
++            "identical .wasm bytes must reuse compiled module without re-JIT"
 +        );
-         // Existing XFF chain is appended to, not replaced.
--        assert_eq!(find(&out, "X-Forwarded-For"), Some("198.51.100.1, 203.0.113.7"));
-+        assert_eq!(
-+            find(&out, "X-Forwarded-For"),
-+            Some("198.51.100.1, 203.0.113.7")
++        assert!(Arc::ptr_eq(&p1.state, &p2.state), "HostState preserved");
++        assert_eq!(p2.settings.get("k").map(String::as_str), Some("v2"));
++
++        // Mutate .wasm bytes on disk -> must recompile a fresh module.
++        let modified_wat = format!("{OK_WAT}\n;; changed\n");
++        dir.write("p.wasm", modified_wat.as_bytes());
++        let gen3 = reg.reload(&cfg).await.unwrap();
++        assert_eq!(gen3, 3);
++        let snap3 = reg.snapshot();
++        let p3 = Arc::clone(&snap3.plugins[0]);
++        assert!(
++            !Arc::ptr_eq(&p2.wasm_bytes, &p3.wasm_bytes),
++            "modified .wasm bytes must trigger fresh compile"
 +        );
-     }
- 
-     /// A peer that completes the TCP + HTTP exchange up to the request,
-@@ -351,11 +411,7 @@ mod tests {
-                     // Consume the request head so the failure is squarely
-                     // "no response" (not a connect/send error), then park.
-                     let mut buf = [0u8; 512];
--                    let _ = tokio::time::timeout(
--                        Duration::from_secs(2),
--                        sock.read(&mut buf),
--                    )
--                    .await;
-+                    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
-                     futures::future::pending::<()>().await;
-                 });
-             }
-@@ -374,11 +430,7 @@ mod tests {
-                 };
-                 tokio::spawn(async move {
-                     let mut buf = [0u8; 512];
--                    let _ = tokio::time::timeout(
--                        Duration::from_secs(2),
--                        sock.read(&mut buf),
--                    )
--                    .await;
-+                    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
-                     let _ = sock.write_all(head.as_bytes()).await;
-                     let _ = sock.shutdown().await;
-                 });
-@@ -415,9 +467,7 @@ mod tests {
-         builder.body(Body::empty()).unwrap()
-     }
- 
--    fn ws_session(
--        state: &Arc<AppState>,
--    ) -> (RequestSession, Arc<UpstreamRt>) {
-+    fn ws_session(state: &Arc<AppState>) -> (RequestSession, Arc<UpstreamRt>) {
-         let rt = state.runtime.load();
-         let up_rt = rt.upstreams["u"].clone();
-         drop(rt);
-@@ -450,12 +500,9 @@ mod tests {
-     }
- 
-     async fn body_text(resp: &mut Response) -> String {
--        let bytes = axum::body::to_bytes(
--            std::mem::take(resp.body_mut()),
--            usize::MAX,
--        )
--        .await
--        .unwrap();
-+        let bytes = axum::body::to_bytes(std::mem::take(resp.body_mut()), usize::MAX)
-+            .await
-+            .unwrap();
-         String::from_utf8_lossy(&bytes).to_string()
-     }
- 
++        assert!(Arc::ptr_eq(&p2.state, &p3.state), "HostState preserved");
++    }
+ }
+diff --git a/crates/openrusty-wasm/src/registry_validate.rs b/crates/openrusty-wasm/src/registry_validate.rs
+index 9561e14..78f9c15 100644
+--- a/crates/openrusty-wasm/src/registry_validate.rs
++++ b/crates/openrusty-wasm/src/registry_validate.rs
+@@ -65,19 +65,37 @@ pub(crate) fn load_plugins(
+     names: &[String],
+     prev: Option<&PluginSnapshot>,
+ ) -> Result<Vec<Arc<LoadedPlugin>>, ReloadError> {
+-    let prev_states: HashMap<&str, Arc<HostState>> = prev
+-        .map(|s| {
+-            s.plugins
+-                .iter()
+-                .map(|p| (p.name.as_str(), p.state.clone()))
+-                .collect()
+-        })
++    let prev_plugins: HashMap<&str, &Arc<LoadedPlugin>> = prev
++        .map(|s| s.plugins.iter().map(|p| (p.name.as_str(), p)).collect())
+         .unwrap_or_default();
+     let mut plugins = Vec::with_capacity(names.len());
+     for name in names {
+         let bytes = std::fs::read(dir.join(format!("{name}.wasm")))
+             .map_err(|e| ReloadError::Io(e.to_string()))?;
+-        let module = Module::new(engine, bytes).map_err(|e| ReloadError::Compile {
++        let settings = Arc::new(cfg.plugins.settings.get(name).cloned().unwrap_or_default());
++        if let Some(prev_p) = prev_plugins
++            .get(name.as_str())
++            .copied()
++            .filter(|p| !p.wasm_bytes.is_empty() && p.wasm_bytes.as_ref() == bytes.as_slice())
++        {
++            // Byte-identical `.wasm` on the same Engine + Linker: reuse the
++            // compiled `Module`, resolved `InstancePre`, `has_dealloc`, and
++            // `HostState` while applying refreshed config parameters.
++            plugins.push(Arc::new(LoadedPlugin {
++                name: name.clone(),
++                module: prev_p.module.clone(),
++                pre: prev_p.pre.clone(),
++                wasm_bytes: Arc::clone(&prev_p.wasm_bytes),
++                state: Arc::clone(&prev_p.state),
++                settings,
++                timeout: Duration::from_millis(cfg.plugins.timeout_ms),
++                fail_policy: cfg.plugins.on_failure,
++                memory_mb: cfg.plugins.max_memory_mb,
++                has_dealloc: prev_p.has_dealloc,
++            }));
++            continue;
++        }
++        let module = Module::new(engine, &bytes).map_err(|e| ReloadError::Compile {
+             plugin: name.clone(),
+             detail: e.to_string(),
+         })?;
+@@ -93,15 +111,15 @@ pub(crate) fn load_plugins(
+                 plugin: name.clone(),
+                 detail: format!("instantiate_pre: {e}"),
+             })?;
+-        let state = prev_states
++        let state = prev_plugins
+             .get(name.as_str())
+-            .cloned()
++            .map(|p| Arc::clone(&p.state))
+             .unwrap_or_else(|| Arc::new(HostState::new(name.clone())));
+-        let settings = Arc::new(cfg.plugins.settings.get(name).cloned().unwrap_or_default());
+         plugins.push(Arc::new(LoadedPlugin {
+             name: name.clone(),
+             module,
+             pre,
++            wasm_bytes: Arc::from(bytes),
+             state,
+             settings,
+             timeout: Duration::from_millis(cfg.plugins.timeout_ms),
+diff --git a/crates/openrusty-wasm/tests/req_body.rs b/crates/openrusty-wasm/tests/req_body.rs
+index 5ad327d..82e9c3b 100644
+--- a/crates/openrusty-wasm/tests/req_body.rs
++++ b/crates/openrusty-wasm/tests/req_body.rs
+@@ -58,7 +58,7 @@ fn cfg(dir: &str) -> Config {
+             max_connections: 10_000,
+             client_body_timeout_ms: 60_000,
+             response_idle_timeout_ms: 60_000,
+-                max_body_bytes: openrusty_core::config::DEFAULT_MAX_BODY_BYTES,
++            max_body_bytes: openrusty_core::config::DEFAULT_MAX_BODY_BYTES,
+         },
+         admin: Default::default(),
+         plugins: PluginsConfig {
+diff --git a/plugins/vllm-kv-scheduler/.k3as-router-patch b/plugins/vllm-kv-scheduler/.k3as-router-patch
+new file mode 100644
+index 0000000..08cf079
+--- /dev/null
++++ b/plugins/vllm-kv-scheduler/.k3as-router-patch
+@@ -0,0 +1 @@
++applied: openrusty-k3as-router

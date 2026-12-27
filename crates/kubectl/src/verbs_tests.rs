@@ -102,7 +102,7 @@ fn resolve_target_rejects_agent_lookalikes_and_empty() {
 
 #[test]
 fn resolve_plural_rejects_out_of_scope_kinds() {
-    for kind in ["pod", "deployment", "workflowtemplates", ""] {
+    for kind in ["workflowtemplates", "unknownkind", ""] {
         let err = resolve_plural(kind).unwrap_err();
         assert!(err.contains("argoproj.io/v1alpha1"), "{kind}: {err}");
         assert!(err.contains("workflow"), "{kind}: {err}");
@@ -329,4 +329,13 @@ fn apply_requires_dash_f() {
     assert_eq!(flags.file.as_deref(), Some("wf.yaml"));
     // The -f requirement itself is enforced in run_apply; here we only
     // assert the flag never lands for get/delete (previous test).
+}
+
+#[test]
+fn parse_manifests_handles_multi_doc_and_blank_separators() {
+    let raw = "---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n---\n\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: demo\ndata:\n  k: v\n";
+    let docs = crate::verbs::parse_manifests(raw, "multi.yaml").unwrap();
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0]["kind"], "Namespace");
+    assert_eq!(docs[1]["kind"], "ConfigMap");
 }

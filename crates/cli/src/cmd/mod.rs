@@ -4,9 +4,11 @@
 //! (A3), keeping these structs small.
 
 pub mod agent;
+pub mod rdb_flags;
 pub mod server;
 
 pub use agent::AgentCmd;
+pub use rdb_flags::{has_explicit_rdb_config, normalize_bind_opt, RdbFlags};
 pub use server::ServerCmd;
 
 use std::path::PathBuf;

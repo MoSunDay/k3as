@@ -50,6 +50,18 @@ fn main() -> ExitCode {
     let argv0 = std::env::args().next().unwrap_or_default();
     let extra: Vec<String> = std::env::args().skip(1).collect();
 
+    // k3s-style `init-pro kubectl ...` passthrough — intercepted pre-clap
+    // so kubectl verbs and flags (e.g. `-n`, `-o`, `-f`, `-A`, `-l`) never
+    // collide with the server/agent noop-strip filter.
+    if extra.first().map(String::as_str) == Some("kubectl") {
+        return kubectl::run(&extra[1..]);
+    }
+
+    // Embedded distributed RDB cluster management subcommand (`init-pro rdb ...`).
+    if extra.first().map(String::as_str) == Some("rdb") {
+        return cli::run_rdb(&extra[1..]);
+    }
+
     // T4.1 (Q25): `init-pro crictl ps` / `init-pro ctr ...` passthrough —
     // intercepted pre-clap (k3s-style subcommand surface) so peer flags
     // never touch the flag strip filter; the multicall seam re-execs the

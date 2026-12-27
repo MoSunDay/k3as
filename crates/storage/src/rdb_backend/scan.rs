@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use rdb::store::{ops, Store};
-use rocksdb::WriteBatch;
+use rdb::store::WriteBatch;
 
 use super::keys::{self, LogRecord};
 use crate::backend::event_in_prefix;

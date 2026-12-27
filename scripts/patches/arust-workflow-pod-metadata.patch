@@ -543,3 +543,10 @@ index 642a027..fcfc5ba 100644
          }
      };
      let step_phase = |s: &PlannedStep| -> String {
+diff --git a/.pod-metadata-patch b/.pod-metadata-patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/.pod-metadata-patch
+@@ -0,0 +1 @@
++applied: arust-workflow-pod-metadata

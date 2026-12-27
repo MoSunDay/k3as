@@ -34,6 +34,7 @@ pub(crate) struct LogsInvocation {
     pub(crate) server: String,
     pub(crate) server_explicit: bool,
     pub(crate) namespace: String,
+    pub(crate) kubeconfig: Option<String>,
     pub(crate) name: String,
     pub(crate) is_llm: bool,
     pub(crate) container: Option<String>,
@@ -47,6 +48,7 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
     let mut server = crate::default_server();
     let mut server_explicit = crate::default_server_is_explicit();
     let mut namespace = "default".to_string();
+    let mut kubeconfig: Option<String> = None;
     let mut container: Option<String> = None;
     let mut tail: Option<u64> = None;
     let mut follow = false;
@@ -61,7 +63,7 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
         };
         match name {
             "-f" | "--follow" => follow = true,
-            "--server" | "--namespace" | "-n" | "--container" | "-c" | "--tail" => {
+            "--server" | "--kubeconfig" | "--namespace" | "-n" | "--container" | "-c" | "--tail" => {
                 let value: String = match inline {
                     Some(v) => v.to_string(),
                     None => {
@@ -76,6 +78,7 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
                         server = value;
                         server_explicit = true;
                     }
+                    "--kubeconfig" => kubeconfig = Some(value),
                     "--namespace" | "-n" => namespace = value,
                     "--container" | "-c" => container = Some(value),
                     _ => tail = Some(parse_tail(&value)?),
@@ -103,6 +106,7 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
         server,
         server_explicit,
         namespace,
+        kubeconfig,
         name,
         is_llm,
         container,
@@ -310,7 +314,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     if inv.follow && inv.tail.is_some() {
         eprintln!("{TAIL_FOLLOW_WARNING}");
     }
-    let http = match crate::connect_transport(&inv.server, inv.server_explicit) {
+    let http = match crate::connect_transport_with(&inv.server, inv.server_explicit, inv.kubeconfig.as_deref()) {
         Ok(http) => http,
         Err(msg) => return crate::verb_error(msg),
     };

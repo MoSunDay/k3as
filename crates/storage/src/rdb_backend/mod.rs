@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rdb::store::{open as engine_open, ops, Store};
-use rocksdb::WriteBatch;
+use rdb::store::WriteBatch;
 use tokio::sync::{broadcast, Mutex};
 
 use crate::backend::{StorageBackend, Watch};
@@ -117,9 +117,14 @@ impl RdbStorage {
         let db = Arc::new(engine_open(dir).map_err(|e| {
             StorageError::Backend(format!("open rdb datastore at {}: {e}", path.display()))
         })?);
-        // Restore the meta mirror. Unlike SQLite there is no MAX(id) fold:
-        // revision and log commit in ONE atomic batch, so `meta/revision` can
-        // never lag the log (no tear to defend against).
+        Self::from_shared_store(db).await
+    }
+
+    /// Mount [`RdbStorage`] atop an already-opened [`rdb::store::Store`]
+    /// (for example one attached to an `OrkvNativeCluster` replication
+    /// dispatcher). Restores the persisted `meta/` revision/watermark and
+    /// `obj/` cache snapshot identically to [`Self::open`].
+    pub async fn from_shared_store(db: Arc<Store>) -> Result<Self, StorageError> {
         let revision = keys::meta_revision(&db)?;
         let watermark = keys::meta_compact_revision(&db)?;
         let tail_floor = revision
@@ -145,6 +150,11 @@ impl RdbStorage {
             write_group: WriteGroup::new(),
             tx,
         })
+    }
+
+    /// Borrow the underlying ORkv-backed [`rdb::store::Store`].
+    pub fn raw_store(&self) -> Arc<Store> {
+        Arc::clone(&self.db)
     }
 
     /// Commit one atomic record group, fsync parked off the reactor.

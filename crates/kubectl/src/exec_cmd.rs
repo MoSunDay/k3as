@@ -25,6 +25,7 @@ pub(crate) struct ExecInvocation {
     /// plain-HTTP-only (Q21), else the kubeconfig server slots in.
     pub(crate) server_explicit: bool,
     pub(crate) namespace: String,
+    pub(crate) kubeconfig: Option<String>,
     pub(crate) name: String,
     pub(crate) container: Option<String>,
     pub(crate) command: Vec<String>,
@@ -46,6 +47,7 @@ pub(crate) fn parse_exec_args(args: &[String]) -> Result<ExecInvocation, String>
     let mut server = crate::default_server();
     let mut server_explicit = crate::default_server_is_explicit();
     let mut namespace = "default".to_string();
+    let mut kubeconfig: Option<String> = None;
     let mut container: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -57,7 +59,7 @@ pub(crate) fn parse_exec_args(args: &[String]) -> Result<ExecInvocation, String>
             None => (arg, None),
         };
         match name {
-            "--server" | "--namespace" | "-n" | "--container" | "-c" => {
+            "--server" | "--kubeconfig" | "--namespace" | "-n" | "--container" | "-c" => {
                 let value: String = match inline {
                     Some(v) => v.to_string(),
                     None => {
@@ -73,6 +75,7 @@ pub(crate) fn parse_exec_args(args: &[String]) -> Result<ExecInvocation, String>
                         server = value;
                         server_explicit = true;
                     }
+                    "--kubeconfig" => kubeconfig = Some(value),
                     "--namespace" | "-n" => namespace = value,
                     _ => container = Some(value),
                 }
@@ -96,6 +99,7 @@ pub(crate) fn parse_exec_args(args: &[String]) -> Result<ExecInvocation, String>
         server,
         server_explicit,
         namespace,
+        kubeconfig,
         name: crate::logs::resolve_pod_name(name)?,
         container,
         command,
@@ -179,7 +183,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Ok(inv) => inv,
         Err(msg) => return exit_usage_error(&msg),
     };
-    let http = match crate::connect_transport(&inv.server, inv.server_explicit) {
+    let http = match crate::connect_transport_with(&inv.server, inv.server_explicit, inv.kubeconfig.as_deref()) {
         Ok(http) => http,
         Err(msg) => return crate::verb_error(msg),
     };

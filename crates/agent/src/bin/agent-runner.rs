@@ -175,6 +175,7 @@ async fn probe(args: Args, eff: &EffectivePolicy, agent_name: &str) -> ExitCode 
         max_output: 4096,
         proxy: None,
         tools_path: None,
+        extra_env: Vec::new(),
     };
     // Drive the one dispatch directly on the runtime (probe mode never
     // needs more than a single await point).

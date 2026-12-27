@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use rocksdb::WriteBatch;
+use rdb::store::WriteBatch;
 use tokio::sync::{oneshot, Notify};
 
 use super::keys::{self, LogRecord};

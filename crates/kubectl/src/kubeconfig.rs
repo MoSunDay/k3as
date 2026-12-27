@@ -162,6 +162,14 @@ pub(crate) fn load_from_env() -> Option<Kubeconfig> {
     load(std::env::var("KUBECONFIG").ok())
 }
 
+/// Load from an explicit `--kubeconfig` path if supplied, else `$KUBECONFIG` / `~/.kube/config`.
+pub(crate) fn load_with_override(explicit_path: Option<&str>) -> Option<Kubeconfig> {
+    match explicit_path.filter(|p| !p.trim().is_empty()) {
+        Some(path) => load(Some(path.to_string())),
+        None => load_from_env(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

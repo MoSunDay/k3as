@@ -40,7 +40,8 @@ logs/
 tsconfig.tsbuildinfo
 link_repos
 __pycache__/
-.cargo
+.cargo/*
+!.cargo/config.toml
 .opencode
 .opencoder
 

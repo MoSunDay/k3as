@@ -11,6 +11,9 @@ pub struct ServerCmd {
     #[command(flatten)]
     pub shared: WiredShared,
 
+    #[command(flatten)]
+    pub rdb: crate::cmd::RdbFlags,
+
     /// IP address the API server binds on (k3s `--bind-address` parity).
     /// env `INIT_PRO_BIND_ADDRESS`.
     #[arg(
@@ -227,6 +230,17 @@ pub struct ServerCmd {
     /// env `INIT_PRO_TLS_SAN` (repeatable).
     #[arg(long = "tls-san", env = "INIT_PRO_TLS_SAN", value_name = "SAN")]
     pub tls_san: Vec<String>,
+
+    /// Write kubeconfig for admin client (`kubectl`) to this path (k3s `-o` /
+    /// `--write-kubeconfig` parity; defaults to `<data-dir>/server/kubeconfig.yaml`).
+    /// env `INIT_PRO_WRITE_KUBECONFIG`.
+    #[arg(
+        short = 'o',
+        long = "write-kubeconfig",
+        env = "INIT_PRO_WRITE_KUBECONFIG",
+        value_name = "FILE"
+    )]
+    pub write_kubeconfig: Option<std::path::PathBuf>,
 
     /// IPv4 CIDR range for pod IPs. The node-cidr controller carves each
     /// Node a `/24` out of it (`spec.podCIDR`, flanneld's lease source) —

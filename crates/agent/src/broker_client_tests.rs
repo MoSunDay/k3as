@@ -37,8 +37,9 @@ fn eff(ops: &[&str]) -> EffectivePolicy {
 
 fn req() -> ChatRequest {
     ChatRequest {
+        purpose: opencoder_llm::RequestPurpose::Conversation,
         model: "fake-model".to_string(),
-        messages: vec![json!({ "role": "user", "content": "hi" })],
+        messages: vec![opencoder_core::Message::user("m1", "hi")],
         tools: vec![],
         tool_choice: None,
         temperature: Some(0.3),

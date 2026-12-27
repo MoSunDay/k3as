@@ -3922,3 +3922,22 @@ Q68)**, 不阻断 `v0.3.0-trial`; `phase-4-closure.md` 的「待条件」措辞
   明文注册面风险写入试用基线文档。
 - 与 Q64 互补: 豁免不改变一 host 一 agent 隔离裁决, 只承认本宿主采集
   不了该证据。
+
+## Q69 — 全节点嵌入式 ORkv 分布式 RDB 集群、`MoSunDay/nfsserve` MirrorFS 升级与 CLI 全面修复 (LOCKED 2026-12-27)
+
+**Context.** 上游核心依赖已完成大幅演进：`rdb`（`326a2ba`）已切换纯 Rust `orkv`（`8d09b4c`）引擎并内置无槽位 `OrkvNativeCluster`（Single-WAL 复制、`EpochFence`、`LeaderLease`）与多节点 `ExtentRuntime`（S3/Kafka/AMQP/HNSW 分布式数据面）；`MoSunDay/nfsserve`（`f94d508`）已包含 94 项安全与协议修复及 `MirrorFS` 39x 性能优化；同时 `init-pro` CLI 此前缺少顶层 `init-pro kubectl`/`rdb` 透传、`k3as*` 别名、完整标准 K8s 资源支持及多节点分布式数据库能力。
+
+**Options.**
+- A) 仅升级单机 `RdbStorage` 保留外置数据库模式，节点不参与分布式存储。
+- B) **全节点嵌入式分布式 RDB 集群 + `MirrorFS` 直通 Server NFS + 完整 CLI 修复**：每个 `init-pro server` 与 `init-pro agent` 均默认作为 `OrkvNativeCluster` + `ExtentRuntime` 集群成员自动参团；`crates/storage` 彻底移除 C++ `rocksdb` 直连；Server 侧保留嵌入式 `anyhome` NFSv3 并直连 `nfsserve::mirror_fs::MirrorFS`。
+
+**Decision: B.**
+1. **依赖升级与零 RocksDB 耦合**：`link_repos.lock` 升级全部 8 个仓库（新增 `orkv @ 8d09b4c`，升级 `rdb @ 326a2ba`、`nfsserve @ f94d508`、`flannel-rust @ 47833e9`、`opencoder @ fb32d1e`、`orlm @ ed31979`、`openrusty @ b299741`、`arust-workflow @ 687ed32`），`crates/storage` 移除 `rocksdb = "0.24"`，改用纯 Rust `rdb::store::WriteBatch` 并支持 `--datastore-endpoint rdb-cluster://auto|<path>` 共享 ORkv `Store`。
+2. **全节点分布式 RDB 集群（`crates/rdb-cluster`）**：`init-pro server` 作为种子节点（`node_id = 1`）并维护 `ConfigMap/kube-system/k3as-rdb-topology`；每个 `init-pro agent` 默认以 Follower + `ExtentRuntime` 自动请求单调持久化 `node_id`、绑定独立端口并注册 `init-pro.io/rdb-*` 注解，由 Server 动态晋升 Leader 并流式复制 Single-WAL（含 Follower SQL 目录增量同步）及 Extent 节点布局；`--disable-rdb` 保留单节点退出开关；`init-pro rdb status|nodes|health` 提供集群管理面。
+3. **Server NFS (`anyhome`) 保留与加速**：删除 1,316 行旧 fork `anyhome_{dirfs,vfs,fd}.rs`，直接复用 `nfsserve::mirror_fs::MirrorFS`，保留全部 `/workflow`、`/agent`、`/pod` 挂载契约与安全边界。
+4. **CLI 修复**：`init-pro` 主入口预拦截 `kubectl`/`rdb`；`multicall` 新增 `k3as`/`k3as-server`/`k3as-agent`；`kubectl` 补全 Core v1 / Apps v1 / Networking / RBAC 资源与集群级路由、前置全局参数、`-A`/`-l`/`-o wide`/`--kubeconfig` 与多文档/stdin `apply -f -`；`server` 默认落盘 0600 kubeconfig（支持 `-o/--write-kubeconfig`）。
+
+**Consequences.**
+- `+` 每个 k3as 节点即刻拥有分布式 KV/SQL/S3+Extent/MQ 多模数据库能力，无需额外运维外部数据库集群。
+- `+` 编译链路彻底摆脱 C++ `librocksdb-sys`/`libclang` 依赖；Server NFSv3 享受 39x 性能与安全红利且代码净减千行。
+- `+` 门禁实证：workspace `2,559/0`、`clippy -D warnings` 0w、golden `74/0`、parity `38/38`、multicall `19/19`、durability `D1..D4`、`scripts/rdb-cluster-e2e.sh` 3 节点 `R1..R6` 全绿。

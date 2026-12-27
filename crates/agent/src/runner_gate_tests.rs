@@ -72,6 +72,7 @@ fn ctx() -> ToolContext {
         max_output: 4096,
         proxy: None,
         tools_path: None,
+        extra_env: Vec::new(),
     }
 }
 

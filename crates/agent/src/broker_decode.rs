@@ -32,7 +32,14 @@ fn parse_usage(u: &Value) -> Usage {
         .unwrap_or_default();
     let cache_creation_tokens =
         get(u, &["cache_creation_input_tokens", "cache_write"]).unwrap_or_default();
+    let reasoning_tokens = get(u, &["reasoning_tokens"])
+        .or_else(|| {
+            u.get("completion_tokens_details")
+                .and_then(|d| get(d, &["reasoning_tokens"]))
+        })
+        .unwrap_or_default();
     Usage {
+        reasoning_tokens,
         input_tokens,
         output_tokens,
         total_tokens,
@@ -120,7 +127,7 @@ fn completion_events(obj: &Value) -> Result<Vec<LlmEvent>, String> {
 /// were fully buffered by the broker, so this is a pure decode).
 fn sse_events(text: &str) -> Result<Vec<LlmEvent>, String> {
     let mut decoder = SseDecoder::new();
-    decoder.push(text.as_bytes());
+    decoder.push(text.as_bytes()).map_err(|e| format!("sse decode: {e}"))?;
     let mut frames = decoder.drain();
     frames.extend(decoder.flush_remaining());
     let mut events = Vec::new();

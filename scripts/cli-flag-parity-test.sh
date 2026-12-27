@@ -215,6 +215,14 @@ live_help "t81-proxy-tunnel" agent --disable-proxy-tunnel
 # `--disable-proxy-tunnel` precedent); frozen snapshots are not regenerated.
 # ---------------------------------------------------------------------------
 live_help "t55-ingress" server --ingress-listen
+live_help "t55-ingress-tls" server --ingress-tls-listen --ingress-tls-san --llm-router-listen --write-kubeconfig
+live_help "t55-llm-agent" agent --llm-router-listen
+if "$BIN" kubectl --help >/dev/null 2>&1; then ok "(cli-kubectl) init-pro kubectl --help exits 0"
+else bad "(cli-kubectl) init-pro kubectl --help failed"; fi
+live_help "rdb-server" server --disable-rdb --rdb-repl-bind --rdb-resp-bind --rdb-http-bind --rdb-extent-bind --rdb-hrana-bind --rdb-s3-bind
+live_help "rdb-agent" agent --disable-rdb --rdb-repl-bind --rdb-resp-bind --rdb-http-bind --rdb-extent-bind
+if "$BIN" rdb --help >/dev/null 2>&1; then ok "(cli-rdb) init-pro rdb --help exits 0"
+else bad "(cli-rdb) init-pro rdb --help failed"; fi
 
 echo "----"
 echo "parity: $pass passed, $fail failed"

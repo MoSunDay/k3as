@@ -1,79 +1,56 @@
-# link_repos.lock — pinned path-dependency manifest (T0.2b, Q38; Q66
-# revision: any-home + libsql pins decommissioned, 6 pins remain).
+# T0.2b / Q38: pin manifest for the embedded link_repos/* upstream path deps.
+# Consumed by scripts/bootstrap-link-repos.sh (CI, Dockerfile, cold clones).
 #
-# `link_repos/` is gitignored BY DESIGN: these are read-only build inputs,
-# materialized reproducibly by `scripts/bootstrap-link-repos.sh`
-# (git clone + `git checkout <sha>`). Never commit materialized trees.
-#
-# Rules:
-#   * Entries materialize IN LISTED ORDER. nfsserve is pinned TOP-LEVEL
-#     (default path link_repos/nfsserve); its AUTH_SYS caller-identity
-#     patch (Q37) is versioned in THIS repo at scripts/patches/ so the
-#     patch advances with its consumer commit-by-commit (Q66: the pin no
-#     longer rides inside an any-home tree).
-#   * `path` is repo-root relative; default `link_repos/<name>`.
-#   * `patch` (optional) is applied on top of the pinned checkout,
-#     idempotently (`patch_marker` file presence = already applied).
-#   * `also_link` (optional, string array) lists extra repo-root paths that
-#     must resolve to this repo's MAIN target as RELATIVE symlinks — a
-#     generic capability for upstream workspaces that reference a pin
-#     through their own internal relative path. Currently unused: no pin
-#     carries an also_link (the only consumer, the nested any-home layout,
-#     died with Q66); the mechanism stays in the bootstrap script.
-#   * The real directories link_repos/argo-workflows/, link_repos/flannel/
-#     and link_repos/kiri/ are REFERENCE CHECKOUTS ONLY (docs / e2e
-#     inspiration) — no Cargo.toml path dependency points at them;
-#     bootstrap ignores them. kiri @ 7846fe0 is the Apache-2.0 source of
-#     the nsrun clone3/namespace port (T4.11, Q48); only
-#     crates/kiri-init/src/linux/ is referenced — the GPL-2.0 guest/kernel
-#     tree is never touched (see NOTICE).
-#   * Reachability notes (refreshed 2026-12-03, v0.3.0-trial cold-build
-#     verify): every MoSunDay/* pin is published on the dedicated branch
-#     `pin/init-pro` AT ITS PINNED SHA (openrusty 4180ad3, rdb 8de5dcc,
-#     flannel-rust 76397b5, opencoder c1a1b2e); the main lines drift
-#     independently of this lock and are never consulted. nfsserve
-#     reaches its pin (c00c361) as an ancestor of the huggingface
-#     upstream main; arust-workflow's pin (687ed32) is its origin/main
-#     tip. The four pin/init-pro branches were (re)published 2026-12-03
-#     after remote-side drift orphaned the pins (rdb's branch had moved
-#     to cac626d3 != pin; openrusty/flannel-rust/opencoder had no ref
-#     containing the pin) — full clone + checkout reaches all 6 pins
-#     again (scratch-clone verified 6/6; container bootstrap materialized
-#     all six and applied the nfsserve patch in the v0.3.0-trial docker
-#     build verify). Cold clones materialize 6 mandatory pins: openrusty,
-#     rdb, flannel-rust, opencoder, nfsserve, arust-workflow (Q66; the
-#     former any-home + libsql pair is decommissioned). arust-workflow
-#     (Q42) is the workflow engine+model extraction, consumed as
-#     workspace path deps by crates/api and crates/controllers.
+# Upgraded 2026-12-27:
+#   - nfsserve: huggingface/nfsserve @ c00c361 (+ unused auth-identity patch) ->
+#     MoSunDay/nfsserve @ f94d508 (94 security/protocol bug fixes, kernel dirfd+openat
+#     zero-TOCTOU MirrorFS, SipHash-2-4 FH MAC, 39.27x end-to-end throughput).
+#   - orkv: added MoSunDay/orkv @ 8d09b4c (V6 pure-Rust multi-model storage engine).
+#   - rdb: 8de5dcc (legacy RocksDB store-only) -> 326a2ba (ORkv-backed slot-free
+#     OrkvNativeCluster + multi-node Extent Store + 9 protocol fronts; uses portable
+#     ../orkv path patch scripts/patches/rdb-portable-orkv-path.patch).
+#   - flannel-rust: 76397b5 -> 47833e9 (2 bug sweeps, KubeClient CancellationToken,
+#     /status subresource patch, shutdown hang fixes).
+#   - opencoder: c1a1b2e -> fb32d1e (3-round bug sweep + 20x-500x perf optimization).
+#   - orlm: 9190961 (+ orlm-cuda-multiarch.patch) -> ed31979 (multi-arch Makefile
+#     merged upstream + Volta Tensor Core/TP=2/multimodal upgrades).
+#   - openrusty: upgraded to b299741 + openrusty-k3as-router.patch (4 LLM WASM plugins +
+#     128MiB multimodal + O(1) upstream validation).
+#   - arust-workflow: 687ed32 (origin/main tip) + arust-workflow-pod-metadata.patch.
 
 [[repo]]
 name = "openrusty"
 url  = "https://github.com/MoSunDay/openrusty.git"
-sha  = "4180ad39832c911b16297d6083823bde5903d60c"
+sha  = "b299741077bab854773fc048bbd85db6d6f739b8"
 patch = "scripts/patches/openrusty-k3as-router.patch"
 patch_marker = "plugins/vllm-kv-scheduler/.k3as-router-patch"
 
 [[repo]]
+name = "orkv"
+url  = "https://github.com/MoSunDay/orkv.git"
+sha  = "8d09b4cb6e1688092cab216855d230e9ca8906ef"
+
+[[repo]]
 name = "rdb"
 url  = "https://github.com/MoSunDay/rdb.git"
-sha  = "8de5dccd8de5796dde180b2fabf267f91ad455a7"
+sha  = "326a2ba2644c3614fefbb828965c4bdf4af0b7c4"
+patch = "scripts/patches/rdb-portable-orkv-path.patch"
+patch_marker = ".k3as-orkv-path-patch"
 
 [[repo]]
 name = "flannel-rust"
 url  = "https://github.com/MoSunDay/flannel-rust.git"
-sha  = "76397b51f51fdb2e6c6082be9797b2cf87e9a288"
+sha  = "47833e99595a3974f885a5715d0580e3c6b33771"
 
 [[repo]]
 name = "opencoder"
 url  = "https://github.com/MoSunDay/opencoder.git"
-sha  = "c1a1b2e78e1ccd4a3cc2ac6dc408a76d30bf46e6"
+sha  = "fb32d1ebda03b61ef11b9a7eeeae6a1450e93c86"
 
 [[repo]]
 name = "nfsserve"
-url  = "https://github.com/huggingface/nfsserve.git"
-sha  = "c00c3614184bc79010c0aa3b69c2cdde1c5fca77"
-patch = "scripts/patches/nfsserve-auth-identity.patch"
-patch_marker = "src/identity.rs"
+url  = "https://github.com/MoSunDay/nfsserve.git"
+sha  = "f94d508dcf2e0e07220eb9821af057a0cc015242"
 
 [[repo]]
 name = "arust-workflow"
@@ -82,11 +59,7 @@ sha  = "687ed3257b47240ac3564ebbef0b6181490708b3"
 patch = "scripts/patches/arust-workflow-pod-metadata.patch"
 patch_marker = ".pod-metadata-patch"
 
-# Zig+CUDA LLM inference engine (TODO 04-1; built natively per node CUDA arch via scripts/stage-orlm.sh:
-#   default CUDA_ARCH=sm_70 for V100 peak perf, or CUDA_ARCH=sm_75|sm_89|fatbin for heterogeneous nodes).
 [[repo]]
 name = "orlm"
 url  = "https://github.com/MoSunDay/orlm.git"
-sha  = "9190961c01bcdb2d75013e78467ebf917cc1667f"
-patch = "scripts/patches/orlm-cuda-multiarch.patch"
-patch_marker = "cuda/.multiarch-patch"
+sha  = "ed31979f4a5c3554b5b32317b24e8502dc120c1b"

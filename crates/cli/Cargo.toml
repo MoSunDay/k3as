@@ -15,6 +15,7 @@ apiserver = { workspace = true }
 controllers = { workspace = true }
 scheduler = { workspace = true }
 storage = { workspace = true }
+rdb-cluster = { workspace = true }
 runtime = { workspace = true }
 flanneld = { workspace = true }
 kubelet = { workspace = true }
@@ -39,11 +40,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 sha2.workspace = true
 zstd.workspace = true
-# T-anyhome (Q66): the workspace NFSv3 plane's engine — nfsserve is the
-# top-level pin (link_repos/nfsserve, AUTH_SYS patch Q37) behind DirFs.
+# T-anyhome (Q66): MoSunDay/nfsserve (39x perf + 94 security/protocol fixes +
+# dirfd+openat MirrorFS) powering the embedded server workspace NFSv3 plane.
 nfsserve = { workspace = true }
-# T-anyhome (Q66): SymbolTable for the mirrorfs-derived VFS port
-# (anyhome_vfs); inside nfsserve intaglio is only an optional demo feature.
-intaglio = "1.6"
-# T-anyhome (Q66): the `#[async_trait]` NFSFileSystem impl of DirFs.
-async-trait = { workspace = true }

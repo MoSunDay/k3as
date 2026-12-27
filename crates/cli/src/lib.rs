@@ -9,10 +9,9 @@
 #![forbid(unsafe_code)]
 
 mod anyhome;
-mod anyhome_dirfs;
-mod anyhome_fd;
 mod anyhome_keeper;
-mod anyhome_vfs;
+#[cfg(test)]
+mod anyhome_tests;
 mod cmd;
 mod config_scan;
 pub mod discovery;
@@ -20,6 +19,7 @@ mod engine_probe;
 mod flags;
 mod flannel;
 mod flannel_keeper;
+mod kubeconfig_write;
 mod llm_runtime;
 mod netpol_cidr;
 mod netpol_compile;
@@ -27,6 +27,10 @@ mod netpol_compile;
 mod netpol_compile_tests;
 mod netpol_iptables;
 mod netpol_keeper;
+mod rdb_agent;
+mod rdb_cmd;
+mod rdb_keeper;
+mod rdb_plane;
 mod runtime;
 mod runtime_server;
 mod stage;
@@ -47,6 +51,7 @@ use common::embed::EmbeddedManifest;
     version = common::version(),
     about = "A single-binary, k3s-compatible Kubernetes distribution with a built-in Router (openrusty h2c data plane, Q32)",
     long_about = None,
+    after_help = "Multicall passthrough subcommands (also available as symlinks):\n  kubectl   Run the built-in Kubernetes CLI (get, apply, delete, describe, logs, exec, rollout)\n  rdb       Inspect and manage the embedded distributed RDB cluster (status, nodes, health)\n  crictl    Run the staged CRI CLI against the node containerd socket\n  ctr       Run the staged containerd CLI against the node containerd socket\n  flannel   Run the embedded flannel CNI meta-plugin\n  engine    Run the built-in single-threaded clone3 container engine",
     propagate_version = true,
 )]
 pub struct Cli {
@@ -74,6 +79,11 @@ pub enum Command {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+}
+
+/// Drive the embedded distributed RDB management CLI (`init-pro rdb ...`).
+pub fn run_rdb(args: &[String]) -> ExitCode {
+    rdb_cmd::run_rdb(args)
 }
 
 /// Drive the CLI from the real process args.
@@ -230,6 +240,8 @@ where
                             // T1.3a (Q47): auth + TLS opt-ins.
                             token_file: svc.token_file.clone(),
                             tls_san: svc.tls_san.clone(),
+                            write_kubeconfig: svc.write_kubeconfig.clone(),
+                            rdb: svc.rdb.clone(),
                             scheduler_args: svc.kube_scheduler_arg.clone(),
                             datastore_endpoint: svc.datastore_endpoint.clone(),
                             cluster_cidr: svc.cluster_cidr.clone(),
@@ -321,6 +333,7 @@ where
                 // (`--disable-proxy-tunnel` opts the node out).
                 !ag.disable_proxy_tunnel,
                 llm_router_listen,
+                ag.rdb.clone(),
             )
         }
         Some(Command::Stage { dry_run }) => stage_cmd::run_stage(cfg, dry_run, manifest),

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use infra::{Config, Shutdown};
 
 use crate::runtime::run_supervised;
-use crate::storage_dsn::{classify_dsn, open_store, spawn_compaction};
+use crate::storage_dsn::{classify_dsn, open_store_with_shared, spawn_compaction};
 
 /// Server-only wiring: where to bind the discovery API + which in-process
 /// control-plane components are enabled (Q19).
@@ -76,6 +76,8 @@ pub struct ServerBind {
     /// Serving-cert SAN entries (T1.3a, **Q47**): non-empty opts the API
     /// listener into TLS (self-signed CA + serving cert minted at startup).
     pub tls_san: Vec<String>,
+    pub write_kubeconfig: Option<std::path::PathBuf>,
+    pub rdb: crate::cmd::RdbFlags,
     /// Embedded CI/CD pipeline controller plane (**T8.3**, **Q56**):
     /// `Some` = the controller manager runs the `ServicePipeline`/`Build`
     /// workers (docker build -> registry push -> Deployment image patch);
@@ -120,6 +122,8 @@ pub fn run_server(cfg: Config, bind: ServerBind) -> ExitCode {
         false,
         // TODO 05-2: server LLM router rides ServerBind, not agent path.
         None,
+        // Embedded RDB on server rides ServerBind, not agent path.
+        None,
     )
 }
 
@@ -143,6 +147,7 @@ pub(crate) struct ServerPlaneDrains {
     pub(crate) compaction: Option<tokio::task::JoinHandle<()>>,
     /// TODO 05-2: dedicated openrusty LLM Router listener + Llm watcher.
     pub(crate) llm_router: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) rdb: Option<(tokio::task::JoinHandle<()>, Shutdown)>,
 }
 
 /// Spawn the server plane (**T1.3a** pre-split, decision **Q47**): discovery
@@ -166,6 +171,7 @@ pub(crate) async fn spawn_server_plane(
         registry: None,
         compaction: None,
         llm_router: None,
+        rdb: None,
     };
     let reg = crate::discovery::served_schema(b.token_file.is_some());
     // T4.3 Scope C (Q44): parse --service-cidr once, up front — a
@@ -186,13 +192,41 @@ pub(crate) async fn spawn_server_plane(
     // T1.2b: default backend = the zero-dependency embedded store
     // (Q17); `rdb://` opts into RdbStorage (T2.3, Q33) —
     // etcd-gRPC remains deferred to T3.4.
-    let store = match open_store(b.datastore_endpoint.as_deref()).await {
+    let rdb_stop = Shutdown::new();
+    let rdb_handle = crate::rdb_plane::start_server_rdb(
+        role,
+        &cfg.data_dir,
+        b.addr,
+        &b.rdb,
+        b.datastore_endpoint.as_deref(),
+        rdb_stop.clone(),
+    )
+    .await?;
+    let shared_rdb_store = rdb_handle
+        .as_ref()
+        .map(|h| std::sync::Arc::clone(&h.store));
+    let store = match open_store_with_shared(
+        b.datastore_endpoint.as_deref(),
+        Some(&cfg.data_dir),
+        shared_rdb_store,
+    )
+    .await
+    {
         Ok(store) => store,
         Err(e) => {
+            if let Some(h) = &rdb_handle {
+                rdb_stop.trigger();
+                rdb_cluster::stop_rdb_node(h);
+            }
             tracing::error!(target: "init-pro", role, "{e}");
             return Err(e);
         }
     };
+    if let Some(handle) = rdb_handle {
+        let keeper =
+            crate::rdb_keeper::spawn_server_rdb_keeper(handle, store.clone(), rdb_stop.clone());
+        drains.rdb = Some((keeper, rdb_stop));
+    }
     // B3: rdb's kine-style `log/<rev>` records grow forever on their own --
     // compact the durable history on a timer (the embedded default keeps a
     // bounded ring and spawns nothing).
@@ -361,17 +395,17 @@ pub(crate) async fn spawn_server_plane(
         },
         None => None,
     };
-    let tls = if b.tls_san.is_empty() {
-        None
+    let tls_dir = cfg.data_dir.join("server").join("tls");
+    let (tls, tls_ca_path) = if b.tls_san.is_empty() {
+        (None, None)
     } else {
-        let tls_dir = cfg.data_dir.join("server").join("tls");
         match apiserver::load_or_generate_self_signed(&tls_dir, &b.tls_san)
             .and_then(|m| apiserver::acceptor(&m))
         {
             Ok(a) => {
                 tracing::info!(target: "init-pro", role,
                     sans = ?b.tls_san, "serving TLS armed (T1.3a, Q47)");
-                Some(a)
+                (Some(a), Some(tls_dir.join("ca.crt")))
             }
             Err(e) => {
                 tracing::error!(target: "init-pro", role, "tls material failed: {e}");
@@ -379,6 +413,33 @@ pub(crate) async fn spawn_server_plane(
             }
         }
     };
+    let kc_dest = b
+        .write_kubeconfig
+        .clone()
+        .unwrap_or_else(|| crate::kubeconfig_write::default_kubeconfig_path(&cfg.data_dir));
+    match crate::kubeconfig_write::write_server_kubeconfig(
+        &kc_dest,
+        addr,
+        tls_ca_path.as_deref(),
+        b.token_file.as_deref(),
+    ) {
+        Ok(()) => tracing::info!(
+            target: "init-pro",
+            role,
+            path = %kc_dest.display(),
+            "kubeconfig written (mode 0600)"
+        ),
+        Err(e) if b.write_kubeconfig.is_some() => {
+            tracing::error!(target: "init-pro", role, path = %kc_dest.display(), "failed writing --write-kubeconfig: {e}");
+            return Err(e);
+        }
+        Err(e) => tracing::warn!(
+            target: "init-pro",
+            role,
+            path = %kc_dest.display(),
+            "default kubeconfig write skipped: {e}"
+        ),
+    }
     drains.server_join = Some(tokio::spawn(async move {
         let served = apiserver::serve(
             reg,
@@ -411,4 +472,91 @@ pub(crate) async fn spawn_server_plane(
         served
     }));
     Ok(drains)
+}
+
+const ANYHOME_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const REGISTRY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RDB_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Signal the controller manager before data-plane drains begin (B10).
+pub(crate) fn signal_controllers(server_plane: &Option<ServerPlaneDrains>) {
+    if let Some(p) = server_plane.as_ref() {
+        if let Some((_, cm_stop)) = p.controllers.as_ref() {
+            cm_stop.trigger();
+        }
+    }
+}
+
+/// Drain every server-plane component in strict dependency order, stopping the
+/// embedded distributed RDB node LAST (after apiserver, controllers, scheduler,
+/// and compaction finish using the shared store).
+pub(crate) async fn drain_server_plane(
+    role: &'static str,
+    server_plane: Option<ServerPlaneDrains>,
+) -> Option<std::io::Error> {
+    let p = server_plane?;
+    if let Some(mut h) = p.anyhome {
+        match tokio::time::timeout(ANYHOME_DRAIN_TIMEOUT, &mut h).await {
+            Ok(_) => tracing::info!(target: "init-pro", role, "anyhome drained"),
+            Err(_) => {
+                h.abort();
+                tracing::warn!(target: "init-pro", role, "anyhome drain timed out; NFS plane aborted");
+            }
+        }
+    }
+    if let Some(mut h) = p.registry {
+        match tokio::time::timeout(REGISTRY_DRAIN_TIMEOUT, &mut h).await {
+            Ok(_) => tracing::info!(target: "init-pro", role, "registry drained"),
+            Err(_) => {
+                h.abort();
+                tracing::warn!(target: "init-pro", role, "registry drain timed out; listener aborted");
+            }
+        }
+    }
+    if let Some((plane, clusterip, reflectors)) = p.service_plane {
+        plane.drain().await;
+        clusterip.drain().await;
+        for h in reflectors {
+            let _ = h.await;
+        }
+        tracing::info!(target: "init-pro", role, "service plane drained");
+    }
+    if let Some(h) = p.llm_router {
+        let _ = h.await;
+    }
+    let api_exit = match p.server_join {
+        Some(jh) => match jh.await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(join) => Some(std::io::Error::other(join.to_string())),
+        },
+        None => None,
+    };
+    if let Some((cm_handles, _)) = p.controllers {
+        for h in cm_handles {
+            let _ = h.await;
+        }
+        tracing::info!(target: "init-pro", role, "controller manager drained");
+    }
+    if let Some((sched_handles, sched_stop)) = p.scheduler {
+        sched_stop.trigger();
+        for h in sched_handles {
+            let _ = h.await;
+        }
+        tracing::info!(target: "init-pro", role, "scheduler drained");
+    }
+    if let Some(h) = p.compaction {
+        let _ = h.await;
+    }
+    if let Some((mut rdb_handle, rdb_stop)) = p.rdb {
+        rdb_stop.trigger();
+        match tokio::time::timeout(RDB_DRAIN_TIMEOUT, &mut rdb_handle).await {
+            Ok(_) => tracing::info!(target: "init-pro", role, "embedded RDB cluster node drained"),
+            Err(_) => {
+                rdb_handle.abort();
+                tracing::warn!(target: "init-pro", role, "embedded RDB drain timed out; keeper aborted");
+            }
+        }
+    }
+    api_exit
 }

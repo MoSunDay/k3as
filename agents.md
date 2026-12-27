@@ -14,13 +14,13 @@ boundary. Agent action containment (Q63) and tenant-per-cluster isolation
 are complementary boundaries. The distribution is shipped as ONE multicall
 binary called `init-pro`.
 `argv[0]` selects behavior: `server` | `agent` | `kubectl` | `ctr` |
-`crictl` | `containerd` | `etcd` | `flannel` (symlink deployment just
+`crictl` | `containerd` | `etcd` | `flannel` | `k3as` | `rdb` (symlink deployment just
 works). It has a first-class built-in Router - an openrusty (h2c gateway,
 Q32) programmable HTTP data plane with Ingress networking.k8s.io/v1 as
 the first-class ingress resource - not a sidecar addon. Phase 1 (M0 + M1)
 is complete; the Phase 2 execution plan is historical and Phase 3
 (Agent sandbox + host-native AI) is active. The Cargo workspace lives under `crates/`
-(21 crates).
+(22 crates, including `crates/rdb-cluster`).
 
 ## The SSOT (single source of truth)
 
@@ -61,7 +61,7 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
 ## Build & verify (canonical commands)
 
 - COLD CLONES build deps first: `scripts/bootstrap-link-repos.sh`
-  materializes the 6 pinned path-dep repos from `link_repos.lock` (Q38;
+  materializes the 8 pinned path-dep repos (`openrusty`, `orkv`, `rdb`, `flannel-rust`, `opencoder`, `orlm`, `arust-workflow`, `nfsserve`) from `link_repos.lock` (Q38;
   T0.2b) — idempotent; verifies (never modifies) existing/symlinked dev
   checkouts. Run `cargo fmt --all` with link_repos ABSENT or you will
   reformat foreign pinned trees (CI orders fmt before bootstrap for this
@@ -75,7 +75,8 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   `scripts/golden-conformance.sh`, `scripts/cli-flag-parity-test.sh`,
   `scripts/service-traffic-e2e.sh` (Service NodePort traffic, ST1-ST6;
   SKIPs itself without a vendor bundle/cc),
-  `scripts/flannel-e2e.sh` (flannel CNI, F1-F5).
+  `scripts/flannel-e2e.sh` (flannel CNI, F1-F5),
+  `scripts/rdb-cluster-e2e.sh` (3-node embedded ORkv distributed RDB cluster + RESP/SQL/S3-Extent/NFS/CLI, R1-R6, Q69).
 - `--locked` is mandatory for CI/release; dependencies are caret-only.
 - Toolchain: stable (`rust-toolchain.toml`), MSRV 1.95, edition 2021.
 - `crates/init-pro/build.rs` defaults to Auto acquire (no network) + empty

@@ -26,8 +26,6 @@ pub(crate) const INITPRO_API_VERSION: &str = "init-pro.io/v1";
 /// kept as an alias so pre-T8.x readers/callers still compile.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const AGENT_API_VERSION: &str = INITPRO_API_VERSION;
-/// Group/version for the argo Workflow family (T7.3 Scope A, Q30).
-pub(crate) const ARGO_API_VERSION: &str = "argoproj.io/v1alpha1";
 /// SSA field manager identity (mirrors kubectl's `kubectl-client-side-apply`
 /// convention; visible in `metadata.managedFields`).
 const FIELD_MANAGER: &str = "init-pro-kubectl";
@@ -40,32 +38,8 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 /// **our own** `init-pro.io/v1` group (T7.1/Q35, T8.2/Q57, T8.3/Q56), the
 /// Workflow family stays in `argoproj.io/v1alpha1` (T7.3, Q30).
 pub(crate) fn resolve_target(kind: &str) -> Result<(&'static str, &'static str), String> {
-    match kind.to_ascii_lowercase().as_str() {
-        "agent" | "agents" | "ag" => Ok((INITPRO_API_VERSION, "agents")),
-        // TODO 03-2: first-class ORLM inference workload.
-        "llm" | "llms" => Ok((INITPRO_API_VERSION, "llms")),
-        // T8.2 (Q57): weighted traffic switching for the entry Service.
-        "trafficsplit" | "trafficsplits" | "ts" => Ok((INITPRO_API_VERSION, "trafficsplits")),
-        // T8.3 (Q56): per-service CI/CD config + its build records.
-        "servicepipeline" | "servicepipelines" | "sp" => {
-            Ok((INITPRO_API_VERSION, "servicepipelines"))
-        }
-        "build" | "builds" | "bld" => Ok((INITPRO_API_VERSION, "builds")),
-        "workflow" | "workflows" | "wf" => Ok((ARGO_API_VERSION, "workflows")),
-        "cronworkflow" | "cronworkflows" | "cwf" | "cronwf" => {
-            Ok((ARGO_API_VERSION, "cronworkflows"))
-        }
-        other => Err(format!(
-            "unsupported resource kind {other:?}: argoproj.io/v1alpha1 supports \
-             workflow (aliases: workflows, wf) and cronworkflow \
-             (aliases: cronworkflows, cwf, cronwf) in v1 (T7.3 Scope A); \
-             init-pro.io/v1 supports agent (aliases: agents, ag), \
-             llm (aliases: llms), \
-             trafficsplit (aliases: trafficsplits, ts), \
-             servicepipeline (aliases: servicepipelines, sp) and \
-             build (aliases: builds, bld) in v1 (T7.1/Q35, T8.2/Q57, T8.3/Q56)"
-        )),
-    }
+    let spec = crate::resources::resolve_resource(kind)?;
+    Ok((spec.api_version, spec.plural))
 }
 
 /// Map a user-supplied kind/alias to the plural (delegates to
@@ -85,17 +59,31 @@ pub(crate) fn resource_path(
     ns: &str,
     name: Option<&str>,
 ) -> String {
-    match name {
-        Some(name) => format!("/apis/{api_version}/namespaces/{ns}/{plural}/{name}"),
-        None => format!("/apis/{api_version}/namespaces/{ns}/{plural}"),
+    let prefix = if api_version == "v1" {
+        "/api/v1".to_string()
+    } else {
+        format!("/apis/{api_version}")
+    };
+    if crate::resources::is_cluster_scoped_plural(plural) {
+        match name {
+            Some(name) => format!("{prefix}/{plural}/{name}"),
+            None => format!("{prefix}/{plural}"),
+        }
+    } else {
+        match name {
+            Some(name) => format!("{prefix}/namespaces/{ns}/{plural}/{name}"),
+            None => format!("{prefix}/namespaces/{ns}/{plural}"),
+        }
     }
 }
 
 /// `-o` output format for `get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Output {
-    /// kubectl-style `NAME  PHASE  AGE` table (default).
+    /// kubectl-style kind-aware table (default).
     Table,
+    /// kubectl `-o wide` extended table.
+    Wide,
     /// Pretty-printed JSON of the object/list.
     Json,
     /// YAML of the object/list.
@@ -108,12 +96,13 @@ pub(crate) enum Output {
 /// Parse an `-o` value; empty/table/wide fall back to the table default.
 pub(crate) fn parse_output(raw: &str) -> Result<Output, String> {
     match raw {
-        "" | "table" | "wide" => Ok(Output::Table),
+        "" | "table" => Ok(Output::Table),
+        "wide" => Ok(Output::Wide),
         "json" => Ok(Output::Json),
         "yaml" | "yml" => Ok(Output::Yaml),
         "name" => Ok(Output::Name),
         other => Err(format!(
-            "invalid output format {other:?}: v1 supports json, yaml, name (T7.3 Scope A)"
+            "invalid output format {other:?}: supported: table, wide, json, yaml, name"
         )),
     }
 }
@@ -190,6 +179,7 @@ pub(crate) fn age_between(ts: Option<&str>, now_secs: i64) -> String {
 /// including the header, 3-space gap, last column unpadded. Phase falls
 /// back to `Unknown` (CronWorkflows often carry no `status.phase`), age to
 /// `<unknown>`.
+#[cfg(test)]
 pub(crate) fn render_table(items: &[Value], now_secs: i64) -> String {
     let mut rows: Vec<[String; 3]> = vec![["NAME".into(), "PHASE".into(), "AGE".into()]];
     for v in items {
@@ -225,7 +215,30 @@ pub(crate) fn render_table(items: &[Value], now_secs: i64) -> String {
         + "\n"
 }
 
+/// Parse one or more YAML/JSON manifest documents (`---` separated), skipping empty docs.
+pub(crate) fn parse_manifests(raw: &str, source: &str) -> Result<Vec<Value>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("no YAML document found in {source}"));
+    }
+    let mut out = Vec::new();
+    for doc in serde_yaml_ng::Deserializer::from_str(raw) {
+        let obj = Value::deserialize(doc).map_err(|e| format!("invalid YAML in {source}: {e}"))?;
+        if obj.is_null() {
+            continue;
+        }
+        if !obj.is_object() {
+            return Err(format!("manifest in {source} must be a YAML mapping"));
+        }
+        out.push(obj);
+    }
+    if out.is_empty() {
+        return Err(format!("no YAML document found in {source}"));
+    }
+    Ok(out)
+}
+
 /// Parse exactly ONE YAML (or JSON — YAML superset) manifest document.
+#[cfg(test)]
 pub(crate) fn parse_manifest(raw: &str, source: &str) -> Result<Value, String> {
     if raw.trim().is_empty() {
         return Err(format!("no YAML document found in {source}"));
@@ -299,7 +312,8 @@ fn qualified_name(item: &Value) -> String {
     }
 }
 
-/// `kubectl get`: single object (name given) or collection listing.
+/// `kubectl get`: single object (name given) or collection listing (test shim).
+#[cfg(test)]
 pub(crate) async fn get(
     http: &HttpClient,
     ns: &str,
@@ -308,9 +322,36 @@ pub(crate) async fn get(
     name: Option<&str>,
     output: Output,
 ) -> Result<String, String> {
-    let (code, body) = http
-        .get_json(&resource_path(api_version, plural, ns, name))
-        .await?;
+    let spec = crate::resources::resolve_resource(plural).unwrap_or(
+        crate::resources::ResourceSpec {
+            api_version: "init-pro.io/v1",
+            plural: "agents",
+            namespaced: !crate::resources::is_cluster_scoped_plural(plural),
+        },
+    );
+    let _ = api_version;
+    get_with_options(http, ns, spec, name, false, None, output).await
+}
+
+/// `kubectl get` with `-A`/`--all-namespaces`, `-l`/`--selector`,
+/// cluster-scoped routing, and `-o wide`.
+pub(crate) async fn get_with_options(
+    http: &HttpClient,
+    ns: &str,
+    spec: crate::resources::ResourceSpec,
+    name: Option<&str>,
+    all_namespaces: bool,
+    selector: Option<&str>,
+    output: Output,
+) -> Result<String, String> {
+    let plural = spec.plural;
+    let ns_opt = if all_namespaces && name.is_none() {
+        None
+    } else {
+        Some(ns)
+    };
+    let path = crate::resources::build_resource_path(spec, ns_opt, name, selector);
+    let (code, body) = http.get_json(&path).await?;
     if code == 404 {
         let what = name
             .map(|n| format!("{plural}/{n}"))
@@ -326,9 +367,20 @@ pub(crate) async fn get(
         body["items"].as_array().cloned().unwrap_or_default()
     };
     match output {
-        Output::Table if items.is_empty() => Ok(format!("No resources found in {ns} namespace.\n")),
-        Output::Table if plural == "llms" => Ok(crate::llm_view::render_llm_table(&items)),
-        Output::Table => Ok(render_table(&items, now_epoch())),
+        Output::Table | Output::Wide if items.is_empty() => {
+            if !spec.namespaced || all_namespaces {
+                Ok("No resources found\n".to_string())
+            } else {
+                Ok(format!("No resources found in {ns} namespace.\n"))
+            }
+        }
+        Output::Table | Output::Wide => Ok(crate::table_view::render_resource_table(
+            plural,
+            &items,
+            all_namespaces && spec.namespaced,
+            matches!(output, Output::Wide),
+            now_epoch(),
+        )),
         Output::Json => serde_json::to_string_pretty(&body)
             .map(|s| s + "\n")
             .map_err(|e| format!("render json: {e}")),
@@ -341,23 +393,32 @@ pub(crate) async fn get(
     }
 }
 
-/// `kubectl apply -f FILE`: SSA-PATCH the single manifest (201 create /
-/// 200 update / 409 conflict, see rest_apply.rs).
+/// `kubectl apply -f FILE|-`: SSA-PATCH one or more YAML/JSON manifests
+/// (`---` multi-doc supported; `-` reads stdin).
 pub(crate) async fn apply(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
-    let raw =
-        std::fs::read_to_string(file).map_err(|e| format!("cannot read file {file:?}: {e}"))?;
-    let obj = parse_manifest(&raw, file)?;
-    let (kind, name, _generate_name, ns_override) = manifest_target(&obj)?;
-    // Agents resolve to init-pro.io/v1, Workflow family to
-    // argoproj.io/v1alpha1 (T7.1/Q35 + T7.3/Q30) — the manifest body itself
-    // passes through generically (YAML/JSON -> JSON, Q10).
+    let raw = if file == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        buf
+    } else {
+        std::fs::read_to_string(file).map_err(|e| format!("cannot read file {file:?}: {e}"))?
+    };
+    let docs = parse_manifests(&raw, file)?;
+    let mut lines = Vec::with_capacity(docs.len());
+    for obj in docs {
+        lines.push(apply_one(http, ns, &obj).await?);
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn apply_one(http: &HttpClient, ns: &str, obj: &Value) -> Result<String, String> {
+    let (kind, name, _generate_name, ns_override) = manifest_target(obj)?;
     let (api_version, plural) = resolve_target(&kind)?;
-    // Namespace precedence: manifest `.metadata.namespace` > `-n` flag.
     let target_ns = ns_override.unwrap_or_else(|| ns.to_string());
-    let body = serde_json::to_string(&obj).map_err(|e| format!("serialize manifest: {e}"))?;
-    // generateName-only manifests cannot be SSA-PATCHed (no URL name); real
-    // kubectl falls back to a plain create and lets the server pick the
-    // suffix (T7.3 Scope A).
+    let body = serde_json::to_string(obj).map_err(|e| format!("serialize manifest: {e}"))?;
     let Some(name) = name else {
         let path = resource_path(api_version, plural, &target_ns, None);
         let (code, resp) = http

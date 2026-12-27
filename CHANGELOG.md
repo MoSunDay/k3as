@@ -7,6 +7,23 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## 2026-12-27 — 依赖全面升级、Server NFS (MirrorFS 39x) 重构、CLI 全面修复与全节点分布式 RDB (ORkv) 集群接入 (2559/0; clippy 0w; golden 74/0; parity 38/38; multicall 19/19; rdb-cluster-e2e R1..R6; Q69)
+
+**Goal:** 升级全部上游优化依赖（`orkv`、`rdb`、`nfsserve`、`openrusty`、`flannel-rust`、`opencoder`、`orlm`、`arust-workflow`），保留并加速 Server 嵌入式 NFS (`anyhome`)，系统性修复 `init-pro`/`kubectl`/`k3as` CLI，并接入最新版纯 Rust ORkv 分布式 `rdb`，让每个集群节点（`server` + `agent`）都自动参团提供分布式多模数据库存储能力。
+
+- **依赖基线与 Server NFS (`link_repos.lock`、`crates/cli/src/anyhome.rs`、`crates/agent/`):**
+  - 升级 8 个 `link_repos` 锁定版本（新增 `orkv @ 8d09b4c`，升级 `rdb @ 326a2ba`、`nfsserve @ f94d508`、`openrusty @ b299741`、`opencoder @ fb32d1e`、`flannel-rust @ 47833e9`、`orlm @ ed31979`、`arust-workflow @ 687ed32`），补齐 `rdb-portable-orkv-path.patch` 与全部补丁幂等标记，`scripts/bootstrap-link-repos.sh` 连续复跑零漂移。
+  - `crates/cli/src/anyhome.rs` 切换直连 `nfsserve::mirror_fs::MirrorFS`，移除 1,316 行旧版 fork 代码（`anyhome_{dirfs,vfs,fd}.rs`），新增 `anyhome_tests.rs`（30/30 单测 + 真机 SunRPC/MOUNTv3/NFSv3 实测通过）。
+  - 同步适配 `crates/agent` 对齐 `opencoder @ fb32d1e` 新接口（27/27 通过）。
+- **CLI 全面修复 (`crates/init-pro/`、`crates/multicall/`、`crates/kubectl/`、`crates/cli/`):**
+  - `init-pro` 预拦截 `kubectl`/`rdb` 子命令；`multicall` 增加 `k3as`/`k3as-server`/`k3as-agent` 别名（`multicall-selftest` 19/19）。
+  - `kubectl` 新增 `resources.rs`/`table_view.rs`/`cli_flags.rs`，支持 Core v1 / Apps v1 / Networking / RBAC 标准资源与集群级路由、前置全局参数、`--kubeconfig`、`-A`/`-l`/`-o wide` 及多文档/stdin `apply -f -`（98/98 单测）。
+  - `server` 新增 `-o`/`--write-kubeconfig`（0600 落盘，默认 `<data-dir>/server/kubeconfig.yaml`）。
+- **全节点分布式 RDB 集群 (`crates/storage/`、`crates/rdb-cluster/`、`crates/cli/src/{rdb_plane,rdb_keeper,rdb_agent,rdb_cmd}.rs`、`scripts/rdb-cluster-e2e.sh`):**
+  - `crates/storage` 移除 C++ `rocksdb = "0.24"`，切换纯 Rust `rdb::store::WriteBatch` 并支持 `--datastore-endpoint rdb-cluster://auto|<path>` 复用共享 ORkv `Store`（82/82 单测 + `durability-e2e` D1..D4）。
+  - 新增 `#![forbid(unsafe_code)]` crate `crates/rdb-cluster`，封装 `OrkvNativeCluster` + `ExtentRuntime` + 多协议前端（RESP/MySQL/PGWire/Hrana/S3+Extent/ES/Kafka/AMQP）+ HTTP 管理面与 Follower SQL 目录增量同步。
+  - `server`（种子 Leader + `kube-system/k3as-rdb-topology` 协调器）与 `agent`（自动单调分配 `node_id`、Follower + Extent 入群与优雅关停）双向打通，新增 `init-pro rdb status|nodes|health` 与真实 3 节点 `scripts/rdb-cluster-e2e.sh`（R1..R6 全绿）。
+
 ## Follow-up — 2026-12-15 游戏 LAN 可用性事故 (冒险岛 / MU 不能玩): 三处 MU 根因 + 旧入口 :8000 陷阱 + 浏览器门禁加固 + INF4 Recreate-hold kubelet 侧根因修复 (kubelet 610/0; clippy -p kubelet 0w) (非 sprint; 无 TODO 状态变化)
 
 **Goal:** 用户报「冒险岛、MU 都不能玩了」。排查结论分两层: (a) 游戏面——MU 在 LAN `/mu/` 路径下探针/相对 base/`server.xml` 镜像前缀三处根因 + 旧书签 `http://node04:8000/` 落在一个只会静态服务的 host-direct Pod 上 (登录页能起、`/ws` 404); (b) 平台面——修复过程中发现 INF4 Recreate-hold 在 kubelet 侧根本不可能被满足 (本次唯一代码面平台修复, 下详)。

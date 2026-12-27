@@ -53,6 +53,19 @@ pub fn validate_server(cmd: &ServerCmd, seen_noop: &[String]) -> Result<(), Fata
         ));
     }
 
+    // Rule: --disable-rdb conflicts --datastore-endpoint rdb-cluster://
+    if cmd.rdb.disable_rdb
+        && cmd
+            .datastore_endpoint
+            .as_deref()
+            .is_some_and(|d| d.trim().starts_with("rdb-cluster://"))
+    {
+        return Err(Fatal(
+            "invalid flag use; cannot use --disable-rdb with --datastore-endpoint rdb-cluster://"
+                .to_string(),
+        ));
+    }
+
     // Rule: --disable-etcd conflicts --datastore-endpoint
     if cmd.disable_etcd && cmd.datastore_endpoint.is_some() {
         return Err(Fatal(
@@ -120,6 +133,7 @@ mod tests {
     fn srv(shared: WiredShared) -> ServerCmd {
         ServerCmd {
             shared,
+            rdb: crate::cmd::RdbFlags::default(),
             bind_address: "127.0.0.1".to_string(),
             https_listen_port: 6443,
             disable: vec![],
@@ -150,12 +164,14 @@ mod tests {
             pipeline_dir: None,
             token_file: None,
             tls_san: vec![],
+            write_kubeconfig: None,
         }
     }
 
     fn agent(shared: WiredShared) -> AgentCmd {
         AgentCmd {
             shared,
+            rdb: crate::cmd::RdbFlags::default(),
             node_name: None,
             node_ip: Some("127.0.0.1".to_string()),
             kubelet_port: 10250,

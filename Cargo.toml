@@ -24,6 +24,7 @@ members = [
     "crates/router",
     "crates/registry",
     "crates/storage",
+    "crates/rdb-cluster",
     "crates/nsrun",
     "crates/engine-proto",
     "crates/engine",
@@ -57,6 +58,7 @@ runtime = { path = "crates/runtime" }
 router = { path = "crates/router" }
 registry = { path = "crates/registry" }
 storage = { path = "crates/storage" }
+rdb-cluster = { path = "crates/rdb-cluster" }
 nsrun = { path = "crates/nsrun" }
 engine-client = { path = "crates/engine-client" }
 engine-proto = { path = "crates/engine-proto" }
@@ -66,9 +68,10 @@ engine = { path = "crates/engine" }
 # - openrusty: the h2c gateway engine behind the Router data plane (T5.x rewrite).
 openrusty-core = { path = "link_repos/openrusty/crates/openrusty-core" }
 openrusty-server = { path = "link_repos/openrusty/crates/openrusty-server" }
-# - rdb: RocksDB store engine behind the durable datastore (T2.3 rewrite).
-#   `store`-only feature keeps openraft/sqlparser/jieba out of the build.
-rdb = { path = "link_repos/rdb", default-features = false, features = ["store"] }
+# - rdb: ORkv-backed distributed multi-model DB engine (OrkvNativeCluster +
+#   ExtentRuntime + 9 protocol fronts) for both durable datastore and per-node
+#   cluster DB plane.
+rdb = { path = "link_repos/rdb", default-features = false, features = ["full", "backend-orkv"] }
 # - flannel-rust: kube subnet-mgr flanneld + the flannel CNI meta-plugin (T4.3).
 flanneld = { path = "link_repos/flannel-rust/crates/flanneld" }
 flannel-cni = { path = "link_repos/flannel-rust/crates/flannel-cni" }
@@ -88,11 +91,8 @@ opencoder-llm = { path = "link_repos/opencoder/crates/llm" }
 #   reconciler engine over the Kube seam (T7.3 extraction, Q42).
 workflow-model = { path = "link_repos/arust-workflow/crates/workflow-model" }
 workflow-engine = { path = "link_repos/arust-workflow/crates/workflow-engine" }
-# - nfsserve: the NFSv3 engine of the embedded workspace NFS plane (Q66),
-#   pinned TOP-LEVEL (link_repos/nfsserve, Q38); its AUTH_SYS
-#   caller-identity patch (Q37) is versioned in THIS repo at
-#   scripts/patches/, so the patch advances with its consumer
-#   commit-by-commit.
+# - nfsserve: MoSunDay/nfsserve (39x perf + 94 security/protocol fixes +
+#   dirfd+openat MirrorFS) powering the embedded server workspace NFSv3 plane (Q66).
 nfsserve = { path = "link_repos/nfsserve" }
 
 # External
