@@ -2,7 +2,7 @@
 
 Whole-GPU host-direct inventory, rich topology/telemetry publication, unified `Pod + Llm` atomic lease ledger, and heterogeneous arch/VRAM-aware scheduling without external device plugins.
 
-Decisions: [Q61](../plans/init-pro/decisions.md), [Q70](../plans/init-pro/decisions-llm-and-games.md). Real-hardware evidence: [gpu6-real-hardware-report-2026-12-12.md](../plans/init-pro/ops/gpu6-real-hardware-report-2026-12-12.md).
+Decisions: [Q61](../plans/init-pro/decisions.md), [Q70](../plans/init-pro/decisions-llm-and-games.md). Real-hardware evidence: GPU1–GPU6 recorded on a heterogeneous 3-node fleet; the report is kept out of the public repo.
 
 ## Shape
 
@@ -13,5 +13,5 @@ Decisions: [Q61](../plans/init-pro/decisions.md), [Q70](../plans/init-pro/decisi
 
 ## Live Fleet & Verification
 
-- **Fleet**: `node02` (1× RTX 4060 Ti `sm_89`), `node03` (3× V100 `sm_70`, 3/3 allocated to ORLM), `node04` (1× RTX 2080 Ti `sm_75`).
-- **Gates**: `crates/scheduler/tests/{gpu_scheduling,llm_scheduling}.rs`, `scripts/inference-fake-e2e.sh`, `scripts/llm-router-e2e.sh` (LR1/LR2/LR6/LR7/LR8), `scripts/llm-real-gpu-e2e.sh` (RG1).
+- **Fleet**: heterogeneous NVIDIA nodes (Ada `sm_89`, Volta `sm_70`, Turing `sm_75` classes); per-node inventory is kept out of the public repo.
+- **Gates**: `crates/scheduler/tests/{gpu_scheduling,llm_scheduling}.rs`, `scripts/inference-fake-e2e.sh`, `scripts/llm-router-e2e.sh` (LR1/LR2/LR6/LR7/LR8); the opt-in real-GPU gate (`RG1`) runs from a private harness kept out of the public repo.

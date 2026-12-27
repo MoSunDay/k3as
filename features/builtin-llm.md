@@ -2,7 +2,7 @@
 
 First-class built-in `init-pro.io/v1 Llm` workload for the Zig+CUDA **ORLM** inference engine, symmetrical to `Agent` (`opencoder`) and `Router` (`openrusty`). Provides declarative multi-model GPU scheduling, `clone3` execution, live hot-swap, and automatic `openrusty` Router registration with `vllm-kv-scheduler` `body:cache_salt` KV-cache sticky affinity.
 
-Decisions: [Q69 & Q71](../plans/init-pro/decisions-llm-and-games.md). Spec: [07b-builtin-llm-orlm.md](../plans/init-pro/plan/07b-builtin-llm-orlm.md). Ops: [ops-llm-and-games-runbook.md](../docs/ops-llm-and-games-runbook.md).
+Decisions: [Q69 & Q71](../plans/init-pro/decisions-llm-and-games.md). Spec: [07b-builtin-llm-orlm.md](../plans/init-pro/plan/07b-builtin-llm-orlm.md). Ops runbook: kept out of the public repo (私有归档).
 
 ## Shape
 
@@ -13,6 +13,6 @@ Decisions: [Q69 & Q71](../plans/init-pro/decisions-llm-and-games.md). Spec: [07b
 
 ## Live Cluster Footprint & Verification
 
-- **Live `node03` (3×V100 `sm_70`)**: `llm-system/qwen4-35b-a3b` (`:9001`, GPUs `[0,1]`) and `llm-system/qwen38-27b` (`:9003`, GPU `[2]`), both `Ready` (`manifests/llm/orlm-node03.yaml`).
+- **Live deployment**: two ORLM `Llm` workloads (multi-model, hot-swappable) serving through the `openrusty` Router on a 3×V100-class GPU node; example manifests are kept out of the public repo.
 - **Offline CI Gate (in `all-gates.sh` BATTERY)**: `scripts/llm-router-e2e.sh` + `scripts/lib/fake-orlm.py` (`LR1`–`LR8`, 8/8 PASS).
-- **Real Hardware Gate (opt-in)**: `scripts/llm-real-gpu-e2e.sh` (`RG1`–`RG4`, `node03` `orlm_patrol.py` 12/12 PASS + multi-model switching).
+- **Real Hardware Gate (opt-in)**: real-GPU evidence `RG1`–`RG4` on 3×V100 hardware (`orlm_patrol.py` 12/12 PASS + multi-model switching); harness and evidence are kept out of the public repo.

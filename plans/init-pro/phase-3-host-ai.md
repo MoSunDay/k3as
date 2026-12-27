@@ -34,8 +34,9 @@ closed** (real-hardware closure criteria in §4-§6 are unmet):
   `scripts/inference-fake-e2e.sh` **11/11 PASS** (INF1/2/3/5 fake scope:
   empty Endpoints before ready, `/health` readiness, models/chat/SSE
   `[DONE]` through NodePort, env injection, no model-aware routing, no
-  image pull), and `plans/init-pro/ops/` (node04 inventory template,
-  switch/rollback runbook, parameterized manifests). **INF6 real
+  image pull), and ops deliverables (node inventory template,
+  switch/rollback runbook, parameterized manifests) kept out of the
+  public repo. **INF6 real
   llama-server/GGUF/GPU acceptance outstanding** — T7.6 stays open.
 - Admission (S47 cross-cutting): invalid explicit `imagePullPolicy`
   rejected, GPU quantities integral + request<=limit, host-direct template

@@ -53,10 +53,9 @@ LICENSES/*
 !LICENSES/Apache-2.0.txt
 !LICENSES/BSD-3-Clause.txt
 
-# Never commit real game Secrets or env files (TODO 06-2; only *.example is tracked)
-manifests/games/**/*.secret.yaml
-manifests/games/**/*.env
-!manifests/games/**/*.example
+# Deployment manifests (node IPs, host paths, tenant game inventories) are
+# sensitive: the whole tree lives outside the public repo, local-only.
+/manifests/
 
 tools/game-static/target/
 tools/game-static/Cargo.lock

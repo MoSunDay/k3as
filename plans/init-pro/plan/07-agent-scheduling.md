@@ -220,7 +220,7 @@ inference track.
   2) `gpu/lease.rs` + `gpu/ledger.rs` 升级为统一 `Pod + Llm` v2 持久账本（v1 自动迁移、显式多卡预留、连续卡优先、`sync_all` 原子写）；
   3) `scheduler/src/gpu_policy.rs` + `gpu_score.rs` 实现 `Pod+Llm` 统一记账、arch/VRAM/product 过滤、`BinPack`/`VramHeadroom` 打分，并引入 `node_gpu_capacity_and_used` 修复多卡节点二次扣减 (`ff9fa1d`)；
   4) `gpu/device.rs` 强化 `/dev/nvidia*` 预检、`NVIDIA_DRIVER_CAPABILITIES=compute,utility` 与逻辑索引映射；`kubelet/src/runner.rs` 补齐 `desired_synced` 启动门控修复重启误释放 GPU 租约 (`c7bf16c`)；
-  5) 三节点真机 (`node02` 4060Ti / `node03` 3×V100 / `node04` 2080Ti) GPU1–GPU6 全量验收报告落盘 `plans/init-pro/ops/gpu6-real-hardware-report-2026-12-12.md`。
+  5) 三节点异构真机 (Ada/Volta/Turing 三代) GPU1–GPU6 全量验收 (报告保留在私有归档)。
 
 - **依赖 / Depends on** — T4.15, T3.2
 
@@ -628,7 +628,7 @@ inference track.
   - T0.6 supported-subset golden、常用 workspace gates 与 T4.15/T7.2 回归全绿；
     fake 通过不计作真实 llama.cpp/GPU 验收证据。
 
-- **状态 / Status** — in-progress (S47: controllers `teardown_hold` — Recreate 先缩零 old RS, new RS 保持 0 直到旧 host-direct/GPU Pod 的 runtime teardown + GPU 账本释放被当前节点 `status.initProRuntime` (released 时间戳晚于 `init-pro.io/teardown-since`, 且 gpuLedger 无该 UID) 显式确认, stale ack 不可解锁, 等待期 Deployment Progressing=False/OldRuntimeTeardownPending; 离线 fake 面: `scripts/inference-fake-e2e.sh` (python3 fake OpenAI, 禁下载) INF1/2/3/5+IF7/IF8 11/11 PASS——Endpoints 空→ready、/health readiness、models/chat/SSE [DONE] 过 NodePort、CUDA_VISIBLE_DEVICES 注入、无模型感知路由、无镜像拉取; ops 交付: `plans/init-pro/ops/` node04 盘点模板+切换/回滚 runbook+参数化 Deployment/NodePort 清单; 2026-12-15 kubelet INF4 ack 修复: 旧版只给 GPU 持有者一次性写 `released` → device-less host-direct Pod 永久 hold、GPU Pod 也过不了 60s skew margin; 现 kubelet 账本记住全部 live host-direct Pod (`host_direct_pending`, v2 加性字段), Pod 消失后 ack 一次并每 10s 重戳 10 min, hold ~60–70s 自清 (5 单测, `gpu_tests.rs`/`gpu/ledger_tests.rs`); 随 node 二进制 rollout 生效; INF6 真 llama-server/GGUF/整卡验收未做——T7.6 保持开放)
+- **状态 / Status** — in-progress (S47: controllers `teardown_hold` — Recreate 先缩零 old RS, new RS 保持 0 直到旧 host-direct/GPU Pod 的 runtime teardown + GPU 账本释放被当前节点 `status.initProRuntime` (released 时间戳晚于 `init-pro.io/teardown-since`, 且 gpuLedger 无该 UID) 显式确认, stale ack 不可解锁, 等待期 Deployment Progressing=False/OldRuntimeTeardownPending; 离线 fake 面: `scripts/inference-fake-e2e.sh` (python3 fake OpenAI, 禁下载) INF1/2/3/5+IF7/IF8 11/11 PASS——Endpoints 空→ready、/health readiness、models/chat/SSE [DONE] 过 NodePort、CUDA_VISIBLE_DEVICES 注入、无模型感知路由、无镜像拉取; ops 交付: 节点盘点模板 + 切换/回滚 runbook + 参数化 Deployment/NodePort 清单 (保留在私有归档, 不入库); 2026-12-15 kubelet INF4 ack 修复: 旧版只给 GPU 持有者一次性写 `released` → device-less host-direct Pod 永久 hold、GPU Pod 也过不了 60s skew margin; 现 kubelet 账本记住全部 live host-direct Pod (`host_direct_pending`, v2 加性字段), Pod 消失后 ack 一次并每 10s 重戳 10 min, hold ~60–70s 自清 (5 单测, `gpu_tests.rs`/`gpu/ledger_tests.rs`); 随 node 二进制 rollout 生效; INF6 真 llama-server/GGUF/整卡验收未做——T7.6 保持开放)
 - **证据 / Evidence** — planned fake OpenAI CI + mandatory recorded pinned
   llama-server/read-only GGUF/real-GPU run (opt-in in normal CI); none yet.
 - **卡点 / Blockers** — 真机验收依赖 operator 提供兼容驱动、GPU、pinned

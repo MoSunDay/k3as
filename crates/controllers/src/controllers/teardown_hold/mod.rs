@@ -57,7 +57,7 @@ const NODE_HEARTBEAT_DEFAULT_SECS: u64 = 10;
 /// by up to the margin can no longer unblock the hold with a stale ack;
 /// a node clock running behind merely delays confirmation by the margin
 /// (bounded, never deadlocks). Field assumption: control-plane vs node
-/// NTP skew <= margin (plans/init-pro/ops/node04-llama-migration.md).
+/// NTP skew <= margin (sizing from the private node-migration runbook).
 pub(super) const CONFIRM_MARGIN_SECS: u64 = if NODE_HEARTBEAT_DEFAULT_SECS * 2 > 60 {
     NODE_HEARTBEAT_DEFAULT_SECS * 2
 } else {
