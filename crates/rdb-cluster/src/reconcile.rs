@@ -1,17 +1,15 @@
 //! Dynamic cluster membership reconciliation for embedded `k3as` RDB nodes.
 //!
-//! - On the Leader node: whenever the set of `ready` cluster peers changes (and
-//!   has `>= 2` voters), promotes the Leader with an incremented `RegionEpoch`
-//!   and updated peer list via [`orkv_cluster_promote_leader`] so `LeaderReplicator`
-//!   streams Single-WAL replication to every newly joined Follower.
-//! - On every node with `ExtentRuntime`: upserts every ready peer's `extent_addr`
-//!   into the live `PlacementRegistry` so cross-node Extent/S3 operations see all
-//!   cluster nodes immediately.
+//! - On the Leader node: whenever the set of `ready` cluster peers changes
+//!   (growth OR departure, including shrinking back to 1 surviving node), calls
+//!   [`orkv_cluster_promote_leader`] with an incremented `RegionEpoch` and the
+//!   live peer set so `LeaderReplicator` streams Single-WAL to active Followers
+//!   and NEVER stalls `SemiSyncQuorumMem` waiting on departed nodes.
+//! - On every node with `ExtentRuntime`: upserts ready peers into the live
+//!   `PlacementRegistry` and marks departed/unready peers `healthy = false`.
 
-use rdb::cluster_port::{
-    orkv_cluster_promote_leader, orkv_cluster_status, RegionEpoch,
-};
-use rdb::extent::placement::{upsert_storage_node, StorageNodeInfo};
+use rdb::cluster_port::{orkv_cluster_promote_leader, orkv_cluster_status, RegionEpoch};
+use rdb::extent::placement::{mark_node_health, upsert_storage_node, StorageNodeInfo};
 
 use crate::config::{topology_peer_specs, RdbTopology, DEFAULT_REGION_ID, JOIN_STATE_READY};
 use crate::node::{update_cached_topology, RdbNodeHandle};
@@ -35,10 +33,11 @@ pub fn reconcile_cluster_peers(
     let mut extent_upserted = 0usize;
     if let Some(ref rt) = handle.extent_rt {
         for rec in &topo.nodes {
-            if rec.node_id == handle.node_id
-                || rec.state != JOIN_STATE_READY
-                || rec.extent_addr.trim().is_empty()
-            {
+            if rec.node_id == handle.node_id {
+                continue;
+            }
+            if rec.state != JOIN_STATE_READY || rec.extent_addr.trim().is_empty() {
+                mark_node_health(&rt.placement, rec.node_id, false);
                 continue;
             }
             upsert_storage_node(
@@ -67,7 +66,12 @@ pub fn reconcile_cluster_peers(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = *prev != ready_specs;
-        if ready_specs.len() >= 2 && changed {
+        // Promote when expanding to >= 2 voters, OR when shrinking back down to
+        // 1 surviving voter after previously running with >= 2 voters so
+        // SemiSyncQuorumMem immediately drops dead peers and never stalls writes.
+        let need_reconfig =
+            changed && (ready_specs.len() >= 2 || (ready_specs.len() == 1 && prev.len() >= 2));
+        if need_reconfig {
             let next_epoch = RegionEpoch {
                 term: cur_status.epoch.term.saturating_add(1),
                 conf_ver: cur_status.epoch.conf_ver.saturating_add(1),
@@ -78,7 +82,7 @@ pub fn reconcile_cluster_peers(
                 next_epoch,
                 Some(ready_specs.clone()),
             )
-            .map_err(|e| format!("promote leader for dynamic peer join: {e}"))?;
+            .map_err(|e| format!("promote leader for dynamic peer reconcile: {e}"))?;
             {
                 let mut r = handle
                     .shared

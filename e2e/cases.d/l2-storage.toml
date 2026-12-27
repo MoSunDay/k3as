@@ -9,3 +9,23 @@ todos = ["T2.3"]
 cases = ["D1", "D2", "D3", "D4"]
 skip = []
 title = "rdb boot/seed/drain/restart, RV continuity + watch replay, compaction (Q33)"
+
+[[suite]]
+id = "rdb-cluster-e2e"
+script = "scripts/rdb-cluster-e2e.sh"
+runner = "battery"
+layer = 2
+todos = ["T2.3"]
+cases = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"]
+skip = []
+title = "3-node distributed RDB cluster (OrkvNativeCluster) + multi-protocol + departure/rejoin + HTTPS CA/auth"
+
+[[suite]]
+id = "perf-and-cli-e2e"
+script = "scripts/perf-and-cli-e2e.sh"
+runner = "battery"
+layer = 2
+todos = ["T2.3"]
+cases = ["P1", "P2", "P3", "P4", "P5"]
+skip = []
+title = "20x+ perf regression gates (anyhome watch, 64-doc batch apply, RDB watch, Follower catalog/Keep-Alive) + CLI parity"

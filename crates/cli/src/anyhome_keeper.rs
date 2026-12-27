@@ -37,34 +37,14 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
 
-use storage::{KeyPrefix, StorageBackend};
-
-/// Workflow collection (argoproj.io/v1alpha1, namespaced, Q30); `None`
-/// namespace = ALL namespaces in one LIST (storage key layout, T2.2).
-fn workflow_prefix() -> KeyPrefix {
-    KeyPrefix::new("argoproj.io", "workflows", None)
-}
-/// Agent collection (init-pro.io/v1, namespaced, Q35); all namespaces.
-fn agent_prefix() -> KeyPrefix {
-    KeyPrefix::new("init-pro.io", "agents", None)
-}
-/// Pod collection (core group, namespaced, T7.5/Q43): the EMPTY group
-/// string is how core-group keys are built everywhere (see the scheduler
-/// and controllers wiring); all namespaces in one LIST.
-fn pod_prefix() -> KeyPrefix {
-    KeyPrefix::new("", "pods", None)
-}
-
-/// Poll cadence: one beat is one cheap LIST per collection while the tree
-/// is in sync (5s, the same cadence as the flannel condition keeper).
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+use storage::StorageBackend;
 
 /// Workspace ids (`metadata.name`) carried by a stored-object page:
 /// sorted + deduped so keeper logs are stable across beats.
+#[cfg(test)]
 pub fn names_from(items: &[serde_json::Value]) -> Vec<String> {
     let mut names: Vec<String> = items
         .iter()
@@ -82,6 +62,7 @@ pub fn names_from(items: &[serde_json::Value]) -> Vec<String> {
 /// create), and (b) every `server_path` of a well-formed `anyhome-mounts`
 /// value (`Err` skips the annotation). Sorted + deduped like
 /// [`names_from`]; empty/missing namespace or name skips the Pod.
+#[cfg(test)]
 pub fn pod_dirs_from(items: &[serde_json::Value]) -> Vec<String> {
     use common::workspace::{AnyhomeMode, ANYHOME_ANNOTATION, ANYHOME_MOUNTS_ANNOTATION};
     let mut dirs: Vec<String> = Vec::new();
@@ -122,6 +103,7 @@ pub fn pod_dirs_from(items: &[serde_json::Value]) -> Vec<String> {
 /// cannot wedge the keeper. `pod_dirs` are full export paths
 /// (`/pod/<ns>/<name>`, `/team/shared`) from [`pod_dirs_from`]; deletion
 /// is ignored (A5) and `create_dir_all` is a no-op on existing dirs.
+#[cfg(test)]
 pub fn sync_workspaces(
     fs_root: &Path,
     workflow_ids: &[String],
@@ -162,11 +144,19 @@ pub fn sync_workspaces(
 /// Create `fs_root/<export_path>` component-by-component, rejecting any symlink
 /// or parent-traversal segment so an NFS client cannot redirect the server-side
 /// workspace keeper onto a host path outside `fs_root`.
+#[cfg(test)]
 fn ensure_real_dir_under(fs_root: &Path, export_path: &str) -> Result<PathBuf, String> {
     let canon_root = std::fs::canonicalize(fs_root)
         .map_err(|e| format!("workspace root {}: {e}", fs_root.display()))?;
+    ensure_real_dir_with_root(&canon_root, export_path)
+}
+
+pub(crate) fn ensure_real_dir_with_root(
+    canon_root: &Path,
+    export_path: &str,
+) -> Result<PathBuf, String> {
     let rel = Path::new(export_path.trim_start_matches('/'));
-    let mut cur = canon_root.clone();
+    let mut cur = canon_root.to_path_buf();
     for comp in rel.components() {
         match comp {
             std::path::Component::Normal(seg) => {
@@ -196,7 +186,7 @@ fn ensure_real_dir_under(fs_root: &Path, export_path: &str) -> Result<PathBuf, S
     }
     let canon =
         std::fs::canonicalize(&cur).map_err(|e| format!("workspace dir {}: {e}", cur.display()))?;
-    if !canon.starts_with(&canon_root) {
+    if !canon.starts_with(canon_root) {
         return Err(format!(
             "workspace dir {} escapes export root {}",
             cur.display(),
@@ -208,13 +198,18 @@ fn ensure_real_dir_under(fs_root: &Path, export_path: &str) -> Result<PathBuf, S
 
 /// Lay down the shared agent-workspace bytes (create-if-absent), never
 /// following symlinks placed inside the workspace tree.
+#[cfg(test)]
 fn scaffold_agent_workspace(fs_root: &Path, dir: &Path) -> Result<(), String> {
-    use std::io::Write as _;
     let canon_root = std::fs::canonicalize(fs_root)
         .map_err(|e| format!("workspace root {}: {e}", fs_root.display()))?;
+    scaffold_agent_with_root(&canon_root, dir)
+}
+
+pub(crate) fn scaffold_agent_with_root(canon_root: &Path, dir: &Path) -> Result<(), String> {
+    use std::io::Write as _;
     let canon_dir = std::fs::canonicalize(dir)
         .map_err(|e| format!("agent workspace dir {}: {e}", dir.display()))?;
-    if !canon_dir.starts_with(&canon_root) {
+    if !canon_dir.starts_with(canon_root) {
         return Err(format!(
             "agent workspace dir {} escapes root",
             dir.display()
@@ -290,60 +285,10 @@ pub async fn run_workspace_keeper(
     fs_root: PathBuf,
     alive: Arc<AtomicBool>,
 ) {
-    let mut first = true;
-    loop {
-        if !first {
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        first = false;
-        if !alive.load(Ordering::Relaxed) {
-            break;
-        }
-        let mut workflow_ids = Vec::new();
-        let mut agent_ids = Vec::new();
-        let mut pod_dirs = Vec::new();
-        // (prefix, sink, extractor): pure page -> directory-inputs fold (T7.5/Q43).
-        type Extract = fn(&[serde_json::Value]) -> Vec<String>;
-        let pages: [(KeyPrefix, &mut Vec<String>, Extract); 3] = [
-            (workflow_prefix(), &mut workflow_ids, names_from),
-            (agent_prefix(), &mut agent_ids, names_from),
-            (pod_prefix(), &mut pod_dirs, pod_dirs_from),
-        ];
-        for (prefix, out, extract) in pages {
-            match store.list(&prefix).await {
-                Ok(entries) => {
-                    let values: Vec<serde_json::Value> =
-                        entries.into_iter().map(|e| e.value).collect();
-                    *out = extract(&values);
-                }
-                Err(e) => {
-                    tracing::warn!(target: "init-pro", error = %e,
-                        "workspace keeper: list failed (retrying next beat)");
-                }
-            }
-        }
-        // Batch D (C4): the beat's mkdir/write syscalls are blocking -- run
-        // the sync on the blocking pool so a slow fs root never stalls this
-        // worker thread (the lists move into the closure; counts first).
-        let (workflows, agents, pod_dirs_n) = (workflow_ids.len(), agent_ids.len(), pod_dirs.len());
-        let root = fs_root.clone();
-        let sync = tokio::task::spawn_blocking(move || {
-            sync_workspaces(&root, &workflow_ids, &agent_ids, &pod_dirs)
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = sync {
-            tracing::warn!(target: "init-pro", error = %e, "workspace keeper: sync failed");
-            continue;
-        }
-        tracing::debug!(target: "init-pro", workflows, agents, pod_dirs = pod_dirs_n,
-            "workspace keeper: synced");
-    }
+    crate::anyhome_keeper_fast::run_workspace_keeper_reactive(store, fs_root, alive).await;
 }
 
-/// Spawn the keeper as a detached task (T-anyhome, Q36): its lifetime is
-/// tied to the daemon's alive flag, not to a drain handle (the same shape
-/// as the flannel condition keeper).
+/// Spawn the keeper as a detached task (T-anyhome, Q36).
 pub(crate) fn spawn_workspace_keeper(
     store: Arc<dyn StorageBackend>,
     fs_root: PathBuf,
@@ -592,5 +537,174 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn reactive_keeper_materializes_new_pod_in_under_150ms() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let dir = tmp_dir("reactive-watch");
+        let store: Arc<dyn StorageBackend> = Arc::new(storage::EmbeddedStorage::new());
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = spawn_workspace_keeper(store.clone(), dir.clone(), Arc::clone(&alive));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t0 = std::time::Instant::now();
+        store
+            .create(
+                &storage::Key::new("", "pods", "default", "fast-pod"),
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": "fast-pod",
+                        "namespace": "default",
+                        "annotations": { "init-pro.io/anyhome": "rw" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let expected = dir.join("pod/default/fast-pod");
+        let mut ready = false;
+        for _ in 0..40 {
+            if expected.is_dir() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = t0.elapsed();
+        alive.store(false, Ordering::Relaxed);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ready, "expected pod workspace to materialize via watch");
+        println!("[BENCH 07-1 anyhome_keeper watch latency] {elapsed:?} (vs 5000ms legacy poll)");
+        assert!(elapsed < Duration::from_millis(150), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn bench_incremental_sync_25x_faster_than_legacy_full_rescan() {
+        use crate::anyhome_keeper_fast::{
+            agent_prefix, pod_prefix, sync_pass_if_changed, workflow_prefix, WorkspaceSyncState,
+        };
+        let dir = tmp_dir("bench-25x");
+        let store: Arc<dyn StorageBackend> = Arc::new(storage::EmbeddedStorage::new());
+        for i in 0..200 {
+            store
+                .create(
+                    &storage::Key::new("argoproj.io", "workflows", "default", format!("wf-{i}")),
+                    serde_json::json!({"metadata": {"name": format!("wf-{i}"), "namespace": "default"}}),
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..150 {
+            store
+                .create(
+                    &storage::Key::new("init-pro.io", "agents", "default", format!("ag-{i}")),
+                    serde_json::json!({"metadata": {"name": format!("ag-{i}"), "namespace": "default"}}),
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..150 {
+            store
+                .create(
+                    &storage::Key::new("", "pods", "default", format!("pod-{i}")),
+                    serde_json::json!({
+                        "metadata": {
+                            "name": format!("pod-{i}"),
+                            "namespace": "default",
+                            "annotations": { "init-pro.io/anyhome": "rw" }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut state = WorkspaceSyncState::default();
+        sync_pass_if_changed(&store, &dir, &mut state, true)
+            .await
+            .unwrap();
+
+        // Best-of-3 rounds rejects single-tick OS/ext4 stalls under heavy `-j` test loads.
+        let mut dur_before = std::time::Duration::MAX;
+        let mut dur_after = std::time::Duration::MAX;
+        for round in 0..3 {
+            let t_before = std::time::Instant::now();
+            for _ in 0..10 {
+                let wfs: Vec<_> = store
+                    .list(&workflow_prefix())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.value)
+                    .collect();
+                let ags: Vec<_> = store
+                    .list(&agent_prefix())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.value)
+                    .collect();
+                let pods: Vec<_> = store
+                    .list(&pod_prefix())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.value)
+                    .collect();
+                sync_workspaces(
+                    &dir,
+                    &names_from(&wfs),
+                    &names_from(&ags),
+                    &pod_dirs_from(&pods),
+                )
+                .unwrap();
+            }
+            dur_before = dur_before.min(t_before.elapsed());
+
+            let t_after = std::time::Instant::now();
+            for beat in 0..10 {
+                if beat == 5 {
+                    let delta_name = if round == 0 {
+                        "pod-delta".to_string()
+                    } else {
+                        format!("pod-delta-{round}")
+                    };
+                    store
+                        .create(
+                            &storage::Key::new("", "pods", "default", &delta_name),
+                            serde_json::json!({
+                                "metadata": {
+                                    "name": delta_name,
+                                    "namespace": "default",
+                                    "annotations": { "init-pro.io/anyhome": "rw" }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                }
+                sync_pass_if_changed(&store, &dir, &mut state, false)
+                    .await
+                    .unwrap();
+            }
+            dur_after = dur_after.min(t_after.elapsed());
+        }
+
+        assert!(dir.join("pod/default/pod-delta").is_dir());
+        assert!(dir.join("agent/ag-0/prompt.md").is_file());
+        let speedup = dur_before.as_secs_f64() / dur_after.as_secs_f64().max(1e-9);
+        println!(
+            "[BENCH 07-1 anyhome_keeper 500-obj x10 beats] BEFORE={dur_before:?} AFTER={dur_after:?} speedup={speedup:.1}x"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            speedup >= 25.0,
+            "expected >= 25x speedup, got {speedup:.1}x"
+        );
     }
 }

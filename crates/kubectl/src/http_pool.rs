@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-const MAX_IDLE_CONNS: usize = 16;
+const MAX_IDLE_CONNS: usize = 32;
 const IDLE_TTL: Duration = Duration::from_secs(30);
 
 /// Pre-validated TLS connector + SNI server name built once when constructing

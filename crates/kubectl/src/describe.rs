@@ -36,6 +36,8 @@ pub(crate) async fn describe(
 pub(crate) fn render_describe(item: &Value) -> String {
     if item["kind"].as_str() == Some("Llm") {
         render_describe_llm(item)
+    } else if let Some(core) = crate::describe_core::render_core_describe(item) {
+        core
     } else {
         render_describe_generic(item)
     }

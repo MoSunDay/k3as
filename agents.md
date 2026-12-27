@@ -76,7 +76,8 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   `scripts/service-traffic-e2e.sh` (Service NodePort traffic, ST1-ST6;
   SKIPs itself without a vendor bundle/cc),
   `scripts/flannel-e2e.sh` (flannel CNI, F1-F5),
-  `scripts/rdb-cluster-e2e.sh` (3-node embedded ORkv distributed RDB cluster + RESP/SQL/S3-Extent/NFS/CLI, R1-R6, Q69).
+  `scripts/rdb-cluster-e2e.sh` (3-node embedded ORkv distributed RDB cluster + RESP/SQL/MySQL/PGWire/S3-Extent/NFS/CLI/departure-rejoin/TLS-CA/auth, R1-R10, Q69/Q70),
+  `scripts/perf-and-cli-e2e.sh` (20x+ perf regression gates + `k3as` multicall/TLS/describe/delete-f parity, P1-P5, Q70).
 - `--locked` is mandatory for CI/release; dependencies are caret-only.
 - Toolchain: stable (`rust-toolchain.toml`), MSRV 1.95, edition 2021.
 - `crates/init-pro/build.rs` defaults to Auto acquire (no network) + empty

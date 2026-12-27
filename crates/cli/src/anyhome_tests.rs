@@ -81,7 +81,10 @@ async fn rejects_path_traversal_and_absolute_filenames() {
         fs.root_dir(),
         "lookup .. at export root must clamp to root_dir"
     );
-    assert!(fs.create(fs.root_dir(), &name(".."), sattr3::default()).await.is_err());
+    assert!(fs
+        .create(fs.root_dir(), &name(".."), sattr3::default())
+        .await
+        .is_err());
     assert!(fs.mkdir(fs.root_dir(), &name("..")).await.is_err());
     assert!(fs.remove(fs.root_dir(), &name("..")).await.is_err());
     for bad in ["../escape", "a/b", "/etc/passwd", "bad\0name", ""] {

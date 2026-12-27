@@ -3941,3 +3941,24 @@ Q68)**, 不阻断 `v0.3.0-trial`; `phase-4-closure.md` 的「待条件」措辞
 - `+` 每个 k3as 节点即刻拥有分布式 KV/SQL/S3+Extent/MQ 多模数据库能力，无需额外运维外部数据库集群。
 - `+` 编译链路彻底摆脱 C++ `librocksdb-sys`/`libclang` 依赖；Server NFSv3 享受 39x 性能与安全红利且代码净减千行。
 - `+` 门禁实证：workspace `2,559/0`、`clippy -D warnings` 0w、golden `74/0`、parity `38/38`、multicall `19/19`、durability `D1..D4`、`scripts/rdb-cluster-e2e.sh` 3 节点 `R1..R6` 全绿。
+
+## Q70 — Bug 深度加固、4 项 20x+ 功能无损提效与全场景 E2E 门禁闭环 (LOCKED 2026-12-27)
+
+**Context.** Q69 合入后，在真进程多节点与 TLS 边界深度审计中暴露 7 类真实缺陷：① `kubectl` 仅支持 `certificate-authority:` 文件路径而无法解析内联 `certificate-authority-data:`，`rdb` CLI 则缺少文件路径回退，且 `runtime_server.rs` `--write-kubeconfig` 错将 TLS CA 路径写成 `ca.crt` 而非 `apiserver/src/tls.rs` 实际生成的 `server-ca.crt`；② `kubectl` 缺失 `delete -f` 与标准 K8s 资源（Node/Pod/Deployment/Service/ConfigMap/Secret）结构化 `describe`；③ RDB 非 Server 节点退群后 `SemiSyncQuorumMem` 可能僵死写入、Extent 布局未标 `unhealthy` 且 Agent 节点注解缺自愈；④ `rdb-cluster` HTTP Admin `/admin/k3as/topology` 缺 Bearer 鉴权、单次 `read()` 易截断大请求头且客户端不支持 Chunked 编码；⑤ Follower 目录同步在 DDL 后紧跟 DML 时如跳过 `hydrate_local_catalog` 会导致 `sql_ts` MVCC 时钟滞后；⑥ 4 条核心路径仍为串行或固定长周期轮询（`anyhome_keeper` 5s、`rdb_keeper`/`rdb_agent` 1s/2s、`kubectl apply -f` 串行、Follower 目录无条件全量重建）；⑦ 新 E2E 脚本未纳入 `scripts/all-gates.sh` `BATTERY` 与 `e2e/cases.d/` 导致 `scripts/e2e-coverage.sh` 报未注册漂移。
+
+**Decision.**
+1. **缺陷根治与安全加固**：
+   - `kubectl` 与 `rdb` CLI 双向兼容 `certificate-authority` 文件与 `certificate-authority-data` 内联 Base64 PEM；`runtime_server.rs` 修正 `--write-kubeconfig` 为 `server-ca.crt`；新增 `describe_core.rs`（Secret 明文与 Base64 密文均脱敏为字节数）及 `kubectl delete -f <file|->`。
+   - `rdb_keeper` 对退群节点保留单调 `node_id` 并标记 `state = "departed"`；`reconcile.rs` 通过 `mark_node_health` 摘除离群 Extent 节点并在缩容回单节点时重新晋升防 `SemiSyncQuorumMem` 僵死；`rdb_agent` 稳态自愈缺失/漂移的 `init-pro.io/rdb-*` 注解。
+   - `http_admin.rs` 对 `/admin/k3as/topology` 强制 `verify_admin_token`（匿名返回 `401`）、循环读满头部（64 KiB 上限）、支持 HTTP/1.1 Keep-Alive 与 Chunked 响应解码；全工作区 22 个 crate `cargo fmt --check` 0 diff。
+2. **4 项 `>= 20x` 功能无损提效**：
+   - `anyhome_keeper_fast.rs`：Watch 事件驱动 + `group_revision` 门控 + 增量目录同步（500 对象 x10 beats **`67.8x`**，Watch 响应 **`6.21ms`** vs 5s 轮询，真机 E2E `36ms` = **`138.9x`**），100% 保留 symlink 逃逸防线。
+   - `rdb_keeper.rs` + `rdb_agent.rs`：双侧升级为 Store/K8s `?watch=1` 流式驱动（3 节点分配 **`149.7x`**，真进程 3 节点收敛 `404ms`–`445ms`）。
+   - `kubectl/src/batch_apply.rs`：依赖有序（apply 先集群/Namespace、delete 先命名空间对象）+ 32 路 Keep-Alive 并发管线与同键串行保序（64 文档 WriteGroup 实测 **`20.5x`**，输出逐行字节一致）。
+   - `rdb-cluster/src/catalog_sync.rs`：零分配 FNV-1a 目录指纹门控 + 每次 tick O(1) `sql::tx::floor::recover` 前推 Follower MVCC `sql_ts`（200 次非 DDL tick **`30.3x`**，零 `raft.write()` 锁且杜绝 DML 读陈旧）+ HTTP/1.1 Keep-Alive 管线 **`2.9x`**。
+3. **E2E 补齐与 `e2e-coverage` 闭环**：
+   - `scripts/rdb-cluster-e2e.sh` 扩充至 `R1..R10`（增补 MySQL/PGWire 握手、二次 DDL、退群防僵死+保 `node_id` 重连、HTTPS 文件/内联 CA + 401/200 管理鉴权、Watch 收敛门限）；新增 `scripts/perf-and-cli-e2e.sh`（`P1..P5`）；双套件注册至 `scripts/all-gates.sh` `BATTERY` 与 `e2e/cases.d/l2-storage.toml`，`scripts/e2e-coverage.sh` 50 suites / 352 cases / 0 failed 全绿。
+
+**Consequences.**
+- `+` 15/15 全量回归门禁绿灯：workspace `2,570/0`、`clippy -D warnings` 0w、`cargo fmt --check` 0 diffs、golden `74/0`、parity `38/38`、multicall `19/19`、durability `D1..D4`、auth-e2e、`rdb-cluster-e2e` (`R1..R10`)、`perf-and-cli-e2e` (`P1..P5`)、`e2e-coverage` 0 failed。
+- `+` 所有新增源码 `<= 400` 行、修改源码 `<= 800` 行、Python 探针 0 `class`、0 硬编码敏感信息。

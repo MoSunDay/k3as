@@ -183,7 +183,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Ok(inv) => inv,
         Err(msg) => return exit_usage_error(&msg),
     };
-    let http = match crate::connect_transport_with(&inv.server, inv.server_explicit, inv.kubeconfig.as_deref()) {
+    let http = match crate::connect_transport_with(
+        &inv.server,
+        inv.server_explicit,
+        inv.kubeconfig.as_deref(),
+    ) {
         Ok(http) => http,
         Err(msg) => return crate::verb_error(msg),
     };

@@ -108,12 +108,10 @@ impl HttpClient {
                 let url = k.server.trim();
                 if let Some(rest) = url.strip_prefix("https://") {
                     let rest = rest.strip_suffix('/').unwrap_or(rest);
-                    let ca_path = k.certificate_authority.as_deref().ok_or_else(|| {
+                    let pem = crate::kubeconfig::load_ca_pem(k)?.ok_or_else(|| {
                         "kubeconfig server is https:// but carries no certificate-authority (Q47)"
                             .to_string()
                     })?;
-                    let pem = std::fs::read(ca_path)
-                        .map_err(|e| format!("read certificate-authority {ca_path}: {e}"))?;
                     let (host, port) = split_host_port(rest, 443)
                         .map_err(|e| format!("{e} (kubeconfig server)"))?;
                     let pool = TransportPool::with_tls(&pem, &host)?;

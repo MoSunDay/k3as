@@ -57,7 +57,9 @@ fn env_nonempty(k: &str) -> Option<String> {
 }
 
 fn take_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
-    let v = args.get(*i + 1).ok_or_else(|| format!("{flag} requires a value"))?;
+    let v = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
     *i += 2;
     Ok(v.as_str())
 }
@@ -105,7 +107,10 @@ fn parse_args(args: &[String]) -> Result<RdbCliOpts, String> {
             i += 1;
         } else if a == "--token" {
             token = Some(take_val(args, &mut i, "--token")?.to_string());
-        } else if let Some(v) = a.strip_prefix("--output=").or_else(|| a.strip_prefix("-o=")) {
+        } else if let Some(v) = a
+            .strip_prefix("--output=")
+            .or_else(|| a.strip_prefix("-o="))
+        {
             output = parse_output_fmt(v)?;
             i += 1;
         } else if a == "-o" || a == "--output" {
@@ -119,11 +124,22 @@ fn parse_args(args: &[String]) -> Result<RdbCliOpts, String> {
             return Err(format!("unexpected positional argument '{a}'"));
         }
     }
-    let cmd = subcmd.ok_or_else(|| "missing subcommand (expected status|nodes|health)".to_string())?;
+    let cmd =
+        subcmd.ok_or_else(|| "missing subcommand (expected status|nodes|health)".to_string())?;
     if !matches!(cmd.as_str(), "status" | "nodes" | "health") {
-        return Err(format!("unknown subcommand '{cmd}' (expected status|nodes|health)"));
+        return Err(format!(
+            "unknown subcommand '{cmd}' (expected status|nodes|health)"
+        ));
     }
-    Ok(RdbCliOpts { subcmd: cmd, addr, addr_explicit, server, kubeconfig, token, output })
+    Ok(RdbCliOpts {
+        subcmd: cmd,
+        addr,
+        addr_explicit,
+        server,
+        kubeconfig,
+        token,
+        output,
+    })
 }
 
 fn load_kubeconfig_hint(path: &Path) -> (Option<String>, Option<String>, Option<Vec<u8>>) {
@@ -146,7 +162,13 @@ fn load_kubeconfig_hint(path: &Path) -> (Option<String>, Option<String>, Option<
         } else if let Some(rest) = t.strip_prefix("certificate-authority-data:") {
             let v = rest.trim().trim_matches('"').trim_matches('\'');
             if !v.is_empty() && ca_pem.is_none() {
-                ca_pem = common::b64::decode(v).ok();
+                let compact: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+                ca_pem = common::b64::decode(&compact).ok();
+            }
+        } else if let Some(rest) = t.strip_prefix("certificate-authority:") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() && ca_pem.is_none() {
+                ca_pem = std::fs::read(v).ok();
             }
         }
     }
@@ -199,7 +221,11 @@ fn format_status_table(st: &OrkvClusterStatus) -> String {
 }
 
 fn dash_or(s: &str) -> &str {
-    if s.is_empty() { "-" } else { s }
+    if s.is_empty() {
+        "-"
+    } else {
+        s
+    }
 }
 
 fn format_nodes_table(topo: &RdbTopology) -> String {
@@ -219,7 +245,11 @@ fn format_nodes_table(topo: &RdbTopology) -> String {
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-        let extra_str = if extras.is_empty() { "-".to_string() } else { extras.join(",") };
+        let extra_str = if extras.is_empty() {
+            "-".to_string()
+        } else {
+            extras.join(",")
+        };
         out.push_str(&format!(
             "{:<7}  {:<16}  {:<8}  {:<9}  {:<17}  {:<17}  {:<17}  {:<17}  {}\n",
             n.node_id,
@@ -251,7 +281,10 @@ async fn execute_rdb(opts: RdbCliOpts) -> Result<ExitCode, String> {
         "status" => {
             let st = fetch_cluster_status(&opts.addr, opts.token.as_deref()).await?;
             match opts.output {
-                OutputFmt::Json => println!("{}", serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?),
+                OutputFmt::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?
+                ),
                 OutputFmt::Table => print!("{}", format_status_table(&st)),
             }
             Ok(ExitCode::SUCCESS)
@@ -259,7 +292,10 @@ async fn execute_rdb(opts: RdbCliOpts) -> Result<ExitCode, String> {
         "nodes" => {
             let topo = fetch_topology_best_effort(&opts).await?;
             match opts.output {
-                OutputFmt::Json => println!("{}", serde_json::to_string_pretty(&topo).map_err(|e| e.to_string())?),
+                OutputFmt::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&topo).map_err(|e| e.to_string())?
+                ),
                 OutputFmt::Table => print!("{}", format_nodes_table(&topo)),
             }
             Ok(ExitCode::SUCCESS)
@@ -267,7 +303,10 @@ async fn execute_rdb(opts: RdbCliOpts) -> Result<ExitCode, String> {
         "health" => {
             let h = fetch_health(&opts.addr).await?;
             match opts.output {
-                OutputFmt::Json => println!("{}", serde_json::to_string_pretty(&h).map_err(|e| e.to_string())?),
+                OutputFmt::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&h).map_err(|e| e.to_string())?
+                ),
                 OutputFmt::Table => print!("{}", format_health_table(&h)),
             }
             Ok(if h.healthz_status == 200 && h.readyz_status == 200 {
@@ -281,7 +320,11 @@ async fn execute_rdb(opts: RdbCliOpts) -> Result<ExitCode, String> {
 }
 
 pub fn run_rdb(args: &[String]) -> ExitCode {
-    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
         print!("{}", usage());
         return ExitCode::SUCCESS;
     }
@@ -292,7 +335,10 @@ pub fn run_rdb(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("init-pro rdb: runtime init failed: {e}");
@@ -353,6 +399,10 @@ mod tests {
         };
         let topo = build_initial_topology(1, "srv-1", &ep);
         let out = format_nodes_table(&topo);
-        assert!(out.contains("srv-1") && out.contains("127.0.0.1:17379") && out.contains("s3=127.0.0.1:19000"));
+        assert!(
+            out.contains("srv-1")
+                && out.contains("127.0.0.1:17379")
+                && out.contains("s3=127.0.0.1:19000")
+        );
     }
 }

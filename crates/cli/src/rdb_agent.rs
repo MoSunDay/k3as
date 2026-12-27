@@ -25,8 +25,9 @@ use tokio::task::JoinHandle;
 
 use crate::cmd::{normalize_bind_opt, RdbFlags};
 
-const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const JOIN_FAST_START: Duration = Duration::from_millis(15);
+const JOIN_POLL_CAP: Duration = Duration::from_millis(250);
+const STEADY_HEAL_INTERVAL: Duration = Duration::from_secs(15);
 const NODE_WAIT_ATTEMPTS: u32 = 4;
 
 /// Inputs needed to run the agent-side embedded RDB cluster join loop.
@@ -58,6 +59,24 @@ pub fn requesting_join_patch(explicit_node_id: Option<u64>) -> Value {
         anns.insert(ANN_RDB_NODE_ID.to_string(), Value::String(id.to_string()));
     }
     json!({ "metadata": { "annotations": anns } })
+}
+
+/// True when the observed Kubernetes `Node` object is missing or has stale
+/// RDB ready/repl annotations relative to `expected_repl_addr`.
+pub fn needs_annotation_repair(node_obj: &Value, expected_repl_addr: &str) -> bool {
+    let Some(anns) = node_obj
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(Value::as_object)
+    else {
+        return true;
+    };
+    let state_ok = anns.get(ANN_RDB_JOIN_STATE).and_then(Value::as_str) == Some(JOIN_STATE_READY);
+    let repl_ok = anns
+        .get(rdb_cluster::ANN_RDB_REPL_ADDR)
+        .and_then(Value::as_str)
+        == Some(expected_repl_addr);
+    !(state_ok && repl_ok)
 }
 
 pub fn ready_endpoints_patch(rec: &RdbNodeRecord) -> Value {
@@ -208,12 +227,40 @@ async fn ensure_node_and_announce_join(
             }
             _ => {}
         }
+        let delay = (JOIN_FAST_START * (1u32 << attempts.min(4))).min(JOIN_POLL_CAP);
         attempts = attempts.saturating_add(1);
         tokio::select! {
             _ = shutdown.cancelled() => return false,
-            _ = tokio::time::sleep(JOIN_POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn extract_assignment(
+    topo: &RdbTopology,
+    node_name: &str,
+    explicit_id: Option<u64>,
+) -> Option<u64> {
+    let leader_ready = topo.nodes.iter().any(|n| {
+        n.node_id == topo.leader_id && n.state == JOIN_STATE_READY && !n.repl_addr.is_empty()
+    });
+    if !leader_ready {
+        return None;
+    }
+    topo.nodes
+        .iter()
+        .find(|n| n.node_name == node_name)
+        .map(|n| n.node_id)
+        .or(explicit_id.filter(|&id| id >= 2))
+}
+
+fn parse_watch_topology_event(line: &str) -> Option<RdbTopology> {
+    let ev: Value = serde_json::from_str(line).ok()?;
+    let obj = ev.get("object")?;
+    if obj.get("metadata")?.get("name")?.as_str()? != TOPOLOGY_CONFIGMAP {
+        return None;
+    }
+    parse_topology_from_configmap(obj)
 }
 
 async fn wait_for_assignment(
@@ -222,32 +269,51 @@ async fn wait_for_assignment(
     explicit_id: Option<u64>,
     shutdown: &Shutdown,
 ) -> Option<(u64, RdbTopology)> {
-    let cm_path = format!("/api/v1/namespaces/{TOPOLOGY_NAMESPACE}/configmaps/{TOPOLOGY_CONFIGMAP}");
+    let cm_path =
+        format!("/api/v1/namespaces/{TOPOLOGY_NAMESPACE}/configmaps/{TOPOLOGY_CONFIGMAP}");
+    let watch_base = format!("/api/v1/namespaces/{TOPOLOGY_NAMESPACE}/configmaps?watch=1");
+    let mut backoff = JOIN_FAST_START;
     loop {
+        let mut rv = String::new();
         if let Ok((200, body)) = client.get_json(&cm_path).await {
+            rv = body["metadata"]["resourceVersion"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
             if let Some(topo) = parse_topology_from_configmap(&body) {
-                let leader_ready = topo.nodes.iter().any(|n| {
-                    n.node_id == topo.leader_id
-                        && n.state == JOIN_STATE_READY
-                        && !n.repl_addr.is_empty()
-                });
-                let assigned = topo
-                    .nodes
-                    .iter()
-                    .find(|n| n.node_name == node_name)
-                    .map(|n| n.node_id)
-                    .or(explicit_id.filter(|&id| id >= 2));
-                if leader_ready {
-                    if let Some(nid) = assigned {
-                        return Some((nid, topo));
+                if let Some(nid) = extract_assignment(&topo, node_name, explicit_id) {
+                    return Some((nid, topo));
+                }
+            }
+        }
+        let watch_path = if rv.is_empty() {
+            watch_base.clone()
+        } else {
+            format!("{watch_base}&resourceVersion={rv}")
+        };
+        if let Ok(mut wconn) = client.watch(&watch_path).await {
+            backoff = JOIN_FAST_START;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return None,
+                    line = wconn.next_line() => match line {
+                        Some(raw) => {
+                            if let Some(topo) = parse_watch_topology_event(&raw) {
+                                if let Some(nid) = extract_assignment(&topo, node_name, explicit_id) {
+                                    return Some((nid, topo));
+                                }
+                            }
+                        }
+                        _ => break,
                     }
                 }
             }
         }
         tokio::select! {
             _ = shutdown.cancelled() => return None,
-            _ = tokio::time::sleep(JOIN_POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(backoff) => {}
         }
+        backoff = (backoff * 2).min(JOIN_POLL_CAP);
     }
 }
 
@@ -285,7 +351,12 @@ pub fn spawn_agent_rdb(spec: AgentRdbSpec, shutdown: Shutdown) -> Option<JoinHan
         };
         persist_node_id(&rdb_dir, node_id);
 
-        let handle = match start_rdb_node(build_agent_rdb_config(&spec, node_id, &init_topo), shutdown.clone()).await {
+        let handle = match start_rdb_node(
+            build_agent_rdb_config(&spec, node_id, &init_topo),
+            shutdown.clone(),
+        )
+        .await
+        {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(target: "init-pro", node = %spec.node_name, node_id, error = %e, "agent RDB start failed");
@@ -294,8 +365,11 @@ pub fn spawn_agent_rdb(spec: AgentRdbSpec, shutdown: Shutdown) -> Option<JoinHan
         };
         write_agent_endpoints_hint(&spec.data_dir, &handle.endpoints);
 
-        let ready_patch =
-            ready_endpoints_patch(&build_ready_record(node_id, &spec.node_name, &handle.endpoints));
+        let ready_patch = ready_endpoints_patch(&build_ready_record(
+            node_id,
+            &spec.node_name,
+            &handle.endpoints,
+        ));
         let node_path = format!("/api/v1/nodes/{}", spec.node_name);
         let cm_path =
             format!("/api/v1/namespaces/{TOPOLOGY_NAMESPACE}/configmaps/{TOPOLOGY_CONFIGMAP}");
@@ -310,7 +384,7 @@ pub fn spawn_agent_rdb(spec: AgentRdbSpec, shutdown: Shutdown) -> Option<JoinHan
                     stop_rdb_node(&handle);
                     return;
                 }
-                _ = tokio::time::sleep(JOIN_POLL_INTERVAL) => {}
+                _ = tokio::time::sleep(JOIN_FAST_START) => {}
             }
         }
         tracing::info!(
@@ -324,18 +398,61 @@ pub fn spawn_agent_rdb(spec: AgentRdbSpec, shutdown: Shutdown) -> Option<JoinHan
             "agent joined distributed RDB cluster as Follower"
         );
 
+        let watch_base = format!("/api/v1/namespaces/{TOPOLOGY_NAMESPACE}/configmaps?watch=1");
         let mut last_version = 0u64;
         loop {
+            let mut rv = String::new();
             if let Ok((200, body)) = client.get_json(&cm_path).await {
+                rv = body["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
                 if let Some(topo) = parse_topology_from_configmap(&body) {
-                    if topo.version > last_version && reconcile_cluster_peers(&handle, &topo).is_ok() {
+                    if topo.version > last_version
+                        && reconcile_cluster_peers(&handle, &topo).is_ok()
+                    {
                         last_version = topo.version;
                     }
                 }
             }
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(STEADY_POLL_INTERVAL) => {}
+            if let Ok((200, node_body)) = client.get_json(&node_path).await {
+                if needs_annotation_repair(&node_body, &handle.endpoints.repl_addr) {
+                    let _ = client.patch_json(&node_path, &ready_patch).await;
+                }
+            }
+            let watch_path = if rv.is_empty() {
+                watch_base.clone()
+            } else {
+                format!("{watch_base}&resourceVersion={rv}")
+            };
+            if let Ok(mut wconn) = client.watch(&watch_path).await {
+                let heal_deadline = tokio::time::sleep(STEADY_HEAL_INTERVAL);
+                tokio::pin!(heal_deadline);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            stop_rdb_node(&handle);
+                            tracing::info!(target: "init-pro", node = %spec.node_name, node_id, "agent RDB cluster node stopped");
+                            return;
+                        }
+                        _ = &mut heal_deadline => break,
+                        line = wconn.next_line() => match line {
+                            Some(raw) => {
+                                if let Some(topo) = parse_watch_topology_event(&raw) {
+                                    if topo.version > last_version && reconcile_cluster_peers(&handle, &topo).is_ok() {
+                                        last_version = topo.version;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(JOIN_POLL_CAP) => {}
+                }
             }
         }
         stop_rdb_node(&handle);
@@ -378,7 +495,10 @@ mod tests {
     #[test]
     fn requesting_and_ready_patches_contain_expected_annotations() {
         let req = requesting_join_patch(Some(3));
-        assert_eq!(req["metadata"]["annotations"][ANN_RDB_JOIN_STATE], "requesting");
+        assert_eq!(
+            req["metadata"]["annotations"][ANN_RDB_JOIN_STATE],
+            "requesting"
+        );
         assert_eq!(req["metadata"]["annotations"][ANN_RDB_NODE_ID], "3");
 
         let rec = build_ready_record(
@@ -391,7 +511,19 @@ mod tests {
             },
         );
         let ready = ready_endpoints_patch(&rec);
-        assert_eq!(ready["metadata"]["annotations"][ANN_RDB_JOIN_STATE], "ready");
-        assert_eq!(ready["metadata"]["annotations"]["init-pro.io/rdb-repl-addr"], "127.0.0.1:37379");
+        assert_eq!(
+            ready["metadata"]["annotations"][ANN_RDB_JOIN_STATE],
+            "ready"
+        );
+        assert_eq!(
+            ready["metadata"]["annotations"]["init-pro.io/rdb-repl-addr"],
+            "127.0.0.1:37379"
+        );
+        assert!(needs_annotation_repair(
+            &json!({"metadata": {"name": "a"}}),
+            "127.0.0.1:37379"
+        ));
+        assert!(!needs_annotation_repair(&ready, "127.0.0.1:37379"));
+        assert!(needs_annotation_repair(&ready, "127.0.0.1:9999"));
     }
 }

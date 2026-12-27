@@ -10,6 +10,7 @@
 
 mod anyhome;
 mod anyhome_keeper;
+mod anyhome_keeper_fast;
 #[cfg(test)]
 mod anyhome_tests;
 mod cmd;

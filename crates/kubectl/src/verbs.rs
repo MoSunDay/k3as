@@ -322,13 +322,12 @@ pub(crate) async fn get(
     name: Option<&str>,
     output: Output,
 ) -> Result<String, String> {
-    let spec = crate::resources::resolve_resource(plural).unwrap_or(
-        crate::resources::ResourceSpec {
+    let spec =
+        crate::resources::resolve_resource(plural).unwrap_or(crate::resources::ResourceSpec {
             api_version: "init-pro.io/v1",
             plural: "agents",
             namespaced: !crate::resources::is_cluster_scoped_plural(plural),
-        },
-    );
+        });
     let _ = api_version;
     get_with_options(http, ns, spec, name, false, None, output).await
 }
@@ -393,28 +392,36 @@ pub(crate) async fn get_with_options(
     }
 }
 
-/// `kubectl apply -f FILE|-`: SSA-PATCH one or more YAML/JSON manifests
-/// (`---` multi-doc supported; `-` reads stdin).
-pub(crate) async fn apply(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
-    let raw = if file == "-" {
+pub(crate) fn read_manifest_source(file: &str) -> Result<String, String> {
+    if file == "-" {
         use std::io::Read as _;
         let mut buf = String::new();
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("cannot read stdin: {e}"))?;
-        buf
+        Ok(buf)
     } else {
-        std::fs::read_to_string(file).map_err(|e| format!("cannot read file {file:?}: {e}"))?
-    };
-    let docs = parse_manifests(&raw, file)?;
-    let mut lines = Vec::with_capacity(docs.len());
-    for obj in docs {
-        lines.push(apply_one(http, ns, &obj).await?);
+        std::fs::read_to_string(file).map_err(|e| format!("cannot read file {file:?}: {e}"))
     }
-    Ok(lines.join("\n"))
 }
 
-async fn apply_one(http: &HttpClient, ns: &str, obj: &Value) -> Result<String, String> {
+/// `kubectl apply -f FILE|-`: SSA-PATCH one or more YAML/JSON manifests
+/// (`---` multi-doc supported; `-` reads stdin).
+pub(crate) async fn apply(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
+    let raw = read_manifest_source(file)?;
+    let docs = parse_manifests(&raw, file)?;
+    crate::batch_apply::apply_docs(http, ns, docs).await
+}
+
+/// `kubectl delete -f FILE|-`: delete one or more YAML/JSON manifests
+/// (`---` multi-doc supported; `-` reads stdin).
+pub(crate) async fn delete_file(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
+    let raw = read_manifest_source(file)?;
+    let docs = parse_manifests(&raw, file)?;
+    crate::batch_apply::delete_docs(http, ns, docs).await
+}
+
+pub(crate) async fn apply_one(http: &HttpClient, ns: &str, obj: &Value) -> Result<String, String> {
     let (kind, name, _generate_name, ns_override) = manifest_target(obj)?;
     let (api_version, plural) = resolve_target(&kind)?;
     let target_ns = ns_override.unwrap_or_else(|| ns.to_string());

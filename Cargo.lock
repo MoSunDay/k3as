@@ -2649,6 +2649,7 @@ dependencies = [
 name = "kubectl"
 version = "0.3.3"
 dependencies = [
+ "common",
  "rustls",
  "rustls-pemfile",
  "serde",

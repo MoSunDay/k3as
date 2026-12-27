@@ -391,14 +391,21 @@ async fn from_shared_store_restores_persisted_state() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let raw = Arc::new(rdb::store::open(dir.to_str().unwrap()).unwrap());
-    let st1 = RdbStorage::from_shared_store(Arc::clone(&raw)).await.unwrap();
-    let k = Key::new("", "configmaps", "default", "shared-test");
-    st1.create(&k, serde_json::json!({"kind": "ConfigMap", "data": {"a": "1"}}))
+    let st1 = RdbStorage::from_shared_store(Arc::clone(&raw))
         .await
         .unwrap();
+    let k = Key::new("", "configmaps", "default", "shared-test");
+    st1.create(
+        &k,
+        serde_json::json!({"kind": "ConfigMap", "data": {"a": "1"}}),
+    )
+    .await
+    .unwrap();
     assert_eq!(st1.current_revision().await.unwrap(), 1);
     drop(st1);
-    let st2 = RdbStorage::from_shared_store(Arc::clone(&raw)).await.unwrap();
+    let st2 = RdbStorage::from_shared_store(Arc::clone(&raw))
+        .await
+        .unwrap();
     assert_eq!(st2.current_revision().await.unwrap(), 1);
     let got = st2.get(&k).await.unwrap().unwrap();
     assert_eq!(got.value["data"]["a"], "1");

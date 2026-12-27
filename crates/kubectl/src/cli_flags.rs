@@ -49,9 +49,7 @@ pub(crate) fn parse_verb_flags(
         };
         if matches!(name, "-A" | "--all-namespaces") {
             if !allow_output {
-                return Err(format!(
-                    "flag {name} is only supported by \"kubectl get\""
-                ));
+                return Err(format!("flag {name} is only supported by \"kubectl get\""));
             }
             flags.all_namespaces = true;
             idx += 1;
@@ -111,7 +109,6 @@ pub(crate) fn parse_verb_flags(
     Ok((flags, positional))
 }
 
-
 /// Reorder leading global flags (`--kubeconfig`, `--server`/`-s`, `-n`/`--namespace`,
 /// `-A`/`--all-namespaces`, `-l`/`--selector`, `-o`/`--output`) placed before the
 /// subcommand verb so standard `kubectl --kubeconfig <path> get ...` works identically
@@ -126,7 +123,15 @@ pub(crate) fn reorder_leading_global_flags(args: &[String]) -> Vec<String> {
         }
         let takes_val = matches!(
             a,
-            "--kubeconfig" | "--server" | "-s" | "-n" | "--namespace" | "-l" | "--selector" | "-o" | "--output"
+            "--kubeconfig"
+                | "--server"
+                | "-s"
+                | "-n"
+                | "--namespace"
+                | "-l"
+                | "--selector"
+                | "-o"
+                | "--output"
         );
         let inline_val = a.starts_with("--kubeconfig=")
             || a.starts_with("--server=")

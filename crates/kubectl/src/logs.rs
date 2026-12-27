@@ -63,7 +63,8 @@ pub(crate) fn parse_logs_args(args: &[String]) -> Result<LogsInvocation, String>
         };
         match name {
             "-f" | "--follow" => follow = true,
-            "--server" | "--kubeconfig" | "--namespace" | "-n" | "--container" | "-c" | "--tail" => {
+            "--server" | "--kubeconfig" | "--namespace" | "-n" | "--container" | "-c"
+            | "--tail" => {
                 let value: String = match inline {
                     Some(v) => v.to_string(),
                     None => {
@@ -314,7 +315,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     if inv.follow && inv.tail.is_some() {
         eprintln!("{TAIL_FOLLOW_WARNING}");
     }
-    let http = match crate::connect_transport_with(&inv.server, inv.server_explicit, inv.kubeconfig.as_deref()) {
+    let http = match crate::connect_transport_with(
+        &inv.server,
+        inv.server_explicit,
+        inv.kubeconfig.as_deref(),
+    ) {
         Ok(http) => http,
         Err(msg) => return crate::verb_error(msg),
     };

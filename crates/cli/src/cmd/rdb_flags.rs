@@ -9,12 +9,20 @@ use std::path::PathBuf;
 pub struct RdbFlags {
     /// Disable the embedded distributed RDB cluster node on this process.
     /// env `INIT_PRO_DISABLE_RDB`.
-    #[arg(long = "disable-rdb", env = "INIT_PRO_DISABLE_RDB", default_value_t = false)]
+    #[arg(
+        long = "disable-rdb",
+        env = "INIT_PRO_DISABLE_RDB",
+        default_value_t = false
+    )]
     pub disable_rdb: bool,
 
     /// Data directory for the embedded RDB node (defaults to `<data-dir>/rdb`).
     /// env `INIT_PRO_RDB_DATA_DIR`.
-    #[arg(long = "rdb-data-dir", env = "INIT_PRO_RDB_DATA_DIR", value_name = "DIR")]
+    #[arg(
+        long = "rdb-data-dir",
+        env = "INIT_PRO_RDB_DATA_DIR",
+        value_name = "DIR"
+    )]
     pub rdb_data_dir: Option<PathBuf>,
 
     /// Explicit numeric RDB node ID (`1` on seed server; auto-assigned monotonically
@@ -24,52 +32,96 @@ pub struct RdbFlags {
 
     /// ORkv Single-WAL replication TCP bind address (server default `127.0.0.1:17379`,
     /// agent default `<node-ip>:0`). env `INIT_PRO_RDB_REPL_BIND`.
-    #[arg(long = "rdb-repl-bind", env = "INIT_PRO_RDB_REPL_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-repl-bind",
+        env = "INIT_PRO_RDB_REPL_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_repl_bind: Option<String>,
 
     /// Embedded RDB RESP protocol bind address (server default `127.0.0.1:16379`,
     /// agent default `<node-ip>:0`). env `INIT_PRO_RDB_RESP_BIND`.
-    #[arg(long = "rdb-resp-bind", env = "INIT_PRO_RDB_RESP_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-resp-bind",
+        env = "INIT_PRO_RDB_RESP_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_resp_bind: Option<String>,
 
     /// Embedded RDB HTTP admin/health bind address (server default `127.0.0.1:18379`,
     /// agent default `<node-ip>:0`). env `INIT_PRO_RDB_HTTP_BIND`.
-    #[arg(long = "rdb-http-bind", env = "INIT_PRO_RDB_HTTP_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-http-bind",
+        env = "INIT_PRO_RDB_HTTP_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_http_bind: Option<String>,
 
     /// Embedded RDB distributed Extent Store bind address (server default
     /// `127.0.0.1:17380`, agent default `<node-ip>:0`; set `"off"` to disable).
     /// env `INIT_PRO_RDB_EXTENT_BIND`.
-    #[arg(long = "rdb-extent-bind", env = "INIT_PRO_RDB_EXTENT_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-extent-bind",
+        env = "INIT_PRO_RDB_EXTENT_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_extent_bind: Option<String>,
 
     /// Optional MySQL wire SQL front bind address. env `INIT_PRO_RDB_MYSQL_BIND`.
-    #[arg(long = "rdb-mysql-bind", env = "INIT_PRO_RDB_MYSQL_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-mysql-bind",
+        env = "INIT_PRO_RDB_MYSQL_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_mysql_bind: Option<String>,
 
     /// Optional PostgreSQL v3 wire (`PGWire`) front bind address. env `INIT_PRO_RDB_PG_BIND`.
-    #[arg(long = "rdb-pg-bind", env = "INIT_PRO_RDB_PG_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-pg-bind",
+        env = "INIT_PRO_RDB_PG_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_pg_bind: Option<String>,
 
     /// Optional libSQL/Turso Hrana HTTP SQL front bind address. env `INIT_PRO_RDB_HRANA_BIND`.
-    #[arg(long = "rdb-hrana-bind", env = "INIT_PRO_RDB_HRANA_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-hrana-bind",
+        env = "INIT_PRO_RDB_HRANA_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_hrana_bind: Option<String>,
 
     /// Optional S3-compatible HTTP object front bind address (backed by ExtentRuntime
     /// when extent is enabled). env `INIT_PRO_RDB_S3_BIND`.
-    #[arg(long = "rdb-s3-bind", env = "INIT_PRO_RDB_S3_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-s3-bind",
+        env = "INIT_PRO_RDB_S3_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_s3_bind: Option<String>,
 
     /// Optional Kafka wire front bind address. env `INIT_PRO_RDB_KAFKA_BIND`.
-    #[arg(long = "rdb-kafka-bind", env = "INIT_PRO_RDB_KAFKA_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-kafka-bind",
+        env = "INIT_PRO_RDB_KAFKA_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_kafka_bind: Option<String>,
 
     /// Optional AMQP 0-9-1 front bind address. env `INIT_PRO_RDB_AMQP_BIND`.
-    #[arg(long = "rdb-amqp-bind", env = "INIT_PRO_RDB_AMQP_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-amqp-bind",
+        env = "INIT_PRO_RDB_AMQP_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_amqp_bind: Option<String>,
 
     /// Optional Elasticsearch-compatible HTTP front bind address. env `INIT_PRO_RDB_ES_BIND`.
-    #[arg(long = "rdb-es-bind", env = "INIT_PRO_RDB_ES_BIND", value_name = "ADDR")]
+    #[arg(
+        long = "rdb-es-bind",
+        env = "INIT_PRO_RDB_ES_BIND",
+        value_name = "ADDR"
+    )]
     pub rdb_es_bind: Option<String>,
 
     /// Replication durability mode (`semi_sync_quorum_mem` | `sync_quorum_disk` |
@@ -155,7 +207,9 @@ pub fn has_explicit_rdb_config(f: &RdbFlags) -> bool {
 /// Interpret `"off"` / `"none"` / `""` as disabled for optional bind strings.
 pub fn normalize_bind_opt(raw: Option<&str>, default_val: &str) -> String {
     match raw.map(str::trim) {
-        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => {
+        Some(v)
+            if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") =>
+        {
             String::new()
         }
         Some(v) => v.to_string(),

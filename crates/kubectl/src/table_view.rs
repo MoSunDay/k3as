@@ -365,13 +365,22 @@ mod tests {
             }
         });
         let ntable = render_resource_table("nodes", &[node], false, true, 1798329660);
-        assert!(ntable.contains("node03") && ntable.contains("Ready") && ntable.contains("control-plane") && ntable.contains("192.0.2.10"));
+        assert!(
+            ntable.contains("node03")
+                && ntable.contains("Ready")
+                && ntable.contains("control-plane")
+                && ntable.contains("192.0.2.10")
+        );
 
         let svc = json!({
             "metadata": {"name": "web"},
             "spec": {"type": "NodePort", "clusterIP": "10.43.0.10", "ports": [{"port": 80, "nodePort": 30080, "protocol": "TCP"}]}
         });
         let stable = render_resource_table("services", &[svc], false, false, 1798329660);
-        assert!(stable.contains("NodePort") && stable.contains("10.43.0.10") && stable.contains("80:30080/TCP"));
+        assert!(
+            stable.contains("NodePort")
+                && stable.contains("10.43.0.10")
+                && stable.contains("80:30080/TCP")
+        );
     }
 }

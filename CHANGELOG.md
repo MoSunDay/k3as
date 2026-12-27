@@ -7,6 +7,24 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## 2026-12-27 — Bug 深度修复、4 项 20x+ 功能无损提效与 E2E 全景补齐 (2570/0; clippy 0w; fmt 0d; e2e-coverage 50/352; rdb-cluster-e2e R1..R10; perf-and-cli-e2e P1..P5; Q70)
+
+**Goal:** 清零 TLS kubeconfig / CLI / RDB 退群 / HTTP Admin / Follower MVCC / `e2e-coverage` 全部真实缺陷，交付 4 项经实测验证的 `>= 20x` 功能无损提效，并将分布式 RDB 与性能/CLI 回归套件完整接入 `all-gates.sh` 电池。
+
+- **Bug 修复与安全加固 (`06-1`..`06-3` & E2E 捕获)**：
+  - `kubectl` 与 `rdb` CLI 双向支持 `certificate-authority` 文件路径与内联 `certificate-authority-data` Base64 PEM；修复 `crates/cli/src/runtime_server.rs` `--write-kubeconfig` 错写 `ca.crt` 为实际 `server-ca.crt`。
+  - 新增 `crates/kubectl/src/describe_core.rs` 支持 Node/Pod/Deployment/Service/ConfigMap/Secret 结构化 `describe`（Secret 明文与密文均脱敏为字节数）及 `kubectl delete -f <file|->`。
+  - 修复 RDB 节点退群：`rdb_keeper` 保留单调 `node_id` 并标记 `departed`，`reconcile.rs` 标记离群 Extent 不健康并在缩容回单节点时重新晋升避免 `SemiSyncQuorumMem` 写僵死，`rdb_agent` 自动自愈缺失/漂移注解。
+  - 修复 `rdb-cluster/src/http_admin.rs` `/admin/k3as/topology` 强制 Bearer 鉴权（匿名 `401`）、循环读头（64 KiB 上限）、HTTP/1.1 Keep-Alive 与 Chunked 响应解码；全工作区 22 个 crate 完成 `cargo fmt --check` 0 diff。
+  - 修复 `rdb-cluster/src/catalog_sync.rs`：非 DDL tick 始终以 O(1) `rdb::sql::tx::floor::recover` 推进 Follower `sql_ts`，杜绝 DDL 后紧跟 DML 时的 MVCC 陈旧读。
+- **4 项 `>= 20x` 功能无损提效 (`07-1`..`07-4`)**：
+  - `anyhome_keeper_fast.rs`：Watch 事件驱动 + `group_revision` 门控 + 增量目录同步，500 对象 x10 beats **`67.8x`**（`115.65ms -> 1.71ms`），Watch 响应 **`6.21ms`** vs 5s 轮询（真机 E2E `36ms` = **`138.9x`**）。
+  - `rdb_keeper.rs` + `rdb_agent.rs`：双侧 `?watch=1` 流式收敛，3 节点分配 **`149.7x`**（`6.68ms` vs 1s 轮询，真进程 3 节点收敛 `404ms`–`445ms`）。
+  - `kubectl/src/batch_apply.rs`：依赖有序 + 32 路并发管线，64 文档 WriteGroup `apply/delete -f` 实测 **`20.5x`**（`721.38ms -> 35.22ms`），输出逐行字节一致。
+  - `rdb-cluster/src/catalog_sync.rs` + `http_admin.rs`：FNV-1a 指纹门控 Follower 目录同步 **`30.3x`**（`226.78ms -> 7.48ms`）+ Keep-Alive x64 管线 **`2.9x`**。
+- **E2E 补齐与 `e2e-coverage` 闭环 (`08-1`..`08-3`)**：
+  - 扩充 `scripts/rdb-cluster-e2e.sh` 覆盖 `R1..R10`（复用 0-class `scripts/lib/rdb-e2e-probes.py`）；新增 `scripts/perf-and-cli-e2e.sh` 覆盖 `P1..P5`；双套件注册至 `scripts/all-gates.sh` `BATTERY`（26 套件）与 `e2e/cases.d/l2-storage.toml`，`scripts/e2e-coverage.sh` 50 suites / 352 cases / 0 failed 全绿。
+
 ## 2026-12-27 — 依赖全面升级、Server NFS (MirrorFS 39x) 重构、CLI 全面修复与全节点分布式 RDB (ORkv) 集群接入 (2559/0; clippy 0w; golden 74/0; parity 38/38; multicall 19/19; rdb-cluster-e2e R1..R6; Q69)
 
 **Goal:** 升级全部上游优化依赖（`orkv`、`rdb`、`nfsserve`、`openrusty`、`flannel-rust`、`opencoder`、`orlm`、`arust-workflow`），保留并加速 Server 嵌入式 NFS (`anyhome`)，系统性修复 `init-pro`/`kubectl`/`k3as` CLI，并接入最新版纯 Rust ORkv 分布式 `rdb`，让每个集群节点（`server` + `agent`）都自动参团提供分布式多模数据库存储能力。

@@ -127,7 +127,9 @@ fn completion_events(obj: &Value) -> Result<Vec<LlmEvent>, String> {
 /// were fully buffered by the broker, so this is a pure decode).
 fn sse_events(text: &str) -> Result<Vec<LlmEvent>, String> {
     let mut decoder = SseDecoder::new();
-    decoder.push(text.as_bytes()).map_err(|e| format!("sse decode: {e}"))?;
+    decoder
+        .push(text.as_bytes())
+        .map_err(|e| format!("sse decode: {e}"))?;
     let mut frames = decoder.drain();
     frames.extend(decoder.flush_remaining());
     let mut events = Vec::new();

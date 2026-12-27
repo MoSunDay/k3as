@@ -155,9 +155,12 @@ async fn three_node_dynamic_join_replicates_resp_and_serves_http_admin() {
     assert_eq!(out3.extent_peers_upserted, 2);
 
     // 4. Write via RESP on Leader and verify Single-WAL replication onto BOTH Followers!
-    let set_reply =
-        resp_auth_and_cmd(&n1.endpoints.resp_addr, "", &["SET", "k3as:dist:key", "hello-orkv"])
-            .await;
+    let set_reply = resp_auth_and_cmd(
+        &n1.endpoints.resp_addr,
+        "",
+        &["SET", "k3as:dist:key", "hello-orkv"],
+    )
+    .await;
     assert!(
         set_reply.starts_with("+OK"),
         "expected +OK from leader SET, got: {set_reply:?}"
@@ -205,5 +208,197 @@ async fn three_node_dynamic_join_replicates_resp_and_serves_http_admin() {
     shutdown.trigger();
     stop_rdb_node(&n3);
     stop_rdb_node(&n2);
+    stop_rdb_node(&n1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn departure_shrink_never_stalls_writes_and_rejoin_recovers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shutdown = Shutdown::new();
+
+    let n1 = start_rdb_node(
+        RdbNodeConfig {
+            data_dir: tmp.path().join("n1"),
+            node_id: 1,
+            node_name: "srv-1".into(),
+            initial_leader_id: Some(1),
+            repl_bind: "127.0.0.1:0".into(),
+            resp_bind: "127.0.0.1:0".into(),
+            http_bind: "127.0.0.1:0".into(),
+            extent_bind: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        shutdown.clone(),
+    )
+    .await
+    .expect("start n1");
+
+    let n1_peer = format!("1@{}|{}", n1.endpoints.repl_addr, n1.endpoints.resp_addr);
+    let n2 = start_rdb_node(
+        RdbNodeConfig {
+            data_dir: tmp.path().join("n2"),
+            node_id: 2,
+            node_name: "ag-1".into(),
+            initial_leader_id: Some(1),
+            repl_bind: "127.0.0.1:0".into(),
+            resp_bind: "127.0.0.1:0".into(),
+            http_bind: "127.0.0.1:0".into(),
+            extent_bind: "127.0.0.1:0".into(),
+            read_preference: "follower_ok".into(),
+            peers: vec![n1_peer.clone()],
+            ..Default::default()
+        },
+        shutdown.clone(),
+    )
+    .await
+    .expect("start n2");
+
+    // Promote to 2-node cluster and verify replication.
+    let mut topo = build_initial_topology(1, "srv-1", &n1.endpoints);
+    topo.version = 2;
+    topo.nodes.push(RdbNodeRecord {
+        node_id: 2,
+        node_name: "ag-1".into(),
+        role: "follower".into(),
+        state: JOIN_STATE_READY.into(),
+        repl_addr: n2.endpoints.repl_addr.clone(),
+        resp_addr: n2.endpoints.resp_addr.clone(),
+        http_addr: n2.endpoints.http_addr.clone(),
+        extent_addr: n2.endpoints.extent_addr.clone(),
+        updated_unix: 1,
+        ..Default::default()
+    });
+    assert!(
+        reconcile_cluster_peers(&n1, &topo)
+            .expect("promote 2")
+            .promoted
+    );
+    assert!(
+        resp_auth_and_cmd(&n1.endpoints.resp_addr, "", &["SET", "k:dep", "v1"])
+            .await
+            .starts_with("+OK")
+    );
+
+    // Simulate node 2 departure: stop n2, mark departed in topology, reconcile n1.
+    stop_rdb_node(&n2);
+    topo.version = 3;
+    topo.nodes[1].state = "departed".into();
+    let shrink = reconcile_cluster_peers(&n1, &topo).expect("shrink to 1");
+    assert!(
+        shrink.promoted,
+        "Leader must reconfigure when shrinking to 1 node"
+    );
+    assert_eq!(shrink.active_peers, 1);
+
+    // Leader writes must STILL commit immediately without stalling SemiSyncQuorumMem!
+    let rep = resp_auth_and_cmd(&n1.endpoints.resp_addr, "", &["SET", "k:dep", "v2-solo"]).await;
+    assert!(
+        rep.starts_with("+OK"),
+        "write after departure stalled/failed: {rep:?}"
+    );
+
+    // Extent placement marks node 2 unhealthy.
+    let rt = n1.extent_rt.as_ref().expect("extent_rt");
+    let nodes = rdb::extent::placement::list_storage_nodes(&rt.placement);
+    assert!(nodes.iter().any(|n| n.node_id == 2 && !n.healthy));
+
+    // Rejoin node 2 with same node_id=2 and verify replication resumes!
+    let n2_rejoin = start_rdb_node(
+        RdbNodeConfig {
+            data_dir: tmp.path().join("n2-rejoin"),
+            node_id: 2,
+            node_name: "ag-1".into(),
+            initial_leader_id: Some(1),
+            repl_bind: "127.0.0.1:0".into(),
+            resp_bind: "127.0.0.1:0".into(),
+            http_bind: "127.0.0.1:0".into(),
+            extent_bind: "127.0.0.1:0".into(),
+            read_preference: "follower_ok".into(),
+            peers: vec![n1_peer],
+            ..Default::default()
+        },
+        shutdown.clone(),
+    )
+    .await
+    .expect("rejoin n2");
+    topo.version = 4;
+    topo.nodes[1].state = JOIN_STATE_READY.into();
+    topo.nodes[1].repl_addr = n2_rejoin.endpoints.repl_addr.clone();
+    topo.nodes[1].resp_addr = n2_rejoin.endpoints.resp_addr.clone();
+    topo.nodes[1].extent_addr = n2_rejoin.endpoints.extent_addr.clone();
+    assert!(
+        reconcile_cluster_peers(&n1, &topo)
+            .expect("rejoin")
+            .promoted
+    );
+    assert!(resp_auth_and_cmd(
+        &n1.endpoints.resp_addr,
+        "",
+        &["SET", "k:rejoin", "back-online"]
+    )
+    .await
+    .starts_with("+OK"));
+
+    let mut got = String::new();
+    for _ in 0..40 {
+        got = resp_auth_and_cmd(&n2_rejoin.endpoints.resp_addr, "", &["GET", "k:rejoin"]).await;
+        if got.contains("back-online") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        got.contains("back-online"),
+        "rejoined follower missed write: {got:?}"
+    );
+
+    shutdown.trigger();
+    stop_rdb_node(&n2_rejoin);
+    stop_rdb_node(&n1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_admin_enforces_topology_auth_and_supports_keepalive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shutdown = Shutdown::new();
+    let tok = format!("tok-{}", std::process::id());
+    let n1 = start_rdb_node(
+        RdbNodeConfig {
+            data_dir: tmp.path().join("auth-n1"),
+            node_id: 1,
+            node_name: "auth-srv".into(),
+            initial_leader_id: Some(1),
+            repl_bind: "127.0.0.1:0".into(),
+            resp_bind: "127.0.0.1:0".into(),
+            http_bind: "127.0.0.1:0".into(),
+            admin_token: tok.clone(),
+            ..Default::default()
+        },
+        shutdown.clone(),
+    )
+    .await
+    .expect("start auth node");
+
+    // Anonymous /admin/k3as/topology MUST fail with 401 when admin_token is set.
+    let (unauth_code, _) =
+        rdb_cluster::http_get_json(&n1.endpoints.http_addr, "/admin/k3as/topology", None)
+            .await
+            .expect("unauth request");
+    assert_eq!(unauth_code, 401);
+
+    // Authenticated Keep-Alive batch executes 3 requests over 1 TCP connection.
+    let batch = rdb_cluster::http_get_batch_keepalive(
+        &n1.endpoints.http_addr,
+        &["/healthz", "/readyz", "/admin/k3as/topology"],
+        Some(&tok),
+    )
+    .await
+    .expect("keepalive batch");
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0].0, 200);
+    assert_eq!(batch[1].0, 200);
+    assert_eq!(batch[2].0, 200);
+
+    shutdown.trigger();
     stop_rdb_node(&n1);
 }

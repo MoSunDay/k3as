@@ -14,8 +14,10 @@
 
 #![forbid(unsafe_code)]
 
+mod batch_apply;
 mod cli_flags;
 mod describe;
+mod describe_core;
 mod discovery;
 #[cfg(test)]
 mod discovery_tests;
@@ -36,9 +38,9 @@ mod logs;
 mod logs_tests;
 mod resources;
 mod rollout;
-mod table_view;
 #[cfg(test)]
 mod rollout_poll_tests;
+mod table_view;
 mod verbs;
 #[cfg(test)]
 mod verbs_tests;
@@ -48,11 +50,11 @@ mod verbs_wire_tests;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use cli_flags::parse_verb_flags;
 use discovery::{api_resources, api_versions};
 use http::HttpClient;
 use rollout::{rollout_status, Outcome};
-use cli_flags::parse_verb_flags;
-use verbs::{apply, delete, get_with_options};
+use verbs::{apply, delete, delete_file, get_with_options};
 
 /// Default apiserver address (server default bind is 127.0.0.1:6443).
 pub(crate) const DEFAULT_SERVER: &str = "http://127.0.0.1:6443";
@@ -154,7 +156,11 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let http = match connect_transport_with(&config.server, config.server_explicit, config.kubeconfig.as_deref()) {
+    let http = match connect_transport_with(
+        &config.server,
+        config.server_explicit,
+        config.kubeconfig.as_deref(),
+    ) {
         Ok(h) => h,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -288,7 +294,11 @@ fn run_apply(args: &[String]) -> ExitCode {
             },
             Err(msg) => return verb_error(msg),
         };
-    let http = match connect_transport_with(&flags.server, flags.server_explicit, flags.kubeconfig.as_deref()) {
+    let http = match connect_transport_with(
+        &flags.server,
+        flags.server_explicit,
+        flags.kubeconfig.as_deref(),
+    ) {
         Ok(h) => h,
         Err(msg) => return verb_error(msg),
     };
@@ -305,20 +315,17 @@ fn run_apply(args: &[String]) -> ExitCode {
     }
 }
 
-/// `kubectl delete (TYPE/NAME | TYPE NAME)`.
+/// `kubectl delete (TYPE/NAME | TYPE NAME | -f FILE|-)`.
 fn run_delete(args: &[String]) -> ExitCode {
-    let (flags, spec, name) =
-        match parse_verb_flags(args, false, false).and_then(|(flags, positional)| {
-            let (target, name) = resolve_positionals(&positional, true)?;
-            Ok((flags, target, name))
-        }) {
-            Ok(v) => v,
-            Err(msg) => return verb_error(msg),
-        };
-    let Some(name) = name else {
-        return verb_error("resource must be specified as TYPE/NAME or TYPE NAME".to_string());
+    let (flags, positional) = match parse_verb_flags(args, false, true) {
+        Ok(v) => v,
+        Err(msg) => return verb_error(msg),
     };
-    let http = match connect_transport_with(&flags.server, flags.server_explicit, flags.kubeconfig.as_deref()) {
+    let http = match connect_transport_with(
+        &flags.server,
+        flags.server_explicit,
+        flags.kubeconfig.as_deref(),
+    ) {
         Ok(h) => h,
         Err(msg) => return verb_error(msg),
     };
@@ -326,7 +333,35 @@ fn run_delete(args: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(msg) => return verb_error(msg),
     };
-    match rt.block_on(delete(&http, &flags.namespace, spec.api_version, spec.plural, &name)) {
+    if let Some(file) = flags.file.as_deref() {
+        if !positional.is_empty() {
+            return verb_error(format!(
+                "unexpected extra arguments with -f: {}",
+                positional.join(" ")
+            ));
+        }
+        return match rt.block_on(delete_file(&http, &flags.namespace, file)) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(msg) => verb_error(msg),
+        };
+    }
+    let (spec, name) = match resolve_positionals(&positional, true) {
+        Ok((s, Some(n))) => (s, n),
+        Ok((_, None)) => {
+            return verb_error("resource must be specified as TYPE/NAME or TYPE NAME".to_string())
+        }
+        Err(msg) => return verb_error(msg),
+    };
+    match rt.block_on(delete(
+        &http,
+        &flags.namespace,
+        spec.api_version,
+        spec.plural,
+        &name,
+    )) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -348,7 +383,11 @@ fn run_describe(args: &[String]) -> ExitCode {
     let Some(name) = name else {
         return verb_error("resource must be specified as TYPE/NAME or TYPE NAME".to_string());
     };
-    let http = match connect_transport_with(&flags.server, flags.server_explicit, flags.kubeconfig.as_deref()) {
+    let http = match connect_transport_with(
+        &flags.server,
+        flags.server_explicit,
+        flags.kubeconfig.as_deref(),
+    ) {
         Ok(h) => h,
         Err(msg) => return verb_error(msg),
     };
@@ -385,7 +424,11 @@ fn run_discovery(args: &[String], verb: &str) -> ExitCode {
         }
         Err(msg) => return verb_error(msg),
     };
-    let http = match connect_transport_with(&flags.server, flags.server_explicit, flags.kubeconfig.as_deref()) {
+    let http = match connect_transport_with(
+        &flags.server,
+        flags.server_explicit,
+        flags.kubeconfig.as_deref(),
+    ) {
         Ok(h) => h,
         Err(msg) => return verb_error(msg),
     };

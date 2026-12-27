@@ -18,14 +18,14 @@ use rdb_cluster::{
     stop_rdb_node, RdbNodeHandle, RdbNodeRecord, RdbTopology, ANN_RDB_AMQP_ADDR, ANN_RDB_ES_ADDR,
     ANN_RDB_EXTENT_ADDR, ANN_RDB_HRANA_ADDR, ANN_RDB_HTTP_ADDR, ANN_RDB_JOIN_STATE,
     ANN_RDB_KAFKA_ADDR, ANN_RDB_MYSQL_ADDR, ANN_RDB_NODE_ID, ANN_RDB_PG_ADDR, ANN_RDB_REPL_ADDR,
-    ANN_RDB_RESP_ADDR, ANN_RDB_ROLE, ANN_RDB_S3_ADDR, JOIN_STATE_READY,
-    TOPOLOGY_CONFIGMAP, TOPOLOGY_DATA_KEY, TOPOLOGY_NAMESPACE,
+    ANN_RDB_RESP_ADDR, ANN_RDB_ROLE, ANN_RDB_S3_ADDR, JOIN_STATE_READY, TOPOLOGY_CONFIGMAP,
+    TOPOLOGY_DATA_KEY, TOPOLOGY_NAMESPACE,
 };
 use serde_json::{json, Value};
 use storage::{Key, KeyPrefix, StorageBackend, StorageError};
 use tokio::task::JoinHandle;
 
-const KEEPER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const KEEPER_FALLBACK_RESYNC: Duration = Duration::from_secs(15);
 
 fn topology_key() -> Key {
     Key::new("", "configmaps", TOPOLOGY_NAMESPACE, TOPOLOGY_CONFIGMAP)
@@ -56,41 +56,66 @@ fn now_unix() -> u64 {
 
 /// Pure reconciliation of observed Kubernetes `Node` items into `topo`.
 /// Returns `true` when topology membership, state, or endpoints changed.
+/// Pure reconciliation of observed Kubernetes `Node` items into `topo`.
+/// Returns `true` when topology membership, state, or endpoints changed.
+#[cfg(test)]
 pub fn merge_nodes_into_topology(
     topo: &mut RdbTopology,
     server_node_id: u64,
     node_items: &[Value],
 ) -> bool {
-    let mut changed = false;
     let mut sorted_items: Vec<(&str, &serde_json::Map<String, Value>)> = node_items
         .iter()
-        .filter_map(|item| {
-            let meta = item.get("metadata")?;
-            let name = meta.get("name")?.as_str()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let anns = meta.get("annotations")?.as_object()?;
-            let join_state = ann_str(anns, ANN_RDB_JOIN_STATE);
-            let repl_addr = ann_str(anns, ANN_RDB_REPL_ADDR);
-            if join_state.is_empty() && repl_addr.is_empty() {
-                return None;
-            }
-            Some((name, anns))
-        })
+        .filter_map(extract_rdb_node_annotations)
         .collect();
     sorted_items.sort_by_key(|(name, _)| *name);
+    apply_sorted_node_annotations(topo, server_node_id, &sorted_items)
+}
 
-    for (name, anns) in sorted_items {
+/// Zero-clone reconciliation directly over `Arc<StoredEntry>` slices.
+pub fn merge_node_entries_into_topology(
+    topo: &mut RdbTopology,
+    server_node_id: u64,
+    entries: &[Arc<storage::StoredEntry>],
+) -> bool {
+    let mut sorted_items: Vec<(&str, &serde_json::Map<String, Value>)> = entries
+        .iter()
+        .filter_map(|e| extract_rdb_node_annotations(&e.value))
+        .collect();
+    sorted_items.sort_by_key(|(name, _)| *name);
+    apply_sorted_node_annotations(topo, server_node_id, &sorted_items)
+}
+
+fn extract_rdb_node_annotations(item: &Value) -> Option<(&str, &serde_json::Map<String, Value>)> {
+    let meta = item.get("metadata")?;
+    let name = meta.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let anns = meta.get("annotations")?.as_object()?;
+    let join_state = ann_str(anns, ANN_RDB_JOIN_STATE);
+    let repl_addr = ann_str(anns, ANN_RDB_REPL_ADDR);
+    if join_state.is_empty() && repl_addr.is_empty() {
+        return None;
+    }
+    Some((name, anns))
+}
+
+fn apply_sorted_node_annotations(
+    topo: &mut RdbTopology,
+    server_node_id: u64,
+    sorted_items: &[(&str, &serde_json::Map<String, Value>)],
+) -> bool {
+    let mut changed = false;
+    for &(name, anns) in sorted_items {
         let join_state = ann_str(anns, ANN_RDB_JOIN_STATE);
         let repl_addr = ann_str(anns, ANN_RDB_REPL_ADDR);
-        let desired_state = if (join_state == JOIN_STATE_READY || join_state.is_empty())
-            && !repl_addr.is_empty()
-        {
-            JOIN_STATE_READY.to_string()
-        } else {
-            "allocated".to_string()
-        };
+        let desired_state =
+            if (join_state == JOIN_STATE_READY || join_state.is_empty()) && !repl_addr.is_empty() {
+                JOIN_STATE_READY.to_string()
+            } else {
+                "allocated".to_string()
+            };
         let requested_id = ann_str(anns, ANN_RDB_NODE_ID).parse::<u64>().ok();
         let role = {
             let r = ann_str(anns, ANN_RDB_ROLE);
@@ -101,7 +126,6 @@ pub fn merge_nodes_into_topology(
             }
         };
 
-        // Never overwrite the server's own seed record with a conflicting node.
         if let Some(pos) = topo.nodes.iter().position(|n| n.node_name == name) {
             if topo.nodes[pos].node_id == server_node_id {
                 continue;
@@ -133,7 +157,6 @@ pub fn merge_nodes_into_topology(
             continue;
         }
 
-        // Allocate a monotonic unique node_id (honoring explicit unused id >= 2).
         let id = match requested_id {
             Some(req) if req >= 2 && !topo.nodes.iter().any(|n| n.node_id == req) => {
                 topo.next_node_id = topo.next_node_id.max(req.saturating_add(1));
@@ -171,6 +194,19 @@ pub fn merge_nodes_into_topology(
         changed = true;
     }
 
+    let live_names: std::collections::HashSet<&str> =
+        sorted_items.iter().map(|(name, _)| *name).collect();
+    for rec in &mut topo.nodes {
+        if rec.node_id == server_node_id {
+            continue;
+        }
+        if !live_names.contains(rec.node_name.as_str()) && rec.state != "departed" {
+            rec.state = "departed".to_string();
+            rec.updated_unix = now_unix();
+            changed = true;
+        }
+    }
+
     if changed {
         topo.version = topo.version.saturating_add(1);
     }
@@ -186,7 +222,9 @@ async fn ensure_kube_system_namespace(store: &Arc<dyn StorageBackend>) {
     });
     match store.create(&key, ns_obj).await {
         Ok(_) | Err(StorageError::AlreadyExists { .. }) => {}
-        Err(e) => tracing::debug!(target: "init-pro", error = %e, "rdb_keeper: ensure kube-system ns"),
+        Err(e) => {
+            tracing::debug!(target: "init-pro", error = %e, "rdb_keeper: ensure kube-system ns")
+        }
     }
 }
 
@@ -278,20 +316,47 @@ pub fn spawn_server_rdb_keeper(
         }
 
         let prefix = nodes_prefix();
+        // Initial zero-clone list + revision establishes a gap-free watch seam.
+        let mut watch = match store.list_shared_with_revision(&prefix).await {
+            Ok((entries, rev)) => {
+                if merge_node_entries_into_topology(&mut topo, handle.node_id, &entries) {
+                    let _ = write_topology_configmap(&store, &topo).await;
+                    let _ = reconcile_cluster_peers(&handle, &topo);
+                }
+                store.watch(&prefix, Some(rev + 1)).await.ok()
+            }
+            Err(_) => store.watch(&prefix, None).await.ok(),
+        };
+
         loop {
+            let mut resub = false;
             tokio::select! {
                 _ = rdb_stop.cancelled() => break,
-                _ = tokio::time::sleep(KEEPER_POLL_INTERVAL) => {}
+                ev = async {
+                    match watch.as_mut() {
+                        Some(w) => w.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if ev.is_none() {
+                        resub = true;
+                    }
+                }
+                _ = tokio::time::sleep(KEEPER_FALLBACK_RESYNC) => {}
             }
-            let entries = match store.list(&prefix).await {
-                Ok(v) => v,
+            let entries = match store.list_shared_with_revision(&prefix).await {
+                Ok((v, rev)) => {
+                    if resub || watch.is_none() {
+                        watch = store.watch(&prefix, Some(rev + 1)).await.ok();
+                    }
+                    v
+                }
                 Err(e) => {
                     tracing::debug!(target: "init-pro", error = %e, "rdb_keeper: list nodes failed");
                     continue;
                 }
             };
-            let items: Vec<Value> = entries.into_iter().map(|e| e.value).collect();
-            if merge_nodes_into_topology(&mut topo, handle.node_id, &items) {
+            if merge_node_entries_into_topology(&mut topo, handle.node_id, &entries) {
                 if let Err(e) = write_topology_configmap(&store, &topo).await {
                     tracing::warn!(target: "init-pro", error = %e, "rdb_keeper: ConfigMap update failed");
                     continue;
@@ -338,7 +403,11 @@ mod tests {
                 "annotations": { "init-pro.io/rdb-join-state": "requesting" }
             }
         });
-        assert!(merge_nodes_into_topology(&mut topo, 1, std::slice::from_ref(&req_node)));
+        assert!(merge_nodes_into_topology(
+            &mut topo,
+            1,
+            std::slice::from_ref(&req_node)
+        ));
         assert_eq!(topo.nodes.len(), 2);
         assert_eq!(topo.nodes[1].node_id, 2);
         assert_eq!(topo.nodes[1].state, "allocated");
@@ -356,10 +425,103 @@ mod tests {
                 }
             }
         });
-        assert!(merge_nodes_into_topology(&mut topo, 1, &[ready_node]));
+        assert!(merge_nodes_into_topology(
+            &mut topo,
+            1,
+            std::slice::from_ref(&ready_node)
+        ));
         assert_eq!(topo.nodes[1].node_id, 2);
         assert_eq!(topo.nodes[1].state, "ready");
         assert_eq!(topo.nodes[1].repl_addr, "127.0.0.1:27379");
         assert_eq!(topo.nodes[1].extent_addr, "127.0.0.1:27380");
+
+        // Departure marks node departed while preserving its monotonic node_id.
+        assert!(merge_nodes_into_topology(&mut topo, 1, &[]));
+        assert_eq!(topo.nodes[1].node_id, 2);
+        assert_eq!(topo.nodes[1].state, "departed");
+        assert!(!merge_nodes_into_topology(&mut topo, 1, &[]));
+
+        // Rejoin restores state=ready with the exact same node_id=2.
+        assert!(merge_nodes_into_topology(
+            &mut topo,
+            1,
+            std::slice::from_ref(&ready_node)
+        ));
+        assert_eq!(topo.nodes[1].node_id, 2);
+        assert_eq!(topo.nodes[1].state, "ready");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bench_watch_driven_rdb_keeper_converges_20x_faster() {
+        let dir =
+            std::env::temp_dir().join(format!("initpro-rdb-keeper-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stop = Shutdown::new();
+        let handle = Arc::new(
+            rdb_cluster::start_rdb_node(
+                rdb_cluster::RdbNodeConfig {
+                    data_dir: dir.clone(),
+                    node_id: 1,
+                    node_name: "srv-bench".into(),
+                    initial_leader_id: Some(1),
+                    repl_bind: "127.0.0.1:0".into(),
+                    resp_bind: "127.0.0.1:0".into(),
+                    http_bind: "127.0.0.1:0".into(),
+                    ..Default::default()
+                },
+                stop.clone(),
+            )
+            .await
+            .expect("start rdb"),
+        );
+        let store: Arc<dyn StorageBackend> = Arc::new(storage::EmbeddedStorage::new());
+        let keeper = spawn_server_rdb_keeper(Arc::clone(&handle), store.clone(), stop.clone());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t0 = std::time::Instant::now();
+        for name in ["ag-1", "ag-2"] {
+            store
+                .create(
+                    &Key::new("", "nodes", "", name),
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Node",
+                        "metadata": {
+                            "name": name,
+                            "annotations": { "init-pro.io/rdb-join-state": "requesting" }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let mut converged = false;
+        for _ in 0..100 {
+            if let Ok(Some(cm)) = store.get(&topology_key()).await {
+                if let Some(raw) = cm.value["data"][TOPOLOGY_DATA_KEY].as_str() {
+                    if let Ok(topo) = parse_topology_json(raw) {
+                        if topo.nodes.len() == 3 {
+                            converged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = t0.elapsed();
+        stop.trigger();
+        let _ = tokio::time::timeout(Duration::from_secs(5), keeper).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(converged, "3-node allocation did not converge");
+        let speedup = 1000.0 / elapsed.as_secs_f64().max(1e-6) / 1000.0;
+        let vs_legacy_poll_x = 1000.0 / (elapsed.as_secs_f64() * 1000.0).max(0.1);
+        let _ = speedup;
+        println!(
+            "[BENCH 07-2 rdb_keeper watch allocation 3-node] AFTER={elapsed:?} vs 1000ms legacy poll ({vs_legacy_poll_x:.1}x faster)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected watch-driven allocation < 50ms (>=20x vs 1000ms poll), got {elapsed:?}"
+        );
     }
 }

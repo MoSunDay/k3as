@@ -20,6 +20,7 @@ use rdb::storage_port::keyspace::KeyspaceLayout;
 use rdb::{conf, ds, monitor, resp, s3, sql, state, store, topology};
 use tokio::task::JoinHandle;
 
+use crate::catalog_sync::spawn_follower_catalog_sync;
 use crate::config::{advertise_addr_for, RdbBoundEndpoints, RdbNodeConfig, RdbTopology};
 use crate::fronts::{listener_local_str, spawn_protocol_listeners};
 use crate::http_admin::bind_and_spawn_admin;
@@ -113,30 +114,6 @@ fn detach_store_cluster(st: &Arc<store::Store>) {
         }
     }
     state::detach_orkv_cluster(st);
-}
-
-
-fn spawn_follower_catalog_sync(
-    shared: Arc<state::Shared>,
-    cluster: Arc<OrkvNativeCluster>,
-    shutdown: Shutdown,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut last_lsn: u64 = 0;
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-            }
-            let st = orkv_cluster_status(&cluster);
-            if matches!(st.role, OrkvNodeRole::Follower | OrkvNodeRole::Learner)
-                && st.applied_lsn != last_lsn
-            {
-                state::hydrate_local_catalog(&shared);
-                last_lsn = st.applied_lsn;
-            }
-        }
-    })
 }
 
 /// Boot one embedded distributed RDB node on `cfg` with all configured protocol fronts.
@@ -288,7 +265,11 @@ pub async fn start_rdb_node(
         }
     };
 
-    tasks.push(spawn_follower_catalog_sync(Arc::clone(&shared), Arc::clone(&cluster), shutdown.clone()));
+    tasks.push(spawn_follower_catalog_sync(
+        Arc::clone(&shared),
+        Arc::clone(&cluster),
+        shutdown.clone(),
+    ));
     let topology_cache = Arc::new(RwLock::new(None));
     if !cfg.http_bind.trim().is_empty() {
         let (http_raw, task) = match bind_and_spawn_admin(

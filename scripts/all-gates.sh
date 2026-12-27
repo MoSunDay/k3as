@@ -83,6 +83,8 @@ BATTERY=(
   engine-selftest.sh
   builtin-runtime-e2e.sh
   durability-e2e.sh
+  rdb-cluster-e2e.sh
+  perf-and-cli-e2e.sh
   registry-e2e.sh
   delivery-e2e.sh
   anyhome-e2e.sh

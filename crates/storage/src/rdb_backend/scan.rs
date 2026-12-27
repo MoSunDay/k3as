@@ -12,8 +12,8 @@
 
 use std::sync::Arc;
 
-use rdb::store::{ops, Store};
 use rdb::store::WriteBatch;
+use rdb::store::{ops, Store};
 
 use super::keys::{self, LogRecord};
 use crate::backend::event_in_prefix;

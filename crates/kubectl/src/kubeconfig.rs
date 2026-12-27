@@ -22,6 +22,8 @@ pub(crate) struct Kubeconfig {
     pub(crate) server: String,
     /// Filesystem path of the cluster CA bundle (`certificate-authority`).
     pub(crate) certificate_authority: Option<String>,
+    /// Inline base64 PEM CA bundle (`certificate-authority-data`).
+    pub(crate) certificate_authority_data: Option<String>,
     /// Static bearer token (`users[].user.token`).
     pub(crate) token: Option<String>,
 }
@@ -31,6 +33,8 @@ pub(crate) struct Kubeconfig {
 struct Cluster {
     #[serde(rename = "certificate-authority")]
     certificate_authority: Option<String>,
+    #[serde(rename = "certificate-authority-data")]
+    certificate_authority_data: Option<String>,
     server: Option<String>,
 }
 
@@ -130,8 +134,37 @@ pub(crate) fn load(kubeconfig_env: Option<String>) -> Option<Kubeconfig> {
     Some(Kubeconfig {
         server,
         certificate_authority: cluster.certificate_authority.clone(),
+        certificate_authority_data: cluster.certificate_authority_data.clone(),
         token,
     })
+}
+
+/// Resolve PEM CA bytes from either inline `certificate-authority-data`
+/// (base64, standard `k3s`/`init-pro server --write-kubeconfig` format) or
+/// `certificate-authority` (filesystem path).
+pub(crate) fn load_ca_pem(k: &Kubeconfig) -> Result<Option<Vec<u8>>, String> {
+    if let Some(b64) = k
+        .certificate_authority_data
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let pem = common::b64::decode(&compact)
+            .map_err(|e| format!("decode certificate-authority-data: {e}"))?;
+        return Ok(Some(pem));
+    }
+    if let Some(ca_path) = k
+        .certificate_authority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pem = std::fs::read(ca_path)
+            .map_err(|e| format!("read certificate-authority {ca_path}: {e}"))?;
+        return Ok(Some(pem));
+    }
+    Ok(None)
 }
 
 /// The outcome of the server-precedence chain.
@@ -185,6 +218,7 @@ mod tests {
         let kc = Kubeconfig {
             server: "https://k.example:6443".into(),
             certificate_authority: Some("/ca.crt".into()),
+            certificate_authority_data: None,
             token: Some("sekrit".into()),
         };
         // explicit flag/env beats kubeconfig
@@ -203,6 +237,7 @@ mod tests {
         let empty = Kubeconfig {
             server: "  ".into(),
             certificate_authority: None,
+            certificate_authority_data: None,
             token: None,
         };
         assert_eq!(
@@ -259,6 +294,22 @@ users:
         // a document without clusters is None, not a panic
         let p = write_cfg(&dir, "apiVersion: v1\nkind: Config\n").unwrap();
         assert!(load(Some(p.to_string_lossy().into())).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn loads_inline_certificate_authority_data_pem() {
+        let dir = std::env::temp_dir().join(format!("initpro-kc-inline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem_sample = b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        let b64 = common::b64::encode(pem_sample);
+        let cfg = format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: default\nclusters:\n  - name: default\n    cluster:\n      server: https://127.0.0.1:6443\n      certificate-authority-data: {b64}\ncontexts:\n  - name: default\n    context: {{ cluster: default, user: admin }}\nusers:\n  - name: admin\n    user: {{ token: t1 }}\n"
+        );
+        let p = write_cfg(&dir, &cfg).unwrap();
+        let kc = load(Some(p.to_string_lossy().into())).expect("parses inline ca");
+        let decoded = load_ca_pem(&kc).expect("decodes").expect("present");
+        assert_eq!(decoded, pem_sample);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

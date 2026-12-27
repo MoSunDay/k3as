@@ -39,7 +39,10 @@ fn wired_for_agent(long: &str) -> bool {
 /// `--service-cidr` drives the clusterIP allocator + Router VIP plane
 /// (T4.3 Scope C, Q44; default `10.43.0.0/16`).
 fn wired_for_server(long: &str) -> bool {
-    matches!(long, "tls-san" | "token-file" | "service-cidr" | "write-kubeconfig")
+    matches!(
+        long,
+        "tls-san" | "token-file" | "service-cidr" | "write-kubeconfig"
+    )
 }
 
 /// Strip accept-no-op-warn flags from `argv` (argv[0] is preserved as-is).

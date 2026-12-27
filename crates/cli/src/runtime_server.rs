@@ -202,9 +202,7 @@ pub(crate) async fn spawn_server_plane(
         rdb_stop.clone(),
     )
     .await?;
-    let shared_rdb_store = rdb_handle
-        .as_ref()
-        .map(|h| std::sync::Arc::clone(&h.store));
+    let shared_rdb_store = rdb_handle.as_ref().map(|h| std::sync::Arc::clone(&h.store));
     let store = match open_store_with_shared(
         b.datastore_endpoint.as_deref(),
         Some(&cfg.data_dir),
@@ -405,7 +403,7 @@ pub(crate) async fn spawn_server_plane(
             Ok(a) => {
                 tracing::info!(target: "init-pro", role,
                     sans = ?b.tls_san, "serving TLS armed (T1.3a, Q47)");
-                (Some(a), Some(tls_dir.join("ca.crt")))
+                (Some(a), Some(tls_dir.join("server-ca.crt")))
             }
             Err(e) => {
                 tracing::error!(target: "init-pro", role, "tls material failed: {e}");
