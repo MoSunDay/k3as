@@ -36,6 +36,7 @@ pub struct RdbNodeHandle {
     pub endpoints: RdbBoundEndpoints,
     pub topology_cache: Arc<RwLock<Option<RdbTopology>>>,
     pub(crate) last_reconciled_peers: Mutex<Vec<OrkvPeerSpec>>,
+    pub(crate) known_extent_nodes: Mutex<std::collections::HashSet<u64>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
 }
@@ -314,6 +315,7 @@ pub async fn start_rdb_node(
         endpoints,
         topology_cache,
         last_reconciled_peers: Mutex::new(initial_peers),
+        known_extent_nodes: Mutex::new(std::collections::HashSet::new()),
         tasks: Mutex::new(tasks),
         closed: AtomicBool::new(false),
     })

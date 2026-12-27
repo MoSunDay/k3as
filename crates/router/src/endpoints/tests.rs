@@ -56,10 +56,10 @@ fn fold_list_replace_and_watch_events() {
     replace_all(
         &mut st,
         Resource::Services,
-        &[entry(
+        &[Arc::new(entry(
             "/registry/services/default/web",
             svc("web", "default", spec),
-        )],
+        ))],
     );
     assert_eq!(st.services["default/web"].ports[0].node_port, Some(30080));
     fold_event(

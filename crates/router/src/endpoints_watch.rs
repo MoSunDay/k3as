@@ -116,7 +116,7 @@ async fn watch_prefix(
         };
         let entries = tokio::select! {
             _ = shutdown.cancelled() => return,
-            res = store.list(&prefix) => match res {
+            res = store.list_shared_unordered(&prefix) => match res {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(prefix = %prefix.as_path(), error = %e,
@@ -128,8 +128,9 @@ async fn watch_prefix(
         };
         {
             let mut st = state.lock().expect("service-plane state poisoned");
-            replace_all(&mut st, resource, &entries);
-            publish(&tx, &st);
+            if replace_all(&mut st, resource, &entries) {
+                publish(&tx, &st);
+            }
         }
         let watch = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -152,8 +153,9 @@ async fn watch_prefix(
                 ev = watch.recv() => match ev {
                     Some(ev) => {
                         let mut st = state.lock().expect("service-plane state poisoned");
-                        fold_event(&mut st, resource, &ev);
-                        publish(&tx, &st);
+                        if fold_event(&mut st, resource, &ev) {
+                            publish(&tx, &st);
+                        }
                     }
                     None => break, // stream closed -> re-LIST
                 },

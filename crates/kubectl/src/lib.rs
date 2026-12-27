@@ -46,6 +46,8 @@ mod verbs;
 mod verbs_tests;
 #[cfg(test)] // wire-level cases split out of verbs_tests (file size limit)
 mod verbs_wire_tests;
+mod wait_cmd;
+mod watch_cmd;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -138,6 +140,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Some("apply") => return run_apply(args),
         Some("delete") => return run_delete(args),
         Some("describe") => return run_describe(args),
+        Some("wait") => return wait_cmd::run_wait(args),
         // T4.2 Scope C (Q31): pod log + exec over the apiserver relay.
         Some("logs") => return crate::logs::run(args),
         Some("exec") => return crate::exec_cmd::run(args),
@@ -198,7 +201,7 @@ pub fn run(args: &[String]) -> ExitCode {
 /// Split positionals into `(plural, Option<name>)`; `TYPE/NAME` or `TYPE
 /// NAME`. `required_name` distinguishes `delete` (name mandatory) from
 /// `get` (list allowed).
-fn resolve_positionals(
+pub(crate) fn resolve_positionals(
     positional: &[String],
     required_name: bool,
 ) -> Result<(resources::ResourceSpec, Option<String>), String> {
@@ -241,6 +244,9 @@ fn run_get(args: &[String]) -> ExitCode {
     let (flags, spec, name) =
         match parse_verb_flags(args, true, false).and_then(|(flags, positional)| {
             let (target, name) = resolve_positionals(&positional, false)?;
+            if flags.all_namespaces && name.is_some() {
+                return Err("a resource cannot be retrieved by name across all namespaces".into());
+            }
             Ok((flags, target, name))
         }) {
             Ok(v) => v,
@@ -258,6 +264,23 @@ fn run_get(args: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(msg) => return verb_error(msg),
     };
+    if flags.watch {
+        let mut stdout = std::io::stdout();
+        return match rt.block_on(watch_cmd::watch_get(
+            &http,
+            &flags.namespace,
+            spec,
+            name.as_deref(),
+            flags.all_namespaces,
+            flags.selector.as_deref(),
+            flags.output,
+            flags.timeout,
+            &mut stdout,
+        )) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => verb_error(msg),
+        };
+    }
     match rt.block_on(get_with_options(
         &http,
         &flags.namespace,

@@ -49,12 +49,30 @@ async fn owned_replicasets(
     ns: &str,
     dep_name: &str,
     uid: &str,
+    rs_cache: Option<&crate::informer::ObjectStore>,
 ) -> Result<Vec<Value>, ControllerError> {
+    if let Some(cache) = rs_cache.filter(|c| c.has_synced()) {
+        return Ok(cache
+            .list_owned(ns, "Deployment", dep_name)
+            .into_iter()
+            .filter(|rs| owned_by(rs, "Deployment", dep_name, uid))
+            .map(|rs| (*rs).clone())
+            .collect());
+    }
     let prefix = KeyPrefix::new(GROUP, "replicasets", Some(ns.to_string()));
-    let all = client.list(&prefix).await?;
+    let all = client.list_shared_entries(&prefix).await?;
     Ok(all
         .into_iter()
-        .filter(|rs| owned_by(rs, "Deployment", dep_name, uid))
+        .filter(|e| owned_by(e.value(), "Deployment", dep_name, uid))
+        .map(|e| {
+            let mut v = e.value().clone();
+            if let Some(rv) = e.resource_version() {
+                if let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.insert("resourceVersion".into(), Value::String(rv.to_string()));
+                }
+            }
+            v
+        })
         .collect())
 }
 
@@ -299,6 +317,17 @@ pub async fn reconcile(
     dep: &Value,
     now_secs: u64,
 ) -> Result<(), ControllerError> {
+    reconcile_with_cache(client, dep, None, now_secs).await
+}
+
+/// Reconcile one Deployment using the synced `rs_cache` `OwnerIndex` when available
+/// (`O(owned)`), preserving LIVE node reads for `recreate_hold`.
+pub async fn reconcile_with_cache(
+    client: &Arc<dyn Client>,
+    dep: &Value,
+    rs_cache: Option<&crate::informer::ObjectStore>,
+    now_secs: u64,
+) -> Result<(), ControllerError> {
     let ns = namespace(dep).unwrap_or("default");
     let Some(dep_name) = name(dep) else {
         return Ok(());
@@ -334,7 +363,7 @@ pub async fn reconcile(
     let short = hash[..10].to_string();
     let target_name = format!("{dep_name}-{short}");
 
-    let owned = owned_replicasets(client, ns, dep_name, uid).await?;
+    let owned = owned_replicasets(client, ns, dep_name, uid, rs_cache).await?;
     let target = owned
         .iter()
         .find(|rs| name(rs) == Some(target_name.as_str()))
@@ -448,7 +477,7 @@ pub async fn reconcile(
     }
 
     // Aggregate status over the owned RS set (post-mutation read).
-    let owned = owned_replicasets(client, ns, dep_name, uid).await?;
+    let owned = owned_replicasets(client, ns, dep_name, uid, rs_cache).await?;
     let mut total = 0u64;
     let mut ready = 0u64;
     let mut avail = 0u64;

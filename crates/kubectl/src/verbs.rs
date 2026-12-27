@@ -297,7 +297,7 @@ pub(crate) fn manifest_target(obj: &Value) -> Result<ManifestTarget, String> {
 
 /// kubectl `-o name` line: `kind.group/name` for grouped resources,
 /// `kind/name` for core (empty group).
-fn qualified_name(item: &Value) -> String {
+pub(crate) fn qualified_name(item: &Value) -> String {
     let name = item["metadata"]["name"].as_str().unwrap_or("?");
     let kind = item["kind"].as_str().unwrap_or("").to_lowercase();
     let group = item["apiVersion"]
@@ -407,17 +407,58 @@ pub(crate) fn read_manifest_source(file: &str) -> Result<String, String> {
 
 /// `kubectl apply -f FILE|-`: SSA-PATCH one or more YAML/JSON manifests
 /// (`---` multi-doc supported; `-` reads stdin).
+pub(crate) fn load_manifests_from_path(source: &str) -> Result<Vec<Value>, String> {
+    if source == "-" {
+        let raw = read_manifest_source(source)?;
+        return parse_manifests(&raw, source);
+    }
+    let path = std::path::Path::new(source);
+    if path.is_dir() {
+        let entries =
+            std::fs::read_dir(path).map_err(|e| format!("read directory {source}: {e}"))?;
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries {
+            let p = entry
+                .map_err(|e| format!("read directory entry in {source}: {e}"))?
+                .path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("yaml" | "yml" | "json")) {
+                files.push(p);
+            }
+        }
+        files.sort();
+        if files.is_empty() {
+            return Err(format!(
+                "directory {source} contains no .yaml/.yml/.json manifests"
+            ));
+        }
+        let mut docs = Vec::new();
+        for f in files {
+            let label = f.display().to_string();
+            let raw = std::fs::read_to_string(&f).map_err(|e| format!("read {label}: {e}"))?;
+            docs.extend(parse_manifests(&raw, &label)?);
+        }
+        return Ok(docs);
+    }
+    let raw = read_manifest_source(source)?;
+    parse_manifests(&raw, source)
+}
+
 pub(crate) async fn apply(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
-    let raw = read_manifest_source(file)?;
-    let docs = parse_manifests(&raw, file)?;
+    let docs = load_manifests_from_path(file)?;
     crate::batch_apply::apply_docs(http, ns, docs).await
 }
 
-/// `kubectl delete -f FILE|-`: delete one or more YAML/JSON manifests
-/// (`---` multi-doc supported; `-` reads stdin).
+/// `kubectl delete -f FILE|DIR|-`: delete one or more YAML/JSON manifests
+/// (`---` multi-doc and directory supported; `-` reads stdin).
 pub(crate) async fn delete_file(http: &HttpClient, ns: &str, file: &str) -> Result<String, String> {
-    let raw = read_manifest_source(file)?;
-    let docs = parse_manifests(&raw, file)?;
+    let docs = load_manifests_from_path(file)?;
     crate::batch_apply::delete_docs(http, ns, docs).await
 }
 

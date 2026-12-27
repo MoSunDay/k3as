@@ -4,7 +4,6 @@
 //! [`crate::endpoints_watch`] reflectors. Empty/missing Endpoints -> zero
 //! peers -> the gateway gate answers 503 ([`crate::gate`]).
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -77,11 +76,11 @@ pub struct EndpointsView {
 /// The folded cluster view: Services + Endpoints keyed `ns/name`.
 #[derive(Clone, Debug, Default)]
 pub struct ResolverState {
-    pub services: BTreeMap<String, ServiceView>,
-    pub endpoints: BTreeMap<String, EndpointsView>,
+    pub services: crate::cow_map::CowMap<ServiceView>,
+    pub endpoints: crate::cow_map::CowMap<EndpointsView>,
     /// `TrafficSplit` views keyed `ns/name` (T8.2, Q57) — folded by
     /// [`crate::traffic_watch`], consumed by [`crate::split`].
-    pub splits: BTreeMap<String, crate::split::SplitView>,
+    pub splits: crate::cow_map::CowMap<crate::split::SplitView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,48 +209,50 @@ pub(crate) fn ns_name_from_path(path: &str) -> Option<String> {
 }
 
 /// Replace one resource's map wholesale (the re-LIST step).
-pub(crate) fn replace_all(state: &mut ResolverState, resource: Resource, entries: &[StoredEntry]) {
+pub(crate) fn replace_all(
+    state: &mut ResolverState,
+    resource: Resource,
+    entries: &[Arc<StoredEntry>],
+) -> bool {
     match resource {
-        Resource::Services => {
-            state.services = entries
+        Resource::Services => state.services.replace_from_iter(
+            entries
                 .iter()
-                .filter_map(|e| Some((ns_name_of(&e.value)?, parse_service(&e.value)?)))
-                .collect();
-        }
-        Resource::Endpoints => {
-            state.endpoints = entries
+                .filter_map(|e| Some((ns_name_of(&e.value)?, parse_service(&e.value)?))),
+        ),
+        Resource::Endpoints => state.endpoints.replace_from_iter(
+            entries
                 .iter()
-                .filter_map(|e| Some((ns_name_of(&e.value)?, parse_endpoints(&e.value)?)))
-                .collect();
-        }
+                .filter_map(|e| Some((ns_name_of(&e.value)?, parse_endpoints(&e.value)?))),
+        ),
     }
 }
 
-fn insert_or_drop<V>(map: &mut BTreeMap<String, V>, key: String, view: Option<V>) {
+fn insert_or_drop<V: PartialEq + Clone>(
+    map: &mut crate::cow_map::CowMap<V>,
+    key: String,
+    view: Option<V>,
+) -> bool {
     match view {
-        Some(v) => {
-            map.insert(key, v);
-        }
-        None => {
-            map.remove(&key);
-        }
+        Some(v) => map.insert(key, v),
+        None => map.remove(&key),
     }
 }
 
 /// Apply one watch event (idempotent; a malformed Put drops the key rather
-/// than poisoning it).
-pub(crate) fn fold_event(state: &mut ResolverState, resource: Resource, ev: &WatchEvent) {
+/// than poisoning it). Returns `true` iff the folded view semantically changed.
+pub(crate) fn fold_event(state: &mut ResolverState, resource: Resource, ev: &WatchEvent) -> bool {
     match ev {
         WatchEvent::Put(e) => {
             let Some(key) = ns_name_of(&e.value).or_else(|| ns_name_from_path(&e.key)) else {
-                return;
+                return false;
             };
             match resource {
                 Resource::Services => {
-                    insert_or_drop(&mut state.services, key, parse_service(&e.value));
+                    insert_or_drop(&mut state.services, key, parse_service(&e.value))
                 }
                 Resource::Endpoints => {
-                    insert_or_drop(&mut state.endpoints, key, parse_endpoints(&e.value));
+                    insert_or_drop(&mut state.endpoints, key, parse_endpoints(&e.value))
                 }
             }
         }
@@ -260,11 +261,12 @@ pub(crate) fn fold_event(state: &mut ResolverState, resource: Resource, ev: &Wat
                 .as_ref()
                 .and_then(|p| ns_name_of(&p.value))
                 .or_else(|| ns_name_from_path(key));
-            if let Some(k) = k {
-                match resource {
-                    Resource::Services => drop(state.services.remove(&k)),
-                    Resource::Endpoints => drop(state.endpoints.remove(&k)),
-                }
+            match k {
+                Some(k) => match resource {
+                    Resource::Services => state.services.remove(&k),
+                    Resource::Endpoints => state.endpoints.remove(&k),
+                },
+                None => false,
             }
         }
     }

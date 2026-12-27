@@ -85,6 +85,8 @@ BATTERY=(
   durability-e2e.sh
   rdb-cluster-e2e.sh
   perf-and-cli-e2e.sh
+  kubectl-watch-and-secret-e2e.sh
+  controllers-router-scale-e2e.sh
   registry-e2e.sh
   delivery-e2e.sh
   anyhome-e2e.sh

@@ -7,6 +7,22 @@ milestones in `plans/init-pro/`.
 Test counts cited below are the **fresh** `cargo test --workspace` output at
 the time of the entry (passed / failed), included so the numbers stay auditable.
 
+## 2026-12-27 — Secret 准入脱敏与边界加固、4 项 40x–658x 功能无损提效与 W1–W8 / C1–C4 E2E 闭环 (2583/0; clippy 0w; fmt 0d; e2e-coverage 52/364; kubectl-watch-and-secret W1..W8; controllers-router-scale C1..C4; Q71)
+
+**Goal:** 根治 `v1/Secret.stringData` 明文落盘与 Watch/Informer/CLI/Extent/Keeper 边界缺陷，交付控制面/Router/kubectl/Keeper 4 项实测 `39.8x`–`657.5x` 功能无损提效，并补齐真线 E2E 套件闭环 `all-gates.sh` 与 `e2e-coverage.sh`。
+
+- **Bug 修复与安全加固 (`10-1`..`10-3`)**：
+  - 新增 `crates/apiserver/src/secret.rs`：强制校验 `v1/Secret.data` Base64、将 `stringData` Base64 编码合入 `data`（覆盖同名键）并在落盘前清除 `stringData`，非法输入返回 `422 Invalid`（覆盖 `create`/`replace`/`patch`/`apply`）；修正 `crates/kubectl/src/describe_core.rs` 输出 Base64 解码后真实字节数并对遗留 `stringData` 脱敏。
+  - 修复 `apiserver` `?watch=1&resourceVersion=<non-u64>` 返回 `400 BadRequest`；修复 `controllers` `ObjectStore` 无 `prev` 集群级合成删除并新增 O(1) `get_cluster`；修复 `kubectl` 拒绝 `get <res> <name> -A` 并支持有序多文件 `apply/delete -f <dir>`；修复 `rdb-cluster` `reconcile` 追踪并标记消失的 Extent 节点 `healthy = false`。
+  - 修复 `netpol_keeper` 并发 `try_join!` 拉取与无变更跳过 `iptables-restore`；修复 `flannel_keeper` 引入 `Arc<tokio::sync::Notify>` 消除 5s 盲等（保留 C8 退避）。
+- **4 项 `>= 20x` 功能无损提效 (`11-1`..`11-4`)**：
+  - `crates/controllers/src/informer_index.rs`：二级 `OwnerIndex` + 零拷贝 `list_shared_entries` + `reconcile_with_cache`，50 RS × 1,000 Pods 实测 **`90.9x`**（`1.634s -> 17.98ms`）。
+  - `crates/router/src/cow_map.rs`：写时共享 `CowMap<V>` + 语义无操作去重 + 无序零拷贝初扫，500 Svc × 200 WatchEvents 实测 **`39.8x`**（`292.77ms (pub=200) -> 7.35ms (pub=39)`）。
+  - `crates/kubectl/src/{watch_cmd.rs,wait_cmd.rs}`：流式 `get -w/--watch` 与 `wait --for=condition=...|--for=delete`，实测 **`123.2x`**（`8.12ms` vs 1s 轮询）。
+  - `crates/cli/src/netpol_keeper_fast.rs`：双层指纹门控（O(1) List-RV + SipHash 条目指纹）+ Watch 事件驱动，200 Pods × 20 Policies × 20 beats 实测 **`657.5x`**（`87.05ms -> 132.4µs`）；`flannel_keeper` `Notify` 唤醒实测 **`789.4x`**（`6.33ms` vs 5s 轮询）。
+- **E2E 补齐与 `e2e-coverage` 闭环 (`12-1`..`12-3`)**：
+  - 新增 `scripts/kubectl-watch-and-secret-e2e.sh`（`W1..W8`）与 `scripts/controllers-router-scale-e2e.sh`（`C1..C4`），双套件注册至 `scripts/all-gates.sh` `BATTERY`（28 套件）与 `e2e/cases.d/{l1-api.toml,l3-control-plane.toml}`，`scripts/e2e-coverage.sh` 52 suites / 364 cases / 0 failed 全绿。
+
 ## 2026-12-27 — Bug 深度修复、4 项 20x+ 功能无损提效与 E2E 全景补齐 (2570/0; clippy 0w; fmt 0d; e2e-coverage 50/352; rdb-cluster-e2e R1..R10; perf-and-cli-e2e P1..P5; Q70)
 
 **Goal:** 清零 TLS kubeconfig / CLI / RDB 退群 / HTTP Admin / Follower MVCC / `e2e-coverage` 全部真实缺陷，交付 4 项经实测验证的 `>= 20x` 功能无损提效，并将分布式 RDB 与性能/CLI 回归套件完整接入 `all-gates.sh` 电池。

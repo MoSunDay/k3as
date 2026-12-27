@@ -50,8 +50,14 @@ pub type PreApplyHook = Arc<dyn Fn(&WatchEvent) + Send + Sync>;
 /// that is OFF is different again: its store is
 /// [`detached`](ObjectStore::detached) (no reflector => unsynced AND
 /// unmounted), so it is permanently NON-authoritative (T8.3/Q56).
+#[derive(Default)]
+struct StoreData {
+    items: BTreeMap<String, Arc<Value>>,
+    owners: crate::informer_index::OwnerIndex,
+}
+
 pub struct ObjectStore {
-    items: RwLock<BTreeMap<String, Arc<Value>>>,
+    data: RwLock<StoreData>,
     synced: AtomicBool,
     /// A2 / T8.3 (Q56): false when NO reflector owns this store. A cache
     /// whose plane is off (`--disable-pipeline` leaves `servicepipelines`
@@ -76,7 +82,7 @@ impl ObjectStore {
     /// until something deliberately marks them synced.
     pub fn new() -> Self {
         Self {
-            items: RwLock::new(BTreeMap::new()),
+            data: RwLock::new(StoreData::default()),
             synced: AtomicBool::new(false),
             mounted: AtomicBool::new(true),
             version: AtomicU64::new(0),
@@ -92,7 +98,7 @@ impl ObjectStore {
     /// cache that nobody LISTs into can never authorize a delete.
     pub fn detached() -> Self {
         Self {
-            items: RwLock::new(BTreeMap::new()),
+            data: RwLock::new(StoreData::default()),
             synced: AtomicBool::new(false),
             mounted: AtomicBool::new(false),
             version: AtomicU64::new(0),
@@ -127,36 +133,65 @@ impl ObjectStore {
     }
 
     pub fn get(&self, namespace: &str, name: &str) -> Option<Arc<Value>> {
-        self.items
+        self.data
             .read()
             .unwrap()
+            .items
             .get(&format!("{namespace}/{name}"))
             .cloned()
     }
 
     /// Borrow-key lookup avoiding per-call `format!` allocation in hot loops.
     pub fn get_by_key(&self, key: &str) -> Option<Arc<Value>> {
-        self.items.read().unwrap().get(key).cloned()
+        self.data.read().unwrap().items.get(key).cloned()
+    }
+
+    /// O(1) lookup for cluster-scoped objects (keyed by bare `metadata.name`).
+    pub fn get_cluster(&self, name: &str) -> Option<Arc<Value>> {
+        self.data.read().unwrap().items.get(name).cloned()
+    }
+
+    /// O(owned) zero-clone lookup of children owned by `(namespace, owner_kind, owner_name)`.
+    pub fn list_owned(
+        &self,
+        namespace: &str,
+        owner_kind: &str,
+        owner_name: &str,
+    ) -> Vec<Arc<Value>> {
+        let guard = self.data.read().unwrap();
+        let Some(keys) = guard.owners.children(namespace, owner_kind, owner_name) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .filter_map(|k| guard.items.get(k).cloned())
+            .collect()
+    }
+
+    /// Populate and mark synced in integration tests/benchmarks.
+    pub fn seed_synced_for_test(&self, objs: Vec<(String, Arc<Value>)>) {
+        let _ = self.replace_all(objs);
+        self.mark_synced();
     }
 
     /// All objects, optionally filtered to one namespace (key-sorted).
     pub fn list(&self, namespace: Option<&str>) -> Vec<Arc<Value>> {
-        let guard = self.items.read().unwrap();
+        let guard = self.data.read().unwrap();
         match namespace {
             Some(ns) => {
                 let prefix = format!("{ns}/");
                 guard
+                    .items
                     .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
                     .take_while(|(k, _)| k.starts_with(prefix.as_str()))
                     .map(|(_, v)| Arc::clone(v))
                     .collect()
             }
-            None => guard.values().cloned().collect(),
+            None => guard.items.values().cloned().collect(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.items.read().unwrap().len()
+        self.data.read().unwrap().items.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -172,13 +207,17 @@ impl ObjectStore {
     /// can synthesize Delete events for them.
     pub(crate) fn replace_all(&self, objs: Vec<(String, Arc<Value>)>) -> Vec<String> {
         let new: BTreeMap<String, Arc<Value>> = objs.into_iter().collect();
-        let mut old = self.items.write().unwrap();
-        let removed: Vec<String> = old
+        let mut guard = self.data.write().unwrap();
+        let removed: Vec<String> = guard
+            .items
             .keys()
             .filter(|k| !new.contains_key(*k))
             .cloned()
             .collect();
-        *old = new;
+        let data = &mut *guard;
+        data.items = new;
+        data.owners.rebuild(&data.items);
+        drop(guard);
         self.version.fetch_add(1, Ordering::Release);
         removed
     }
@@ -197,10 +236,12 @@ impl ObjectStore {
                         Value::String(e.mod_revision.to_string()),
                     );
                 }
-                self.items
-                    .write()
-                    .unwrap()
-                    .insert(object_key(&value), Arc::new(value));
+                let k = object_key(&value);
+                let arc = Arc::new(value);
+                let mut guard = self.data.write().unwrap();
+                guard.owners.upsert(&k, &arc);
+                guard.items.insert(k, arc);
+                drop(guard);
                 self.version.fetch_add(1, Ordering::Release);
             }
             WatchEvent::Delete { key, prev, .. } => {
@@ -208,7 +249,17 @@ impl ObjectStore {
                     .as_ref()
                     .map(|p| object_key(&p.value))
                     .unwrap_or_else(|| key_from_path(key));
-                self.items.write().unwrap().remove(&k);
+                let mut guard = self.data.write().unwrap();
+                if guard.items.remove(&k).is_some() {
+                    guard.owners.remove(&k);
+                } else if prev.is_none() {
+                    if let Some((_, bare)) = k.rsplit_once('/') {
+                        if guard.items.remove(bare).is_some() {
+                            guard.owners.remove(bare);
+                        }
+                    }
+                }
+                drop(guard);
                 self.version.fetch_add(1, Ordering::Release);
             }
         }
@@ -650,5 +701,25 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "a triggered Stop must cut the pause short"
         );
+    }
+
+    #[test]
+    fn synthetic_delete_without_prev_evicts_cluster_scoped_object() {
+        let store = ObjectStore::new();
+        let ns_entry = storage::StoredEntry {
+            key: "/registry/namespaces/ephemeral-ns".into(),
+            value: serde_json::json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "ephemeral-ns" } }),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+        };
+        store.apply_event(&WatchEvent::Put(Arc::new(ns_entry)));
+        assert!(store.get_cluster("ephemeral-ns").is_some());
+        store.apply_event(&WatchEvent::Delete {
+            key: "/registry/namespaces/ephemeral-ns".into(),
+            prev: None,
+            mod_revision: 2,
+        });
+        assert!(store.get_cluster("ephemeral-ns").is_none());
     }
 }

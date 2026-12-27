@@ -15,6 +15,8 @@ pub(crate) struct VerbFlags {
     pub(crate) server_explicit: bool,
     pub(crate) namespace: String,
     pub(crate) all_namespaces: bool,
+    pub(crate) watch: bool,
+    pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) selector: Option<String>,
     pub(crate) kubeconfig: Option<String>,
     pub(crate) output: Output,
@@ -33,6 +35,8 @@ pub(crate) fn parse_verb_flags(
         server_explicit: default_server_is_explicit(),
         namespace: DEFAULT_NAMESPACE.to_string(),
         all_namespaces: false,
+        watch: false,
+        timeout: None,
         selector: None,
         kubeconfig: None,
         output: Output::Table,
@@ -55,6 +59,14 @@ pub(crate) fn parse_verb_flags(
             idx += 1;
             continue;
         }
+        if matches!(name, "-w" | "--watch") {
+            if !allow_output {
+                return Err(format!("flag {name} is only supported by \"kubectl get\""));
+            }
+            flags.watch = true;
+            idx += 1;
+            continue;
+        }
         let is_flag = matches!(
             name,
             "--server"
@@ -65,6 +77,7 @@ pub(crate) fn parse_verb_flags(
                 | "--selector"
                 | "-o"
                 | "--output"
+                | "--timeout"
                 | "-f"
                 | "--filename"
         );
@@ -76,7 +89,7 @@ pub(crate) fn parse_verb_flags(
             idx += 1;
             continue;
         }
-        if !allow_output && matches!(name, "-o" | "--output" | "-l" | "--selector") {
+        if !allow_output && matches!(name, "-o" | "--output" | "-l" | "--selector" | "--timeout") {
             return Err(format!(
                 "flag {name} is only supported by \"kubectl get\" in v1"
             ));
@@ -101,6 +114,7 @@ pub(crate) fn parse_verb_flags(
             "--namespace" | "-n" => flags.namespace = value,
             "-l" | "--selector" => flags.selector = Some(value),
             "-o" | "--output" => flags.output = parse_output(&value)?,
+            "--timeout" => flags.timeout = Some(crate::parse_timeout(&value)?),
             "-f" | "--filename" => flags.file = Some(value),
             _ => unreachable!("flag set is checked by is_flag above"),
         }

@@ -32,10 +32,12 @@ pub fn reconcile_cluster_peers(
 
     let mut extent_upserted = 0usize;
     if let Some(ref rt) = handle.extent_rt {
+        let mut seen_ids = std::collections::HashSet::new();
         for rec in &topo.nodes {
             if rec.node_id == handle.node_id {
                 continue;
             }
+            seen_ids.insert(rec.node_id);
             if rec.state != JOIN_STATE_READY || rec.extent_addr.trim().is_empty() {
                 mark_node_health(&rt.placement, rec.node_id, false);
                 continue;
@@ -54,6 +56,18 @@ pub fn reconcile_cluster_peers(
             );
             extent_upserted += 1;
         }
+        // Mark any previously known Extent peer that vanished entirely from
+        // `topo.nodes` as unhealthy so placement never routes to a purged node.
+        let mut known = handle
+            .known_extent_nodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for old_id in known.iter().copied() {
+            if !seen_ids.contains(&old_id) {
+                mark_node_health(&rt.placement, old_id, false);
+            }
+        }
+        *known = seen_ids;
     }
 
     let ready_specs = topology_peer_specs(topo);

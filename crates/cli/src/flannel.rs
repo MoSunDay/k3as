@@ -348,6 +348,8 @@ pub fn spawn_flannel(
     );
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let alive_for_daemon = alive.clone();
+    let state_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify_for_daemon = state_notify.clone();
     let dd = data_dir.to_path_buf();
     let api = api_url.to_string();
     let node = node_name.to_string();
@@ -373,6 +375,7 @@ pub fn spawn_flannel(
                 bridge.cancel();
             });
             alive_for_daemon.store(true, std::sync::atomic::Ordering::Relaxed);
+            notify_for_daemon.notify_one();
             let started = std::time::Instant::now();
             let outcome = flanneld::run(opts.clone(), cancel).await;
             bridger.abort();
@@ -389,6 +392,7 @@ pub fn spawn_flannel(
                 }
             }
             alive_for_daemon.store(false, std::sync::atomic::Ordering::Relaxed);
+            notify_for_daemon.notify_one();
             if daemon_shutdown.is_triggered() {
                 break;
             }
@@ -413,7 +417,13 @@ pub fn spawn_flannel(
         }
     });
     crate::flannel_keeper::spawn_condition_keeper(
-        data_dir, api_url, node_name, token, alive, shutdown,
+        data_dir,
+        api_url,
+        node_name,
+        token,
+        alive,
+        state_notify,
+        shutdown,
     );
     Ok(daemon)
 }

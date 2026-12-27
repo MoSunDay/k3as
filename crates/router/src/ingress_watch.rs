@@ -53,26 +53,36 @@ pub(crate) fn ingress_key(value: &serde_json::Value) -> Option<String> {
     Some(format!("{ns}/{name}"))
 }
 
-/// Replace the map wholesale (the re-LIST step).
-pub(crate) fn replace_all(state: &mut IngressMap, entries: &[storage::StoredEntry]) {
-    state.clear();
+/// Replace the map wholesale (the re-LIST step). Returns `true` iff changed.
+pub(crate) fn replace_all(state: &mut IngressMap, entries: &[Arc<storage::StoredEntry>]) -> bool {
+    let mut next = IngressMap::new();
     for entry in entries {
-        insert_or_drop(state, &entry.value, &entry.key);
+        insert_or_drop(&mut next, &entry.value, &entry.key);
     }
+    if next == *state {
+        return false;
+    }
+    *state = next;
+    true
 }
 
 /// Insert (or drop, when malformed) one document keyed `ns/name`.
-fn insert_or_drop(state: &mut IngressMap, value: &serde_json::Value, path: &str) {
+/// Returns `true` iff the entry semantically changed.
+fn insert_or_drop(state: &mut IngressMap, value: &serde_json::Value, path: &str) -> bool {
     let Some(key) = ingress_key(value).or_else(|| key_from_path(path)) else {
-        return;
+        return false;
     };
     match parse_ingress(value) {
         Some(ing) => {
+            if state.get(&key) == Some(&ing) {
+                return false;
+            }
             state.insert(key, ing);
+            true
         }
         None => {
-            state.remove(&key);
             tracing::warn!(target: "init-pro", key = %key, "malformed Ingress skipped");
+            state.remove(&key).is_some()
         }
     }
 }
@@ -91,7 +101,7 @@ fn key_from_path(path: &str) -> Option<String> {
 
 /// Fold one watch event into the map (idempotent; a malformed Put drops the
 /// key rather than poisoning it).
-pub(crate) fn fold_event(state: &mut IngressMap, ev: &storage::WatchEvent) {
+pub(crate) fn fold_event(state: &mut IngressMap, ev: &storage::WatchEvent) -> bool {
     match ev {
         storage::WatchEvent::Put(e) => insert_or_drop(state, &e.value, &e.key),
         storage::WatchEvent::Delete { key, prev, .. } => {
@@ -99,9 +109,7 @@ pub(crate) fn fold_event(state: &mut IngressMap, ev: &storage::WatchEvent) {
                 .as_ref()
                 .and_then(|p| ingress_key(&p.value))
                 .or_else(|| key_from_path(key));
-            if let Some(k) = k {
-                state.remove(&k);
-            }
+            k.is_some_and(|k| state.remove(&k).is_some())
         }
     }
 }
@@ -130,7 +138,7 @@ pub(crate) async fn watch_ingresses(
         };
         let entries = tokio::select! {
             _ = shutdown.cancelled() => return,
-            res = store.list(&prefix) => match res {
+            res = store.list_shared_unordered(&prefix) => match res {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(target: "init-pro", error = %e, "ingress reflector LIST failed; retrying");
@@ -141,8 +149,9 @@ pub(crate) async fn watch_ingresses(
         };
         {
             let mut st = state.lock().expect("ingress state poisoned");
-            replace_all(&mut st, &entries);
-            let _ = tx.send_replace(Arc::new(st.clone()));
+            if replace_all(&mut st, &entries) {
+                let _ = tx.send_replace(Arc::new(st.clone()));
+            }
         }
         let watch = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -163,8 +172,9 @@ pub(crate) async fn watch_ingresses(
                 ev = watch.recv() => match ev {
                     Some(ev) => {
                         let mut st = state.lock().expect("ingress state poisoned");
-                        fold_event(&mut st, &ev);
-                        let _ = tx.send_replace(Arc::new(st.clone()));
+                        if fold_event(&mut st, &ev) {
+                            let _ = tx.send_replace(Arc::new(st.clone()));
+                        }
                     }
                     None => break, // stream closed -> re-LIST
                 },
@@ -221,7 +231,7 @@ mod storage_replay {
             .await
             .expect("create");
         let prefix = ingresses_prefix();
-        let entries = store.list(&prefix).await.expect("list");
+        let entries = store.list_shared_unordered(&prefix).await.expect("list");
         let mut map = IngressMap::default();
         replace_all(&mut map, &entries);
         let ings: Vec<api::networking::Ingress> = map.values().cloned().collect();
@@ -279,20 +289,20 @@ mod tests {
         replace_all(
             &mut state,
             &[
-                storage::StoredEntry {
+                Arc::new(storage::StoredEntry {
                     key: "/registry/networking.k8s.io/ingresses/app/edge".into(),
                     value: ingress_doc("app", "edge"),
                     create_revision: 1,
                     mod_revision: 1,
                     version: 1,
-                },
-                storage::StoredEntry {
+                }),
+                Arc::new(storage::StoredEntry {
                     key: "/registry/networking.k8s.io/ingresses/app/bad".into(),
                     value: json!({"kind": "Ingress"}),
                     create_revision: 1,
                     mod_revision: 1,
                     version: 1,
-                },
+                }),
             ],
         );
         assert_eq!(state.len(), 1, "malformed entries skipped");

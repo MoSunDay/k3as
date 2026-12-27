@@ -24,6 +24,16 @@ pub async fn reconcile(
     client: &std::sync::Arc<dyn Client>,
     rs: &Value,
 ) -> Result<(), ControllerError> {
+    reconcile_with_cache(client, rs, None).await
+}
+
+/// Reconcile one ReplicaSet using the synced `pods_cache` `OwnerIndex` when
+/// available (`O(owned)` zero-clone), falling back to zero-copy storage reads.
+pub async fn reconcile_with_cache(
+    client: &std::sync::Arc<dyn Client>,
+    rs: &Value,
+    pods_cache: Option<&crate::informer::ObjectStore>,
+) -> Result<(), ControllerError> {
     let ns = namespace(rs).unwrap_or("default");
     let Some(rs_name) = name(rs) else {
         return Ok(()); // unparseable object: nothing to converge
@@ -40,13 +50,25 @@ pub async fn reconcile(
     let template = rs.pointer("/spec/template").cloned().unwrap_or(Value::Null);
 
     let prefix = KeyPrefix::new("", "pods", Some(ns.to_string()));
-    let owned_pods = |pods: Vec<Value>| -> Vec<Value> {
-        pods.into_iter()
+    let owned_from_storage =
+        |entries: Vec<crate::client::SharedEntry>| -> Vec<std::sync::Arc<Value>> {
+            entries
+                .into_iter()
+                .filter(|e| {
+                    let p = e.value();
+                    !is_terminating(p) && owned_by(p, "ReplicaSet", rs_name, uid)
+                })
+                .map(|e| std::sync::Arc::new(e.value().clone()))
+                .collect()
+        };
+    let owned: Vec<std::sync::Arc<Value>> = match pods_cache.filter(|c| c.has_synced()) {
+        Some(cache) => cache
+            .list_owned(ns, "ReplicaSet", rs_name)
+            .into_iter()
             .filter(|p| !is_terminating(p) && owned_by(p, "ReplicaSet", rs_name, uid))
-            .collect()
+            .collect(),
+        None => owned_from_storage(client.list_shared_entries(&prefix).await?),
     };
-
-    let owned = owned_pods(client.list(&prefix).await?);
     let diff = desired - owned.len() as i64;
 
     if diff > 0 {
@@ -110,7 +132,7 @@ pub async fn reconcile(
     let owned = if diff == 0 {
         owned
     } else {
-        owned_pods(client.list(&prefix).await?)
+        owned_from_storage(client.list_shared_entries(&prefix).await?)
     };
     let count = owned.len() as u64;
     let labeled = owned

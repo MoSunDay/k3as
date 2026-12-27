@@ -33,7 +33,7 @@ is complete; the Phase 2 execution plan is historical and Phase 3
   `04-node.md` T4.1-T4.10 + `04b-builtin-engine.md` T4.11-T4.15; Layer 8
   is the delivery plane, `08-delivery.md` T8.1-T8.5); edit in lock-step
   with index.md.
-- `plans/init-pro/decisions.md` - locked ADR-style decisions Q1-Q66
+- `plans/init-pro/decisions.md` - locked ADR-style decisions Q1-Q71
   (Context / Options / Decision / Consequences).
 - `CHANGELOG.md` - detailed per-sprint retrospectives with auditable test
   counts.
@@ -77,7 +77,9 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   SKIPs itself without a vendor bundle/cc),
   `scripts/flannel-e2e.sh` (flannel CNI, F1-F5),
   `scripts/rdb-cluster-e2e.sh` (3-node embedded ORkv distributed RDB cluster + RESP/SQL/MySQL/PGWire/S3-Extent/NFS/CLI/departure-rejoin/TLS-CA/auth, R1-R10, Q69/Q70),
-  `scripts/perf-and-cli-e2e.sh` (20x+ perf regression gates + `k3as` multicall/TLS/describe/delete-f parity, P1-P5, Q70).
+  `scripts/perf-and-cli-e2e.sh` (20x+ perf regression gates + `k3as` multicall/TLS/describe/delete-f parity, P1-P5, Q70),
+  `scripts/kubectl-watch-and-secret-e2e.sh` (streaming `kubectl get -w`/`wait --for=...`, `v1/Secret.stringData` normalization/redaction, watch RV 400, `-f <dir>`, W1-W8, Q71),
+  `scripts/controllers-router-scale-e2e.sh` (indexed controllers 12-Deployment/36-Pod scale, Router CowMap 20-Service Endpoints, Namespace GC drain, C1-C4, Q71).
 - `--locked` is mandatory for CI/release; dependencies are caret-only.
 - Toolchain: stable (`rust-toolchain.toml`), MSRV 1.95, edition 2021.
 - `crates/init-pro/build.rs` defaults to Auto acquire (no network) + empty
@@ -285,4 +287,6 @@ SSOT drift watch (reconciled in Sprints 10-12; re-check on touch):
   chain) and rides nfsserve directly with the in-tree DirFs (mirrorfs
   port, BSD-3-Clause) — "anyhome" is now the plane's historical name.
 
-Read `plans/init-pro/decisions.md` for the full list (Q1-Q66).
+- Q69/Q70/Q71 - all-node embedded ORkv distributed RDB cluster (`crates/rdb-cluster`) + `nfsserve::mirror_fs::MirrorFS` anyhome + CLI parity (Q69); TLS kubeconfig/RDB departure/HTTP Admin hardening + 4x 20x+ speedups + R1-R10/P1-P5 (Q70); `v1/Secret.stringData` admission normalization & redaction, watch RV/Informer/CLI/Extent/keeper fixes + 4x 40x-658x lossless speedups (`OwnerIndex`, `CowMap`, streaming `get -w`/`wait`, 2-tier `netpol_keeper_fast` + `flannel_keeper` `Notify`) + W1-W8/C1-C4 E2E closure (Q71).
+
+Read `plans/init-pro/decisions.md` for the full list (Q1-Q71).

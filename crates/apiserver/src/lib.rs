@@ -86,6 +86,7 @@ mod pod_io_wire_resolution_tests;
 mod pod_io_wire_tests;
 pub(crate) mod pod_status;
 mod pod_workspace;
+mod secret;
 mod selector;
 mod serve;
 mod service;

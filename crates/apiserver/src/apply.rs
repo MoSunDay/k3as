@@ -109,6 +109,15 @@ pub(crate) async fn do_apply(
     if let Err(message) = normalize_metadata_shape(&mut body) {
         return ApiError::BadRequest(message).into_response();
     }
+    if res.kind == "Secret" {
+        if let Err(message) = crate::secret::normalize_secret(&mut body) {
+            return ApiError::Invalid {
+                kind: res.kind.clone(),
+                message,
+            }
+            .into_response();
+        }
+    }
 
     // Normalise the desired body: stamp name, namespace, type meta.
     set_object_name(&mut body, name);
@@ -305,6 +314,15 @@ pub(crate) async fn do_apply(
     // controller's drain.
     if res.kind == "Namespace" {
         crate::collection::ensure_namespace_finalizer(&mut value);
+    }
+    if res.kind == "Secret" {
+        if let Err(message) = crate::secret::normalize_secret(&mut value) {
+            return ApiError::Invalid {
+                kind: res.kind.clone(),
+                message,
+            }
+            .into_response();
+        }
     }
 
     // Third-round review (P1): admission runs AGAIN on the FINAL merged

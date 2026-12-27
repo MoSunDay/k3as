@@ -36,28 +36,27 @@ pub(crate) fn parse_split(value: &serde_json::Value) -> Option<SplitView> {
 }
 
 /// Replace the split map wholesale (the re-LIST step).
-pub(crate) fn replace_all(state: &mut ResolverState, entries: &[StoredEntry]) {
-    state.splits = entries
-        .iter()
-        .filter_map(|e| Some((ns_name_of(&e.value)?, parse_split(&e.value)?)))
-        .collect();
+pub(crate) fn replace_all(state: &mut ResolverState, entries: &[Arc<StoredEntry>]) -> bool {
+    state.splits.replace_from_iter(
+        entries
+            .iter()
+            .filter_map(|e| Some((ns_name_of(&e.value)?, parse_split(&e.value)?))),
+    )
 }
 
 /// Fold one watch event into the state (idempotent; a malformed Put drops
-/// the key rather than poisoning it).
-pub(crate) fn fold_event(state: &mut ResolverState, ev: &WatchEvent) {
+/// the key rather than poisoning it). Returns `true` iff splits changed.
+pub(crate) fn fold_event(state: &mut ResolverState, ev: &WatchEvent) -> bool {
     match ev {
         WatchEvent::Put(e) => {
             let Some(key) = ns_name_of(&e.value).or_else(|| ns_name_from_path(&e.key)) else {
-                return;
+                return false;
             };
             match parse_split(&e.value) {
-                Some(v) => {
-                    state.splits.insert(key, v);
-                }
+                Some(v) => state.splits.insert(key, v),
                 None => {
-                    state.splits.remove(&key);
                     tracing::warn!(target: "init-pro", key = %key, "malformed TrafficSplit skipped");
+                    state.splits.remove(&key)
                 }
             }
         }
@@ -66,9 +65,7 @@ pub(crate) fn fold_event(state: &mut ResolverState, ev: &WatchEvent) {
                 .as_ref()
                 .and_then(|p| ns_name_of(&p.value))
                 .or_else(|| ns_name_from_path(key));
-            if let Some(k) = k {
-                state.splits.remove(&k);
-            }
+            k.is_some_and(|k| state.splits.remove(&k))
         }
     }
 }
@@ -97,7 +94,7 @@ pub(crate) async fn watch_splits(
         };
         let entries = tokio::select! {
             _ = shutdown.cancelled() => return,
-            res = store.list(&prefix) => match res {
+            res = store.list_shared_unordered(&prefix) => match res {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(prefix = %prefix.as_path(), error = %e,
@@ -109,8 +106,9 @@ pub(crate) async fn watch_splits(
         };
         {
             let mut st = state.lock().expect("trafficsplit state poisoned");
-            replace_all(&mut st, &entries);
-            let _ = tx.send_replace(Arc::new(st.clone()));
+            if replace_all(&mut st, &entries) {
+                let _ = tx.send_replace(Arc::new(st.clone()));
+            }
         }
         let watch = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -133,8 +131,9 @@ pub(crate) async fn watch_splits(
                 ev = watch.recv() => match ev {
                     Some(ev) => {
                         let mut st = state.lock().expect("trafficsplit state poisoned");
-                        fold_event(&mut st, &ev);
-                        let _ = tx.send_replace(Arc::new(st.clone()));
+                        if fold_event(&mut st, &ev) {
+                            let _ = tx.send_replace(Arc::new(st.clone()));
+                        }
                     }
                     None => break,
                 },

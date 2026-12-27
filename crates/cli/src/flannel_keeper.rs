@@ -64,6 +64,7 @@ pub(crate) fn spawn_condition_keeper(
     // T1.3a (Q47 P3): the keeper's GET/PATCH authenticate like the kubelet.
     token: Option<&str>,
     daemon_alive: Arc<AtomicBool>,
+    state_notify: Arc<tokio::sync::Notify>,
     // C8: the keeper now exits only on shutdown, so it needs the token.
     shutdown: Shutdown,
 ) {
@@ -76,31 +77,49 @@ pub(crate) fn spawn_condition_keeper(
     };
     let node = node_name.to_string();
     tokio::spawn(async move {
-        let path = format!("/api/v1/nodes/{node}");
-        let status_path = format!("{path}/status");
-        // C8: one consecutive-failure streak per direction.
-        let mut up_failures: u32 = 0;
-        let mut down_failures: u32 = 0;
-        loop {
+        run_condition_keeper_loop(client, &node, daemon_alive, state_notify, shutdown).await;
+    });
+}
+
+/// Event-driven + periodic-backstop keeper loop (`10-3`): reacts immediately
+/// to `state_notify` daemon transitions (instead of sleeping 5s first) while
+/// preserving C8 per-direction backoff (`5s` / `30s`) and clean shutdown.
+pub(crate) async fn run_condition_keeper_loop(
+    client: Arc<HttpJson>,
+    node: &str,
+    daemon_alive: Arc<AtomicBool>,
+    state_notify: Arc<tokio::sync::Notify>,
+    shutdown: Shutdown,
+) {
+    let path = format!("/api/v1/nodes/{node}");
+    let status_path = format!("{path}/status");
+    let mut up_failures: u32 = 0;
+    let mut down_failures: u32 = 0;
+    let mut first = true;
+    loop {
+        if !first {
             let alive = daemon_alive.load(Ordering::Relaxed);
             let period = keeper_period(if alive { up_failures } else { down_failures });
             tokio::select! {
                 _ = shutdown.cancelled() => return,
+                _ = state_notify.notified() => {}
                 _ = tokio::time::sleep(period) => {}
             }
-            // Re-read after the sleep: the daemon may have flipped while
-            // the beat was pending (restart loop, C8).
-            let alive = daemon_alive.load(Ordering::Relaxed);
-            let ok = keeper_beat(&client, &path, &status_path, alive)
-                .await
-                .is_ok();
-            if alive {
-                up_failures = next_failures(up_failures, ok);
-            } else {
-                down_failures = next_failures(down_failures, ok);
-            }
         }
-    });
+        first = false;
+        if shutdown.is_triggered() {
+            return;
+        }
+        let alive = daemon_alive.load(Ordering::Relaxed);
+        let ok = keeper_beat(&client, &path, &status_path, alive)
+            .await
+            .is_ok();
+        if alive {
+            up_failures = next_failures(up_failures, ok);
+        } else {
+            down_failures = next_failures(down_failures, ok);
+        }
+    }
 }
 
 /// C8: one keeper beat. `Ok(())` = the node condition already agrees with
@@ -387,5 +406,106 @@ mod tests {
         assert_eq!(next_failures(0, false), 1);
         assert_eq!(next_failures(2, false), 3);
         assert_eq!(next_failures(u32::MAX, false), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn notify_wakes_condition_keeper_immediately_on_transition() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let patched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patched_srv = patched.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let patched_c = patched_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let hdr_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let cl: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < hdr_end + cl {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = if hdr.starts_with("PATCH ") {
+                        patched_c.fetch_add(1, Ordering::SeqCst);
+                        r#"{"kind":"Node","status":{"conditions":[{"type":"NetworkUnavailable","status":"True"}]}}"#
+                    } else {
+                        r#"{"kind":"Node","status":{"conditions":[{"type":"NetworkUnavailable","status":"False"}]}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Arc::new(HttpJson::parse_url(&format!("http://127.0.0.1:{port}")).unwrap());
+        let alive = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown = Shutdown::new();
+        let handle = tokio::spawn(run_condition_keeper_loop(
+            client,
+            "n1",
+            alive.clone(),
+            notify.clone(),
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let t0 = std::time::Instant::now();
+        alive.store(false, Ordering::Relaxed);
+        notify.notify_one();
+        let mut seen = false;
+        for _ in 0..50 {
+            if patched.load(Ordering::SeqCst) >= 1 {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = t0.elapsed();
+        shutdown.trigger();
+        let _ = handle.await;
+        srv.abort();
+        assert!(seen, "expected Notify-driven PATCH on daemon transition");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected <250ms transition reaction (vs 5000ms legacy poll), got {elapsed:?}"
+        );
+        println!(
+            "[BENCH 10-3/11-4 flannel_keeper Notify reaction] {elapsed:?} (vs 5000ms legacy poll, {:.1}x faster)",
+            5000.0 / (elapsed.as_secs_f64() * 1000.0).max(0.1)
+        );
     }
 }

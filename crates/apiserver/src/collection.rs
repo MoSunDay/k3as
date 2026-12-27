@@ -219,6 +219,15 @@ pub(crate) async fn do_create(st: &AppState, loc: &Loc, mut body: Value) -> Resp
     if res.kind == "Namespace" {
         ensure_namespace_finalizer(&mut body);
     }
+    if res.kind == "Secret" {
+        if let Err(message) = crate::secret::normalize_secret(&mut body) {
+            return ApiError::Invalid {
+                kind: res.kind.clone(),
+                message,
+            }
+            .into_response();
+        }
+    }
     // Sprint 18 / S3 + Q44 + Round-5 (B43/B44): unified version-fenced O(1)
     // Service defaulting & ClusterIP/NodePort allocation (fail-closed on
     // storage errors; network/broadcast rejected for prefix < 31).
@@ -471,7 +480,12 @@ async fn do_watch(
         Some(s) => match s.parse::<u64>() {
             Ok(0) => Some(1),
             Ok(n) => Some(n + 1),
-            Err(_) => None,
+            Err(_) => {
+                return ApiError::BadRequest(format!(
+                    "invalid resourceVersion {s:?}: must be a non-negative integer"
+                ))
+                .into_response();
+            }
         },
     };
     let watch = match st.store.watch(prefix, start_rev).await {
@@ -694,5 +708,29 @@ mod tests {
         let (p2, c2) = paginate(&raw, &params(1, Some(c1)));
         assert_eq!(names(p2), vec!["b"], "page 2 re-serves page 1");
         assert_eq!(c2, format!("{PREFIX}/a"), "and the cursor never moves");
+    }
+
+    #[tokio::test]
+    async fn watch_rejects_malformed_resource_version() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn storage::StorageBackend> = Arc::new(storage::EmbeddedStorage::new());
+        let app = crate::api_app(
+            Arc::new(api::SchemaRegistry::with_core_v1()),
+            store,
+            "127.0.0.1:6443".into(),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/namespaces/default/configmaps?watch=1&resourceVersion=not-a-num")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

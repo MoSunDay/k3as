@@ -39,6 +39,17 @@ const TEMPLATE_HASH_LABEL: &str = "pod-template-hash";
 /// Reconcile one DaemonSet: placement decision -> deletes -> creates ->
 /// status (write-if-changed).
 pub async fn reconcile(client: &Arc<dyn Client>, ds: &Value) -> Result<(), ControllerError> {
+    reconcile_with_cache(client, ds, None, None).await
+}
+
+/// Reconcile one DaemonSet using synced `nodes_cache` and `pods_cache` `OwnerIndex`
+/// when available (`O(nodes + owned)` zero-clone).
+pub async fn reconcile_with_cache(
+    client: &Arc<dyn Client>,
+    ds: &Value,
+    nodes_cache: Option<&crate::informer::ObjectStore>,
+    pods_cache: Option<&crate::informer::ObjectStore>,
+) -> Result<(), ControllerError> {
     let ns = namespace(ds).unwrap_or("default");
     let Some(ds_name) = name(ds) else {
         return Ok(()); // unparseable object: nothing to converge
@@ -58,20 +69,42 @@ pub async fn reconcile(client: &Arc<dyn Client>, ds: &Value) -> Result<(), Contr
     let hash = template_hash(&template);
     let short = &hash[..10];
 
-    let nodes = client.list(&KeyPrefix::new("", "nodes", None)).await?;
-    let matching_nodes: BTreeSet<String> = nodes
-        .iter()
-        .filter(|n| node_matches(n, &template))
-        .filter_map(|n| name(n).map(|s| s.to_string()))
-        .collect();
+    let matching_nodes: BTreeSet<String> = match nodes_cache.filter(|c| c.has_synced()) {
+        Some(cache) => cache
+            .list(None)
+            .iter()
+            .filter(|n| node_matches(n, &template))
+            .filter_map(|n| name(n).map(str::to_string))
+            .collect(),
+        None => client
+            .list_shared_entries(&KeyPrefix::new("", "nodes", None))
+            .await?
+            .iter()
+            .map(crate::client::SharedEntry::value)
+            .filter(|n| node_matches(n, &template))
+            .filter_map(|n| name(n).map(str::to_string))
+            .collect(),
+    };
 
     let prefix = KeyPrefix::new("", "pods", Some(ns.to_string()));
-    let owned: Vec<Value> = client
-        .list(&prefix)
-        .await?
-        .into_iter()
-        .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
-        .collect();
+    let owned: Vec<Value> = match pods_cache.filter(|c| c.has_synced()) {
+        Some(cache) => cache
+            .list_owned(ns, "DaemonSet", ds_name)
+            .into_iter()
+            .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
+            .map(|p| (*p).clone())
+            .collect(),
+        None => client
+            .list_shared_entries(&prefix)
+            .await?
+            .into_iter()
+            .filter(|e| {
+                let p = e.value();
+                !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid)
+            })
+            .map(|e| e.value().clone())
+            .collect(),
+    };
     let (victims, claimed) = placement_victims(&owned, &matching_nodes, short);
     let mut mutated = false;
     for victim in victims {
@@ -101,10 +134,14 @@ pub async fn reconcile(client: &Arc<dyn Client>, ds: &Value) -> Result<(), Contr
 
     let owned: Vec<Value> = if mutated {
         client
-            .list(&prefix)
+            .list_shared_entries(&prefix)
             .await?
             .into_iter()
-            .filter(|p| !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid))
+            .filter(|e| {
+                let p = e.value();
+                !is_terminating(p) && owned_by(p, "DaemonSet", ds_name, uid)
+            })
+            .map(|e| e.value().clone())
             .collect()
     } else {
         owned

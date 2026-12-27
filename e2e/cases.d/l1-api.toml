@@ -60,3 +60,13 @@ todos = ["T1.3"]
 cases = ["A1", "A2", "A3", "A4", "A5", "A6", "A7"]
 skip = ["no-curl", "no-python3", "no-openssl"]
 title = "full-stack token-file + RBAC + TLS posture against a live server (Q47)"
+
+[[suite]]
+id = "kubectl-watch-and-secret-e2e"
+script = "scripts/kubectl-watch-and-secret-e2e.sh"
+runner = "battery"
+layer = 1
+todos = ["T1.2"]
+cases = ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"]
+skip = []
+title = "Secret.stringData normalization & 422 base64 admission, watch RV 400, dir -f, get -w, wait --for (Q71)"

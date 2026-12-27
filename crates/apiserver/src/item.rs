@@ -276,6 +276,15 @@ pub(crate) async fn do_replace(st: &AppState, loc: &Loc, name: &str, mut body: V
     if res.kind == "Namespace" {
         crate::collection::ensure_namespace_finalizer(&mut body);
     }
+    if res.kind == "Secret" {
+        if let Err(message) = crate::secret::normalize_secret(&mut body) {
+            return ApiError::Invalid {
+                kind: res.kind.clone(),
+                message,
+            }
+            .into_response();
+        }
+    }
     // S52-D0 (T4.3 Scope C follow-up / Q44): Service write-path admission —
     // the FINAL replace body is validated against the stored object BEFORE
     // the write: a set clusterIP/nodePort is immutable (change or drop ->
@@ -451,6 +460,15 @@ pub(crate) async fn do_patch(
                 // controller's drain can complete the delete.
                 if res.kind == "Namespace" {
                     crate::collection::ensure_namespace_finalizer(&mut merged);
+                }
+                if res.kind == "Secret" {
+                    if let Err(message) = crate::secret::normalize_secret(&mut merged) {
+                        return Err(ApiError::Invalid {
+                            kind: res.kind.clone(),
+                            message,
+                        }
+                        .into_response());
+                    }
                 }
                 // S53 (Q64 review P1-①): PATCH runs the same cross-resource
                 // admission as create/replace — the FINAL merged object is checked

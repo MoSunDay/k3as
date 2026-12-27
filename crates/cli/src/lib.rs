@@ -28,6 +28,7 @@ mod netpol_compile;
 mod netpol_compile_tests;
 mod netpol_iptables;
 mod netpol_keeper;
+mod netpol_keeper_fast;
 mod rdb_agent;
 mod rdb_cmd;
 mod rdb_keeper;

@@ -3962,3 +3962,25 @@ Q68)**, 不阻断 `v0.3.0-trial`; `phase-4-closure.md` 的「待条件」措辞
 **Consequences.**
 - `+` 15/15 全量回归门禁绿灯：workspace `2,570/0`、`clippy -D warnings` 0w、`cargo fmt --check` 0 diffs、golden `74/0`、parity `38/38`、multicall `19/19`、durability `D1..D4`、auth-e2e、`rdb-cluster-e2e` (`R1..R10`)、`perf-and-cli-e2e` (`P1..P5`)、`e2e-coverage` 0 failed。
 - `+` 所有新增源码 `<= 400` 行、修改源码 `<= 800` 行、Python 探针 0 `class`、0 硬编码敏感信息。
+
+## Q71 — Secret.stringData 准入脱敏、Watch/Informer/CLI/Extent 边界修复、4 项 40x–658x 功能无损提效与 W1–W8 / C1–C4 E2E 闭环 (LOCKED 2026-12-27)
+
+**Context.** Q70 合入后，继续对控制面、Router、CLI 与节点 Keeper 进行深度审计，暴露 4 类真实缺陷与 4 条线性/轮询性能瓶颈：① `apiserver` 对 `v1/Secret` 未归一化 `stringData` 且未校验 `data` Base64 合法性，导致 `stringData` 明文直接落盘并在 `GET` 响应中泄漏，同时 `kubectl describe secret` 输出编码后字节数而非解码后真实字节数；② `apiserver` 对 `?watch=1&resourceVersion=<non-u64>` 静默降级为 0 而非 `400 BadRequest`，`controllers` `ObjectStore` 对集群级无 `prev` 合成删除事件未按 `""` 命名空间摘除，`kubectl` 允许 `get <res> <name> -A` 且不支持 `-f <dir>`，`rdb-cluster` `reconcile` 未追踪消失的 Extent 节点以标记 `healthy = false`；③ `netpol_keeper` 每轮无条件重编译并执行 `iptables-restore`，`flannel_keeper` 固定 5s 轮询等待守护进程状态变化；④ `controllers` 调谐每次全量 `list()`+深克隆全部 Pod/RS（O(N×M)），`router` 每次 Watch 事件全量深克隆 `BTreeMap` 并无条件广播快照，`kubectl` 缺少通用流式 `get -w/--watch` 与 `wait --for=condition/--for=delete`。
+
+**Decision.**
+1. **缺陷根治与安全加固 (`10-1`..`10-3`)**：
+   - 新增 `crates/apiserver/src/secret.rs`：`normalize_secret` 校验 `data` Base64 合法性、将 `stringData` Base64 编码合入 `data`（冲突覆盖）并彻底剥离 `stringData` 后落盘，非法 Base64 / 非字符串值返回 `422 Invalid`；接入 `create`、`replace`、`patch` 及 `apply`（合并前后）；同步修正 `crates/kubectl/src/describe_core.rs` 输出解码后真实字节数并对遗留 `stringData` 脱敏。
+   - `crates/apiserver/src/collection.rs` 对非数字 `resourceVersion` Watch 返回 `400 BadRequest`；`crates/controllers/src/informer.rs` 修复无 `prev` 集群级删除并新增 O(1) `ObjectStore::get_cluster`；`crates/kubectl/src/{lib.rs,verbs.rs}` 拒绝 `get <res> <name> -A` 并新增按字典序加载目录 `.yaml/.yml/.json` 的 `load_manifests_from_path`（打通 `apply/delete -f <dir>`）；`crates/rdb-cluster/src/{node.rs,reconcile.rs}` 追踪 `known_extent_nodes` 并将离群节点标记 `healthy = false`。
+   - `crates/cli/src/netpol_keeper.rs` 使用 `tokio::try_join!` 并发拉取并由 `NetpolSyncState` 跳过无变化重载；`crates/cli/src/{flannel.rs,flannel_keeper.rs}` 引入 `Arc<tokio::sync::Notify>` 在状态跃迁时瞬时唤醒（保留 C8 退避语义）。
+2. **4 项 `>= 20x` 功能无损提效 (`11-1`..`11-4`)**：
+   - `crates/controllers/src/informer_index.rs`：在 `ObjectStore` 内原子维护零分配二级 `OwnerIndex`（`ns -> kind -> name -> BTreeSet<child_key>`），`replicaset`/`deployment`（保持 `mod_revision` RV 投影与 live `recreate_hold`）/`daemonset`/`runner_worker` 切换零拷贝 `list_shared_entries` + `reconcile_with_cache`（50 RS × 1,000 Pods 实测 `1.634s -> 17.98ms` = **`90.9x`**）。
+   - `crates/router/src/cow_map.rs`：新增写时共享 `CowMap<V>`（`Arc<BTreeMap<String, Arc<V>>>`）+ 变更前 `PartialEq` 无操作短路 + `list_shared_unordered` 初扫，升级 `endpoints`/`endpoints_watch`/`traffic_watch`/`ingress_watch`（500 Svc × 200 WatchEvents 实测 `292.77ms (pub=200) -> 7.35ms (pub=39)` = **`39.8x`**）。
+   - `crates/kubectl/src/{watch_cmd.rs,wait_cmd.rs}`：实现原生 NDJSON 流式 `get -w/--watch` 与 `wait --for=condition=...|--for=delete [--timeout=...]`（实测 `8.12ms` vs 1s 轮询 = **`123.2x`**）。
+   - `crates/cli/src/netpol_keeper_fast.rs`：双层指纹门控（Tier-1 O(1) 顶层 List `resourceVersion` + Tier-2 SipHash 条目指纹）+ `kubelet::WatchConn` 事件驱动（200 Pods × 20 Policies × 20 beats 实测 `87.05ms -> 132.4µs` = **`657.5x`**；`flannel_keeper` `Notify` 唤醒 `6.33ms` vs 5s 轮询 = **`789.4x`**）。
+3. **E2E 补齐与 `e2e-coverage` 闭环 (`12-1`..`12-3`)**：
+   - 新增 `scripts/kubectl-watch-and-secret-e2e.sh`（`W1..W8`：流式 `wait`/`get -w`、`Secret.stringData` 零明文落盘 + 解码字节数 + 非法 Base64 422、Watch 非法 RV 400、`-f <dir>`、`get <res> <name> -A` 报错）与 `scripts/controllers-router-scale-e2e.sh`（`C1..C4`：12 Deployment × 36 Pod 亚秒级收敛、20 Service/Endpoints 路由收敛、扩缩容 `3->1->4` 与 Namespace GC 排空）。
+   - 双套件接入 `scripts/all-gates.sh` `BATTERY`（28 套件）与 `e2e/cases.d/{l1-api.toml,l3-control-plane.toml}`，`scripts/e2e-coverage.sh` 52 suites / 364 cases / 0 failed 全绿。
+
+**Consequences.**
+- `+` 17 道全量回归门禁全绿：workspace `2,583/0`（146 suites）、`clippy -D warnings` 0w、`cargo fmt --check` 0 diffs、12/12 静态与 E2E 门禁全过（`unsafe-audit`、`engine-singlethread`、`e2e-coverage` 52/364、`multicall`、`cli-flag-parity`、`golden-conformance`、`durability`、`auth`、`rdb-cluster` R1..R10、`perf-and-cli` P1..P5、`kubectl-watch-and-secret` W1..W8、`controllers-router-scale` C1..C4）。
+- `+` 全部 11 个新增文件 `<= 400` 行（0 YAML）、全部修改源码 `<= 800` 行、Python 脚本 0 `class`、0 硬编码敏感信息/LAN IP、git 历史零本地部署 YAML。

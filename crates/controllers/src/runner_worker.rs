@@ -281,12 +281,7 @@ pub(crate) async fn reconcile_key(
     // name (no `ns/` prefix), so they must not go through the namespaced
     // split below.
     if let Kind::Namespace = kind {
-        let Some(ns) = caches
-            .namespaces
-            .list(None)
-            .into_iter()
-            .find(|n| object::name(n) == Some(key))
-        else {
+        let Some(ns) = caches.namespaces.get_cluster(key) else {
             return Ok(()); // deleted from cache: nothing to do
         };
         return namespace::reconcile(client, &ns).await;
@@ -300,7 +295,8 @@ pub(crate) async fn reconcile_key(
             let Some(dep) = caches.deployments.get(ns, name) else {
                 return Ok(()); // deleted from cache: nothing to do
             };
-            deployment::reconcile(client, &dep, now()).await?;
+            deployment::reconcile_with_cache(client, &dep, Some(&caches.replicasets), now())
+                .await?;
             // Resync (see DEPLOYMENT_RESYNC); the loop self-terminates once
             // the object leaves the cache.
             queue.add_after(key.to_string(), DEPLOYMENT_RESYNC);
@@ -310,7 +306,7 @@ pub(crate) async fn reconcile_key(
             let Some(rs) = caches.replicasets.get(ns, name) else {
                 return Ok(());
             };
-            replicaset::reconcile(client, &rs).await
+            replicaset::reconcile_with_cache(client, &rs, Some(&caches.pods)).await
         }
         Kind::StatefulSet => {
             let Some(sts) = caches.statefulsets.get(ns, name) else {
@@ -322,7 +318,8 @@ pub(crate) async fn reconcile_key(
             let Some(ds) = caches.daemonsets.get(ns, name) else {
                 return Ok(());
             };
-            daemonset::reconcile(client, &ds).await
+            daemonset::reconcile_with_cache(client, &ds, Some(&caches.nodes), Some(&caches.pods))
+                .await
         }
         Kind::Service => {
             let Some(svc) = caches.services.get(ns, name) else {

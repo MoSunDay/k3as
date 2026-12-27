@@ -339,3 +339,27 @@ fn parse_manifests_handles_multi_doc_and_blank_separators() {
     assert_eq!(docs[0]["kind"], "Namespace");
     assert_eq!(docs[1]["kind"], "ConfigMap");
 }
+
+#[test]
+fn load_manifests_from_directory_sorts_and_ignores_non_manifests() {
+    let dir = std::env::temp_dir().join(format!("k3as-dir-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("02-cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata: { name: cm-b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("01-ns.yml"),
+        "apiVersion: v1\nkind: Namespace\nmetadata: { name: ns-a }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("README.txt"), "ignored").unwrap();
+
+    let docs = crate::verbs::load_manifests_from_path(dir.to_str().unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0]["metadata"]["name"], "ns-a");
+    assert_eq!(docs[1]["metadata"]["name"], "cm-b");
+}

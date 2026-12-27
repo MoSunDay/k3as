@@ -50,3 +50,13 @@ todos = ["T3.1"]
 cases = ["G80", "G81", "G82"]
 skip = ["foreign-cni0"]
 title = "live namespace terminal-delete cascade: 2 Running pods -> 0 containers (Q19/Q20)"
+
+[[suite]]
+id = "controllers-router-scale-e2e"
+script = "scripts/controllers-router-scale-e2e.sh"
+runner = "battery"
+layer = 3
+todos = ["T3.1"]
+cases = ["C1", "C2", "C3", "C4"]
+skip = []
+title = "12-Deploy/36-Pod OwnerIndex scale convergence, 20-Service Endpoints, scale 3->1->4, Namespace GC drain (Q71)"

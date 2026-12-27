@@ -1,21 +1,8 @@
 //! Node-side NetworkPolicy enforcement keeper (TODO **T4.4**, decision
-//! **Q64**): LIST/watch-scan loop that recompiles the iptables program
-//! every [`INTERVAL`] and applies it atomically.
-//!
-//! Full-regen polling (not incremental watch) is deliberate: the rule
-//! program is a pure function of (pods, policies, namespaces) — a
-//! 5s resync makes convergence idempotent and self-healing (deleted
-//! pods prune their chains, deleted policies drop isolation) at e2e
-//! scale, with no reflected-state bookkeeping to drift.
-//!
-//! Lists go through the apiserver cluster-path collections
-//! (`/api/v1/pods`, `/api/v1/namespaces`,
-//! `/apis/networking.k8s.io/v1/networkpolicies` — Q10 JSON-only).
-//! Any fetch failure skips the tick with a WARN (enforcement pauses at
-//! the last good program; the agent never goes down). On shutdown the
-//! keeper tears the whole chain namespace down — zero residue (NP4) —
-//! and the drain handle lets `run_supervised` wait for that teardown
-//! before the process exits.
+//! **Q64**; hardened in `10-3`): fetches cluster lists concurrently, skips
+//! redundant `iptables-restore` when the compiled [`NetpolProgram`] is
+//! unchanged, and tears down all `INIT-PRO-NPOL-*` chains cleanly on exit.
+#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,21 +11,34 @@ use infra::Shutdown;
 use kubelet::HttpJson;
 use serde_json::Value;
 
-use crate::netpol_compile::compile_netpol;
-use crate::netpol_iptables::{apply_program, ensure_dispatch_jump, teardown};
+use crate::netpol_compile::NetpolProgram;
+use crate::netpol_iptables::{apply_program, ensure_dispatch_jump};
 
-/// Resync interval (k3s/kube-proxy-class order of magnitude).
-const INTERVAL: Duration = Duration::from_secs(5);
+/// Resync backstop interval (k3s/kube-proxy-class order of magnitude).
+pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
+
+/// Steady-state cache preventing redundant `iptables-restore` calls when the
+/// compiled rule program has not changed (`10-3`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct NetpolSyncState {
+    pub(crate) last_program: Option<NetpolProgram>,
+    pub(crate) jump_ensured: bool,
+    pub(crate) last_list_rv_fp: Option<u64>,
+    pub(crate) last_input_fp: Option<u64>,
+}
+
+/// True when `program` differs from the last successfully applied program
+/// (or the dispatch jump was not yet confirmed).
+pub(crate) fn needs_apply(state: &NetpolSyncState, program: &NetpolProgram) -> bool {
+    !state.jump_ensured || state.last_program.as_ref() != Some(program)
+}
 
 /// Spawn the keeper; the returned handle is drained by `run_supervised`
 /// after flanneld (teardown must complete before process exit, NP4).
-/// Spawned ONLY on non-builtin nodes with flannel enabled (Q52: builtin
-/// pods share the host netns; the gate lives in `runtime.rs`).
 pub(crate) fn spawn_netpol_keeper(
     data_dir: &std::path::Path,
     api_url: &str,
     node_name: &str,
-    // T1.3a (Q47 P3): the keeper's LISTs authenticate like the kubelet.
     token: Option<&str>,
     shutdown: Shutdown,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -50,64 +50,55 @@ pub(crate) fn spawn_netpol_keeper(
         }
     };
     let node = node_name.to_string();
-    Some(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                () = shutdown.cancelled() => break,
-            }
-            match sync_once(&client, &node).await {
-                Ok(chains) if chains > 0 => tracing::debug!(
-                    target: "init-pro",
-                    node = %node,
-                    chains,
-                    "network policy applied (T4.4)"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(
-                    target: "init-pro",
-                    node = %node,
-                    error = %e,
-                    "network policy sync skipped (last program kept)"
-                ),
-            }
-        }
-        // NP4: delete the jump + every INIT-PRO-NPOL-* chain before exit.
-        if let Err(e) = teardown().await {
-            tracing::warn!(
-                target: "init-pro",
-                node = %node,
-                error = %e,
-                "network policy teardown failed (residue possible)"
-            );
-        } else {
-            tracing::info!(target: "init-pro", node = %node, "network policy torn down");
-        }
-    }))
+    Some(tokio::spawn(
+        crate::netpol_keeper_fast::run_netpol_keeper_reactive(client, node, shutdown),
+    ))
 }
 
-/// One resync: fetch the three lists, compile, apply, then hook FORWARD.
-/// ORDER MATTERS: the restore payload DECLARES `INIT-PRO-NPOL-FWD`
-/// (`:INIT-PRO-NPOL-FWD - [0:0]`), so it must land BEFORE
-/// `iptables -I FORWARD -j INIT-PRO-NPOL-FWD` — the insert fails with
-/// "Chain does not exist" when the chain is not yet in the table.
-/// Returns the chain count for diagnostics.
-async fn sync_once(client: &HttpJson, node: &str) -> Result<usize, String> {
-    let (pods, policies, namespaces) = (
-        get_list(client, "/api/v1/pods").await?,
-        get_list(client, "/apis/networking.k8s.io/v1/networkpolicies").await?,
-        get_list(client, "/api/v1/namespaces").await?,
-    );
-    let program = compile_netpol(&pods, &policies, &namespaces, node);
-    apply_program(&program)
-        .await
-        .map_err(|e| format!("iptables-restore: {e}"))?;
-    ensure_dispatch_jump()
-        .await
-        .map_err(|e| format!("dispatch jump: {e}"))?;
-    Ok(program.chains.len())
+/// Fetch the three cluster lists concurrently (`tokio::try_join!`).
+pub(crate) async fn fetch_cluster_inputs(
+    client: &HttpJson,
+) -> Result<(Value, Value, Value), String> {
+    tokio::try_join!(
+        get_list(client, "/api/v1/pods"),
+        get_list(client, "/apis/networking.k8s.io/v1/networkpolicies"),
+        get_list(client, "/api/v1/namespaces"),
+    )
+}
+
+/// One resync pass: fetch concurrently, compile, skip `iptables-restore` if
+/// unchanged, otherwise apply atomically and confirm the `FORWARD` jump.
+/// Returns `(chain_count, applied)`.
+pub(crate) async fn sync_once(
+    client: &HttpJson,
+    node: &str,
+    state: &mut NetpolSyncState,
+) -> Result<(usize, bool), String> {
+    let (pods, policies, namespaces) = fetch_cluster_inputs(client).await?;
+    let Some((list_fp, fp, program)) = crate::netpol_keeper_fast::compile_if_inputs_changed(
+        state,
+        &pods,
+        &policies,
+        &namespaces,
+        node,
+    ) else {
+        let chains = state.last_program.as_ref().map_or(0, |p| p.chains.len());
+        return Ok((chains, false));
+    };
+    let chains = program.chains.len();
+    if let Err(e) = apply_program(&program).await {
+        state.jump_ensured = false;
+        return Err(format!("iptables-restore: {e}"));
+    }
+    if let Err(e) = ensure_dispatch_jump().await {
+        state.jump_ensured = false;
+        return Err(format!("dispatch jump: {e}"));
+    }
+    state.last_list_rv_fp = list_fp;
+    state.last_input_fp = Some(fp);
+    state.last_program = Some(program);
+    state.jump_ensured = true;
+    Ok((chains, true))
 }
 
 /// GET a list path, requiring HTTP 200 and an `items` array.
@@ -123,4 +114,41 @@ async fn get_list(client: &HttpJson, path: &str) -> Result<Value, String> {
         return Err(format!("GET {path}: malformed list body"));
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netpol_compile::compile_netpol;
+    use serde_json::json;
+
+    #[test]
+    fn unchanged_program_skips_redundant_iptables_apply() {
+        let pods = json!({"items": []});
+        let pols = json!({"items": []});
+        let nss = json!({"items": []});
+        let p1 = compile_netpol(&pods, &pols, &nss, "node-a");
+
+        let mut st = NetpolSyncState::default();
+        assert!(needs_apply(&st, &p1), "initial apply must run");
+        st.last_program = Some(p1.clone());
+        st.jump_ensured = true;
+        assert!(
+            !needs_apply(&st, &p1),
+            "identical program must skip redundant iptables-restore"
+        );
+
+        let mut p2 = p1.clone();
+        p2.chains.insert(
+            "INIT-PRO-NPOL-I000000000001".into(),
+            vec!["-j REJECT".into()],
+        );
+        assert!(needs_apply(&st, &p2), "changed program must trigger apply");
+
+        st.jump_ensured = false;
+        assert!(
+            needs_apply(&st, &p1),
+            "unconfirmed jump must re-apply even on identical program"
+        );
+    }
 }

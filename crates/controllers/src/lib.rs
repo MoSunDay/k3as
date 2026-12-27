@@ -29,6 +29,7 @@ pub mod controllers;
 pub mod error;
 pub mod id;
 pub mod informer;
+pub(crate) mod informer_index;
 pub mod leaderelection;
 pub mod object;
 pub mod runner;

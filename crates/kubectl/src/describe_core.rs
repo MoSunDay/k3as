@@ -220,13 +220,24 @@ fn render_secret(item: &Value) -> String {
     let _ = writeln!(out, "Type:         {}", str_or(&item["type"], "Opaque"));
     let _ = writeln!(out, "Data");
     let _ = writeln!(out, "====");
+    let mut sizes: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     if let Some(map) = item["data"].as_object() {
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        for k in keys {
-            let sz = map[k].as_str().map(str::len).unwrap_or(0);
-            let _ = writeln!(out, "{k}:  {sz} bytes");
+        for (k, v) in map {
+            let sz = v
+                .as_str()
+                .map(|s| common::b64::decode(s).map(|b| b.len()).unwrap_or(s.len()))
+                .unwrap_or(0);
+            sizes.insert(k.as_str(), sz);
         }
+    }
+    if let Some(map) = item["stringData"].as_object() {
+        for (k, v) in map {
+            let sz = v.as_str().map(str::len).unwrap_or(0);
+            sizes.insert(k.as_str(), sz);
+        }
+    }
+    for (k, sz) in sizes {
+        let _ = writeln!(out, "{k}:  {sz} bytes");
     }
     out
 }
@@ -260,7 +271,7 @@ mod tests {
             "data": { "pass": "c2VjcmV0LXZhbHVl" }
         });
         let sec_out = render_core_describe(&secret).expect("secret");
-        assert!(sec_out.contains("pass:  16 bytes"));
+        assert!(sec_out.contains("pass:  12 bytes"));
         assert!(!sec_out.contains("c2VjcmV0LXZhbHVl"));
     }
 }

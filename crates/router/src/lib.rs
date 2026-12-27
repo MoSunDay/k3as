@@ -37,6 +37,7 @@
 mod clusterip;
 #[cfg(test)]
 mod clusterip_tests;
+pub mod cow_map;
 mod endpoints;
 mod endpoints_watch;
 mod gate;
