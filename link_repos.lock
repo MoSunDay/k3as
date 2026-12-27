@@ -5,10 +5,8 @@
 #   - nfsserve: huggingface/nfsserve @ c00c361 (+ unused auth-identity patch) ->
 #     MoSunDay/nfsserve @ f94d508 (94 security/protocol bug fixes, kernel dirfd+openat
 #     zero-TOCTOU MirrorFS, SipHash-2-4 FH MAC, 39.27x end-to-end throughput).
-#   - orkv: added MoSunDay/orkv @ 8d09b4c (V6 pure-Rust multi-model storage engine).
-#   - rdb: 8de5dcc (legacy RocksDB store-only) -> 326a2ba (ORkv-backed slot-free
-#     OrkvNativeCluster + multi-node Extent Store + 9 protocol fronts; uses portable
-#     ../orkv path patch scripts/patches/rdb-portable-orkv-path.patch).
+#   - rdb + orkv: migrated out of link_repos/ into direct Cargo.toml git
+#     dependencies (MoSunDay/rdb @ df8d803 -> MoSunDay/orkv @ 8d09b4c).
 #   - flannel-rust: 76397b5 -> 47833e9 (2 bug sweeps, KubeClient CancellationToken,
 #     /status subresource patch, shutdown hang fixes).
 #   - opencoder: c1a1b2e -> fb32d1e (3-round bug sweep + 20x-500x perf optimization).
@@ -24,18 +22,6 @@ url  = "https://github.com/MoSunDay/openrusty.git"
 sha  = "b299741077bab854773fc048bbd85db6d6f739b8"
 patch = "scripts/patches/openrusty-k3as-router.patch"
 patch_marker = "plugins/vllm-kv-scheduler/.k3as-router-patch"
-
-[[repo]]
-name = "orkv"
-url  = "https://github.com/MoSunDay/orkv.git"
-sha  = "8d09b4cb6e1688092cab216855d230e9ca8906ef"
-
-[[repo]]
-name = "rdb"
-url  = "https://github.com/MoSunDay/rdb.git"
-sha  = "326a2ba2644c3614fefbb828965c4bdf4af0b7c4"
-patch = "scripts/patches/rdb-portable-orkv-path.patch"
-patch_marker = ".k3as-orkv-path-patch"
 
 [[repo]]
 name = "flannel-rust"

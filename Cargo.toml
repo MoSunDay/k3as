@@ -68,10 +68,11 @@ engine = { path = "crates/engine" }
 # - openrusty: the h2c gateway engine behind the Router data plane (T5.x rewrite).
 openrusty-core = { path = "link_repos/openrusty/crates/openrusty-core" }
 openrusty-server = { path = "link_repos/openrusty/crates/openrusty-server" }
-# - rdb: ORkv-backed distributed multi-model DB engine (OrkvNativeCluster +
-#   ExtentRuntime + 9 protocol fronts) for both durable datastore and per-node
-#   cluster DB plane.
-rdb = { path = "link_repos/rdb", default-features = false, features = ["full", "backend-orkv"] }
+# - rdb: ORkv-backed pure-Rust storage kernel declared directly via Cargo git
+#   dependency (`store` = `backend-orkv` KV layer only, keeping opensrv-mysql /
+#   sqlparser / jieba out of `storage` and `apiserver`; `crates/rdb-cluster`
+#   opts into `full` for the per-node cluster DB plane + 9 protocol fronts).
+rdb = { git = "https://github.com/MoSunDay/rdb.git", rev = "df8d803005ec9c5f0327cda1f099d5db6d7a4ad6", default-features = false, features = ["store"] }
 # - flannel-rust: kube subnet-mgr flanneld + the flannel CNI meta-plugin (T4.3).
 flanneld = { path = "link_repos/flannel-rust/crates/flanneld" }
 flannel-cni = { path = "link_repos/flannel-rust/crates/flannel-cni" }
@@ -134,6 +135,15 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Dev/test profile: keep workspace line numbers for backtraces while dropping
+# DWARF from dependencies (k8s-openapi/rdb/orkv/sqlparser) so debug test
+# binaries stay small instead of ballooning to ~460 MiB each.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
 
 # Build profile: small, fast binaries (single-binary constraint, Q1).
 [profile.release]

@@ -3539,6 +3539,7 @@ dependencies = [
 [[package]]
 name = "orkv"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "orkv-cluster",
@@ -3558,6 +3559,7 @@ dependencies = [
 [[package]]
 name = "orkv-cluster"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "dashmap",
@@ -3577,6 +3579,7 @@ dependencies = [
 [[package]]
 name = "orkv-columnar"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "hashbrown 0.14.5",
@@ -3592,6 +3595,7 @@ dependencies = [
 [[package]]
 name = "orkv-core"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "crc32c",
@@ -3606,6 +3610,7 @@ dependencies = [
 [[package]]
 name = "orkv-io"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "io-uring",
  "libc",
@@ -3617,6 +3622,7 @@ dependencies = [
 [[package]]
 name = "orkv-jsonb"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "orkv-core",
@@ -3629,6 +3635,7 @@ dependencies = [
 [[package]]
 name = "orkv-log"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "orkv-core",
@@ -3639,6 +3646,7 @@ dependencies = [
 [[package]]
 name = "orkv-lsm"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "hashbrown 0.14.5",
@@ -3655,6 +3663,7 @@ dependencies = [
 [[package]]
 name = "orkv-rdb-compat"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "orkv",
@@ -3667,6 +3676,7 @@ dependencies = [
 [[package]]
 name = "orkv-search"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "orkv-core",
  "orkv-io",
@@ -3679,6 +3689,7 @@ dependencies = [
 [[package]]
 name = "orkv-tx"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "bytes",
  "hashbrown 0.14.5",
@@ -3694,6 +3705,7 @@ dependencies = [
 [[package]]
 name = "orkv-wal"
 version = "0.1.0"
+source = "git+https://github.com/MoSunDay/orkv.git?rev=8d09b4cb6e1688092cab216855d230e9ca8906ef#8d09b4cb6e1688092cab216855d230e9ca8906ef"
 dependencies = [
  "libc",
  "orkv-core",
@@ -4281,6 +4293,7 @@ dependencies = [
 [[package]]
 name = "rdb"
 version = "0.3.0"
+source = "git+https://github.com/MoSunDay/rdb.git?rev=df8d803005ec9c5f0327cda1f099d5db6d7a4ad6#df8d803005ec9c5f0327cda1f099d5db6d7a4ad6"
 dependencies = [
  "async-trait",
  "bytes",
